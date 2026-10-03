@@ -22,7 +22,7 @@ portless        # runs "dev" script, https://myapp.localhost
 
 In each project directory, portless checks `portless.json`, `.config/portless.json`, and the `package.json` `"portless"` key in that order. Only a missing standalone file advances to the next source; an invalid or unreadable file fails. Paths in `apps` are relative to the project directory, including when the config is in `.config`.
 
-The name is inferred from `package.json` if not set in config. The script defaults to `"dev"`. `worktree` options inherit from the workspace root into package directories. Top-level `appPortStrategy` inherits into apps entries that set neither `appPort` nor `appPortStrategy`, and top-level `appPortRange` inherits into entries that set no `appPortRange`. `name`, `script`, `appPort`, and `proxy` remain cwd-only.
+The name is inferred from `package.json` if not set in config. The script defaults to `"dev"`. `worktree` options and the [proxy settings](#proxy-settings) inherit from the workspace root into package directories. Top-level `appPortStrategy` inherits into apps entries that set neither `appPort` nor `appPortStrategy`, and top-level `appPortRange` inherits into entries that set no `appPortRange`. `name`, `script`, `appPort`, and `proxy` remain cwd-only.
 
 ### Fields
 
@@ -114,10 +114,50 @@ The name is inferred from `package.json` if not set in config. The script defaul
       <td>`true`</td>
       <td>Set `false` to use direct spawning instead of turborepo in multi-app mode.</td>
     </tr>
+    <tr>
+      <td>`https`</td>
+      <td>boolean</td>
+      <td>`true`</td>
+      <td>`false` serves plain HTTP (same as `PORTLESS_HTTPS=0`).</td>
+    </tr>
+    <tr>
+      <td>`port`</td>
+      <td>number</td>
+      <td>`443` (HTTPS) / `80` (HTTP)</td>
+      <td>Proxy port (same as `PORTLESS_PORT`).</td>
+    </tr>
+    <tr>
+      <td>`tld`</td>
+      <td>string or string[]</td>
+      <td>`"localhost"`</td>
+      <td>One TLD or several (same as `PORTLESS_TLD`).</td>
+    </tr>
+    <tr>
+      <td>`wildcard`</td>
+      <td>boolean</td>
+      <td>`false`</td>
+      <td>
+        Route unregistered subdomains to the most specific parent (same as `PORTLESS_WILDCARD`).
+      </td>
+    </tr>
+    <tr>
+      <td>`syncHosts`</td>
+      <td>boolean</td>
+      <td>`true`</td>
+      <td>`false` turns automatic hosts-file sync off (same as `PORTLESS_SYNC_HOSTS=0`).</td>
+    </tr>
+    <tr>
+      <td>`unprivileged`</td>
+      <td>boolean</td>
+      <td>`false`</td>
+      <td>Take a port below 1024 without sudo (same as `PORTLESS_UNPRIVILEGED=1`).</td>
+    </tr>
   </tbody>
 </table>
 
 Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `portVar`, `hostVar`, `proxy`, `worktree`). When `apps` is present, top-level fields apply only in single-app mode, except `worktree`, `appPortStrategy`, and `appPortRange`, which set defaults for `apps` entries as described above.
+
+The proxy settings `https`, `port`, `tld`, `wildcard`, `syncHosts`, and `unprivileged` pin how the proxy runs for everyone who checks the project out. Each is the camelCase form of the `PORTLESS_*` variable it stands for and is applied as that variable's default before any command reads it, so a flag or an exported variable still wins. The proxy is one per machine, so a package directory inside a workspace with no proxy settings of its own uses the workspace root's. `"unprivileged": true` with `"syncHosts": true` is rejected when the file is read, because writing the hosts file needs root. When the file disagrees with a proxy that is already running, the error names the file.
 
 ### Worktree hostnames
 
@@ -232,6 +272,8 @@ For the worktree label: `--no-worktree` > CLI `--prefix` flag (`portless run`) >
 In a monorepo run, whether portless starts the apps directly or through Turbo, every proxied app receives `PORTLESS_URL_<APP>` for every proxied app, including itself. The suffix is the app's base name uppercased with dots and hyphens replaced by underscores, so `api.myrepo` becomes `PORTLESS_URL_API_MYREPO`. The variable name stays the same across git worktrees while the value carries the worktree prefix.
 
 If two apps differ only in punctuation, such as `web.api` and `web-api`, the first keeps the variable and portless warns about the second. An app whose dev script invokes `portless` directly registers its own route and gets no variable. Outside a monorepo run, use `portless get <name>` or `portless env VAR=name`.
+
+For proxy settings (`https`, `port`, `tld`, `wildcard`, `syncHosts`, `unprivileged`): CLI flag > `PORTLESS_*` env var > package config, else the workspace root's config > last proxy run > default.
 
 ## Environment variables
 
