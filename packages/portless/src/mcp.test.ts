@@ -273,6 +273,12 @@ describe("buildArgv", () => {
     ["proxy_start", { bindAll: true }, ["proxy", "start", "--bind-all"]],
     ["proxy_start", { noHttpRedirect: true }, ["proxy", "start", "--no-http-redirect"]],
     ["proxy_start", { redirectPort: 8080 }, ["proxy", "start", "--redirect-port", "8080"]],
+    [
+      "proxy_start",
+      { port: 1355, idleExit: true, idleExitAfter: 30 },
+      ["proxy", "start", "-p", "1355", "--idle-exit", "--idle-exit-after", "30"],
+    ],
+    ["proxy_start", { idleExit: false }, ["proxy", "start"]],
     ["version", {}, ["--version"]],
     ["list", { extraArgs: ["--x"], cwd: "/tmp", timeoutMs: 5 }, ["list", "--x"]],
     ["proxy_stop", { port: 1356 }, ["proxy", "stop", "-p", "1356"]],
@@ -320,6 +326,12 @@ describe("buildArgv", () => {
     });
     expect(res.result.isError).toBe(true);
     expect(res.result.content[0].text).toContain("upstream must be a string");
+  });
+
+  it.each([0, -1, 1.5, "60"])("rejects idleExitAfter %j with -32602", (idleExitAfter) => {
+    expect(() => buildArgv("proxy_start", { idleExit: true, idleExitAfter })).toThrow(
+      expect.objectContaining({ code: -32602 })
+    );
   });
 
   it("rejects --foreground for proxy start with -32602", () => {

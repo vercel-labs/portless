@@ -73,6 +73,8 @@ export interface ProxyStartRequest {
   unprivileged?: boolean;
   bindAll?: boolean;
   httpRedirect?: null | number | "default";
+  /** Idle-exit linger in seconds when asked for explicitly; 0 turns it off. */
+  idleExit?: number;
 }
 
 /** Host facts that resolveProxyMode cannot discover on its own. */
@@ -101,6 +103,8 @@ export interface ResolvedProxyMode {
   announceMdns: boolean;
   httpRedirectPort: number | null;
   elevation: ProxyElevationPolicy;
+  /** Seconds without apps before the proxy stops itself; 0 is off. */
+  idleExit: number;
 }
 
 function readPortEnv(env: NodeJS.ProcessEnv, name: string): number | undefined {
@@ -304,6 +308,7 @@ export function resolveProxyMode(
     announceMdns,
     httpRedirectPort,
     elevation,
+    idleExit: request.idleExit ?? persisted.idleExit,
   };
 }
 

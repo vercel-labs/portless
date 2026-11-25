@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { HOSTS_SYNC_AUTH_FILE, HOSTS_SYNC_AUTH_TEMP_FILE } from "./hosts-sync-auth.js";
+import { parseIdleExitSeconds } from "./idle-exit.js";
 import { openTrustedStateDir, withEnsuredStateDir, type TrustedStateDir } from "./state-dir.js";
 
 /** Default TLD when PORTLESS_TLD is not set. */
@@ -38,6 +39,7 @@ const UNPRIVILEGED_FILE = "proxy.unprivileged";
 const LAN_FILE = "proxy.lan";
 const TLD_FILE = "proxy.tld";
 const TLDS_FILE = "proxy.tlds";
+const IDLE_EXIT_FILE = "proxy.idle-exit";
 const MAX_STATE_FILE_BYTES = 64 * 1024;
 
 /** Every file name the proxy owns inside a state directory. */
@@ -56,6 +58,7 @@ export const PROXY_FILES: readonly string[] = [
   TLD_FILE,
   TLDS_FILE,
   LAN_FILE,
+  IDLE_EXIT_FILE,
   HOSTS_SYNC_AUTH_FILE,
   HOSTS_SYNC_AUTH_TEMP_FILE,
 ];
@@ -73,6 +76,8 @@ export type ProxySettings = {
   lanIp: string | null;
   tlds: string[];
   httpRedirectPort: number | null;
+  /** Idle-exit linger in seconds; 0 when idle exit is off. Survives a stop, so an auto-start keeps the mode. */
+  idleExit: number;
 };
 
 /** Read a proxy state file through its pinned directory handle, returning null when missing. */
@@ -155,6 +160,11 @@ function parseHttpRedirectPort(
   return port === DEFAULT_HTTP_REDIRECT_PORT ? null : DEFAULT_HTTP_REDIRECT_PORT;
 }
 
+function readIdleExitFrom(handle: TrustedStateDir): number {
+  const raw = readText(handle, IDLE_EXIT_FILE);
+  return raw === null ? 0 : (parseIdleExitSeconds(raw) ?? 0);
+}
+
 function readTldsFrom(handle: TrustedStateDir): string[] {
   const legacy = () => readText(handle, TLD_FILE) ?? DEFAULT_TLD;
   const raw = readText(handle, TLDS_FILE);
@@ -217,6 +227,7 @@ export function defaultProxySettings(overrides: Partial<ProxySettings> = {}): Pr
     lanIp: null,
     tlds: [DEFAULT_TLD],
     httpRedirectPort: null,
+    idleExit: 0,
     ...overrides,
   };
 }
@@ -300,6 +311,7 @@ export class ProxyState {
         lanIp,
         tlds: readTldsFrom(handle),
         httpRedirectPort: parseHttpRedirectPort(readText(handle, REDIRECT_PORT_FILE), tls, port),
+        idleExit: readIdleExitFrom(handle),
       };
     });
   }
@@ -364,6 +376,22 @@ export class ProxyState {
     });
   }
 
+  /** Forget the recorded start time, keeping every setting for the next start. */
+  clearStartTime(): void {
+    this.withOpen<void>(undefined, (handle) => {
+      removeBestEffort(handle, START_FILE);
+      removeBestEffort(handle, START_TEMP_FILE);
+    });
+  }
+
+  /** Remember the idle-exit linger, or forget it with 0. */
+  setIdleExit(seconds: number): void {
+    withEnsuredStateDir(this.dir, (handle) => {
+      if (seconds > 0) handle.writeAtomicFile(IDLE_EXIT_FILE, String(seconds));
+      else removeBestEffort(handle, IDLE_EXIT_FILE);
+    });
+  }
+
   /** Clear the runtime markers a stopped proxy leaves behind, keeping the sticky mode markers. */
   reset(): void {
     this.withOpen<void>(undefined, (handle) => {
@@ -407,6 +435,10 @@ export class ProxyState {
 
   readUnprivileged(): boolean {
     return this.withOpen(false, (handle) => handle.hasRegularFile(UNPRIVILEGED_FILE));
+  }
+
+  readIdleExit(): number {
+    return this.withOpen(0, (handle) => readIdleExitFrom(handle));
   }
 
   readLanIp(): string | null {

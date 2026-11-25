@@ -212,7 +212,14 @@ describe("resolveProxyMode", () => {
       announceMdns: false,
       httpRedirectPort: DEFAULT_HTTP_REDIRECT_PORT,
       elevation: "allow",
+      idleExit: 0,
     });
+  });
+
+  it("keeps the remembered idle exit unless one is asked for", () => {
+    expect(resolveProxyMode({}, persisted({ idleExit: 30 })).idleExit).toBe(30);
+    expect(resolveProxyMode({ idleExit: 0 }, persisted({ idleExit: 30 })).idleExit).toBe(0);
+    expect(resolveProxyMode({ idleExit: 5 }, persisted()).idleExit).toBe(5);
   });
 
   it("keeps a custom certificate only while TLS is on", () => {

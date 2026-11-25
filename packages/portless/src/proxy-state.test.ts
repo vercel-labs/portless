@@ -8,6 +8,7 @@ import {
   DEFAULT_TLD,
   PID_FILE,
   PORT_FILE,
+  PROXY_FILES,
   ProxyState,
   REDIRECT_PORT_FILE,
   matchedTld,
@@ -186,6 +187,7 @@ describe("ProxyState", () => {
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: null,
+      idleExit: 0,
     });
   });
 
@@ -217,6 +219,7 @@ describe("ProxyState", () => {
       lanIp: "192.168.1.42",
       tlds: ["localhost", "test"],
       httpRedirectPort: 8080,
+      idleExit: 0,
     });
     expect(state.readRawPid()).toBe("4321");
   });
@@ -321,6 +324,7 @@ describe("ProxyState", () => {
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: null,
+      idleExit: 0,
     });
     expect(() => readProxyStateFile(path.join(dir, "proxy.port"))).toThrow(
       "Refusing symlinked file"
@@ -374,6 +378,7 @@ describe("ProxyState", () => {
         lanIp: "192.168.1.42",
         tlds: ["localhost", "test"],
         httpRedirectPort: 8080,
+        idleExit: 0,
       });
     }
   );
@@ -423,6 +428,7 @@ describe("ProxyState", () => {
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: DEFAULT_HTTP_REDIRECT_PORT,
+      idleExit: 0,
     });
     expect(fs.existsSync(path.join(dir, "proxy.tld"))).toBe(false);
     expect(fs.existsSync(path.join(dir, "proxy.tlds"))).toBe(false);
@@ -516,5 +522,46 @@ describe("TLD helpers", () => {
     expect(matchedTld(".localhost", ["localhost"])).toBeNull();
     expect(matchedTld("app.localhost", ["local"])).toBeNull();
     expect(matchedTld("app.localhost", [])).toBeNull();
+  });
+});
+
+describe("ProxyState idle exit", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-idle-exit-marker-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("is 0 by default", () => {
+    expect(new ProxyState(tmpDir).readIdleExit()).toBe(0);
+  });
+
+  it("round-trips the linger through write and remove", () => {
+    new ProxyState(tmpDir).setIdleExit(90);
+    expect(fs.readFileSync(path.join(tmpDir, "proxy.idle-exit"), "utf-8")).toBe("90");
+    expect(new ProxyState(tmpDir).readIdleExit()).toBe(90);
+    new ProxyState(tmpDir).setIdleExit(0);
+    expect(fs.existsSync(path.join(tmpDir, "proxy.idle-exit"))).toBe(false);
+    expect(new ProxyState(tmpDir).readIdleExit()).toBe(0);
+  });
+
+  it("is removed by clean with the other proxy files", () => {
+    expect(PROXY_FILES).toContain("proxy.idle-exit");
+  });
+
+  it("survives a reset, so an auto-start keeps idle exit", () => {
+    const state = new ProxyState(tmpDir);
+    state.setIdleExit(30);
+    state.reset();
+    expect(state.readIdleExit()).toBe(30);
+  });
+
+  it("reads an unparseable marker as off", () => {
+    fs.writeFileSync(path.join(tmpDir, "proxy.idle-exit"), "soon");
+    expect(new ProxyState(tmpDir).readIdleExit()).toBe(0);
   });
 });

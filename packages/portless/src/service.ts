@@ -319,6 +319,14 @@ export function parseServiceInstallConfig(
     request.tlds = normalizeTlds(parseTldList(env.PORTLESS_TLD, "PORTLESS_TLD"));
   }
 
+  // A service manager restarts the proxy whenever it exits, so idle exit would
+  // only make it restart in a loop.
+  if (parseBooleanEnv(env.PORTLESS_IDLE_EXIT) === true) {
+    throw new Error(
+      "PORTLESS_IDLE_EXIT cannot be combined with service install: the service manager restarts the proxy whenever it exits. Use portless proxy start --idle-exit without a service instead."
+    );
+  }
+
   if (env.PORTLESS_PORT) {
     request.port = parsePortValue(env.PORTLESS_PORT, "PORTLESS_PORT");
   }
@@ -707,6 +715,8 @@ function buildServiceEnv(ctx: ServiceContext, scope?: LinuxServiceScope): Record
     PORTLESS_WILDCARD: ctx.config.useWildcard ? "1" : "0",
     PORTLESS_UNPRIVILEGED: ctx.config.unprivileged ? "1" : "0",
     PORTLESS_BIND_ALL: ctx.config.bindAll ? "1" : "0",
+    // A proxy.idle-exit marker left by an earlier proxy must not stop this one.
+    PORTLESS_IDLE_EXIT: "0",
     ...ctx.config.extraEnv,
   };
 

@@ -158,6 +158,8 @@ import {
   canBindWithoutRoot,
   collectPortlessEnvArgs,
   getRiskyTldReason,
+  holdProxyLease,
+  resolveIdleExitSeconds,
   isHttpsEnvDisabled,
   isPortListening,
   isLanEnvEnabled,
@@ -209,6 +211,7 @@ import {
   type ResolvedProxyMode,
 } from "./proxy-mode.js";
 import { openTrustedStateDir, type TrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
+import { createIdleExitTracker } from "./idle-exit.js";
 import {
   attemptCATrustRemovalForCleanup,
   collectStateDirsForCleanupWithFailures,
@@ -456,6 +459,7 @@ function modeStartArgs(
     unprivileged: mode.unprivileged,
     bindAll: mode.bindAll,
     httpRedirectPort: mode.httpRedirectPort,
+    idleExit: mode.idleExit,
     ...overrides,
   }).args;
 }
@@ -917,6 +921,29 @@ async function startProxyServer(options: {
   let routesMtimeMs = -1;
   let routesReloadWarningShown = false;
 
+  const idleExitSeconds = mode.idleExit;
+  const idleExit = createIdleExitTracker({
+    graceMs: idleExitSeconds * 1000,
+    hasLiveRoutes: () => {
+      try {
+        return store.loadRoutes().length > 0;
+      } catch (err) {
+        // Routes that cannot be read may still have live owners, so the proxy
+        // stays up and checks again at the next expiry.
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(colors.yellow(`Could not read routes for idle exit, staying up: ${message}`));
+        return true;
+      }
+    },
+    onIdle: () => {
+      console.log(colors.yellow(`No apps for ${idleExitSeconds}s, stopping (idle exit)`));
+      keepProxySettings = true;
+      cleanup();
+    },
+  });
+  const pinIdleExitForAliases = () =>
+    idleExit.setPinned(cachedRoutes.some((route) => route.pid === 0));
+
   const getRoutesMtimeMs = (): number => {
     try {
       return fs.statSync(store.getRoutesPath()).mtimeMs;
@@ -992,6 +1019,7 @@ async function startProxyServer(options: {
       cachedRoutes = store.loadTrustedRoutes();
       routesMtimeMs = mtimeMs;
       routesReloadWarningShown = false;
+      pinIdleExitForAliases();
       if (autoSyncHosts) {
         syncHostsAndLatch(cachedRoutes.map((r) => r.hostname));
       }
@@ -1050,6 +1078,7 @@ async function startProxyServer(options: {
       loopbackOnly: loopbackGuard,
       onError: (msg) => console.error(colors.red(msg)),
       onHostsSyncRequest,
+      onLeaseRequest: (lease) => idleExit.lease(lease),
       hostsSyncToken,
       tls: tlsOptions,
     });
@@ -1203,11 +1232,17 @@ async function startProxyServer(options: {
       tlds,
       httpRedirectPort: redirectUnavailable ? null : mode.httpRedirectPort,
     });
+    state.setIdleExit(idleExitSeconds);
     console.log(
       colors.green(
         `${proto} proxy listening on ${formatBindEndpoint(primaryBindTarget.host, proxyPort)}${tldLabel}${modeLabel}`
       )
     );
+    if (idleExitSeconds > 0) {
+      console.log(colors.gray(`Idle exit: stops ${idleExitSeconds}s after the last app exits`));
+    }
+    pinIdleExitForAliases();
+    idleExit.start();
     if (activeLanIp) {
       void syncMdns();
       console.log(chalk.green(`LAN mode: ${activeLanIp}`));
@@ -1231,16 +1266,24 @@ async function startProxyServer(options: {
 
   // Cleanup on exit
   let exiting = false;
+  // An idle exit is not a stop the user asked for: the next auto-start must
+  // come back on the same port, TLS, TLD and LAN settings.
+  let keepProxySettings = false;
   const cleanup = () => {
     if (exiting) return;
     exiting = true;
+    idleExit.closeAll();
     stopWatchingRoutes();
     if (lanMonitor) lanMonitor.stop();
     const stopMdns = reconcileMdns(null, [], proxyPort);
     closeAuxiliaryServers();
     state.clearPid();
-    state.clearPort();
-    state.reset();
+    if (keepProxySettings) {
+      state.clearStartTime();
+    } else {
+      state.clearPort();
+      state.reset();
+    }
     removeHostsSyncToken(store.dir);
     if (autoSyncHosts) {
       const result = cleanHostsFile();
@@ -1695,6 +1738,10 @@ interface ProxyDesiredState {
 /** Resolve what the PORTLESS_* variables ask for against a state directory's settings. */
 function resolveProxyDesiredState(persisted: ProxySettings): ProxyDesiredState {
   const request = parseProxyEnvRequest();
+  // proxy.idle-exit outlives the proxy, so an auto-start after an idle exit
+  // stops itself again unless PORTLESS_IDLE_EXIT says otherwise.
+  const idleExit = resolveIdleExitSeconds({ flag: false, persisted: persisted.idleExit });
+  if (idleExit.explicit) request.idleExit = idleExit.seconds;
   return { request, mode: resolveProxyMode(request, persisted) };
 }
 
@@ -1877,6 +1924,22 @@ function formatRouteConflict(
     ? `${err.hostname} is already registered by another process (PID ${err.existingPid}). Stop it, or rename the service with portless.name.`
     : `"${err.hostname}" is already registered by a running process (PID ${err.existingPid}). Use --force to override.`;
 }
+/**
+ * Lease the proxy once this process has registered its routes, so an
+ * idle-exit proxy stays up for as long as this process lives. If it stopped
+ * before the lease landed, start a fresh one, which serves the routes already
+ * on disk, and lease that.
+ */
+async function leaseProxy(stateDir: string, proxyPort: number, tls: boolean): Promise<void> {
+  const lease = await holdProxyLease(proxyPort, tls);
+  if (lease !== "closing" && lease !== "unreachable") return;
+  const persisted = new ProxyState(stateDir).read();
+  if (persisted.idleExit === 0) return;
+  const ensured = await ensureProxyRunning(resolveProxyDesiredState(persisted));
+  if (ensured.started) await holdProxyLease(ensured.state.port, ensured.state.tls);
+  else await holdProxyLease(proxyPort, tls);
+}
+
 async function runApp(
   initialStore: RouteStore,
   proxyPort: number,
@@ -2111,6 +2174,7 @@ async function runApp(
   if (killedPids.length > 0) {
     console.error(colors.yellow(`Killed existing process(es): ${killedPids.join(", ")}`));
   }
+  await leaseProxy(stateDir, proxyPort, tls);
 
   const finalUrl = formatUrl(hostname, proxyPort, tls);
   const allUrls = formatUrls(hostnames, proxyPort, tls);
@@ -2535,6 +2599,8 @@ const PROXY_START_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
   "--port": "value",
   "-p": "value",
   "--tld": "value",
+  "--idle-exit": "boolean",
+  "--idle-exit-after": "value",
   ...LAN_FLAG_SPEC,
 };
 
@@ -4678,6 +4744,8 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless proxy start --cert <path> --key <path>")}  Use a custom certificate and key
   ${colors.cyan("portless proxy start --lan --ip <address>")}  Pin the LAN IP
   ${colors.cyan("portless proxy start --skip-trust")}   Do not add the CA to the system trust store
+  ${colors.cyan("portless proxy start --idle-exit")}    Stop 5s after the last app exits
+  ${colors.cyan("portless proxy start --idle-exit --idle-exit-after 60")}  Wait 60s instead
   ${colors.cyan("portless proxy start --tld test")}     Use .test instead of .localhost
   ${colors.cyan("portless proxy start --tld localhost --tld test")}  Serve both TLDs
   ${colors.cyan("portless proxy start --tld dev.example.com")}  Use a multi-segment TLD (production parity)
@@ -4960,6 +5028,24 @@ async function handleProxy(args: string[]): Promise<void> {
   });
   const stateDir = inspection.stateDir ?? resolveStateDir();
   const persisted = new ProxyState(stateDir).read();
+  // Idle exit resolves once the state dir is known, since its marker lives there.
+  const idleExitAfterArg = startFlags.value("--idle-exit-after");
+  let idleExit: ReturnType<typeof resolveIdleExitSeconds>;
+  try {
+    idleExit = resolveIdleExitSeconds({
+      flag: startFlags.has("--idle-exit"),
+      after: idleExitAfterArg,
+      persisted: persisted.idleExit,
+    });
+  } catch (err) {
+    const message = (err as Error).message;
+    if (idleExitAfterArg !== undefined) {
+      throw new UsageError(message, ["See: portless proxy start --help"]);
+    }
+    console.error(colors.red(`Error: ${message}`));
+    process.exit(1);
+  }
+  if (idleExit.explicit) request.idleExit = idleExit.seconds;
   const effectiveRequest =
     !hasExplicitPort && inspection.running ? { ...request, port: inspection.port } : request;
   const desiredMode = resolveProxyMode(effectiveRequest, persisted, {
@@ -5054,6 +5140,13 @@ async function handleProxy(args: string[]): Promise<void> {
     }
     const portFlag = runningPort !== getDefaultPort(desiredMode.tls) ? ` -p ${runningPort}` : "";
     console.log(colors.yellow(`Proxy is already running on port ${runningPort}.`));
+    // Idle exit does not change routing, so a different value is a note, not a mismatch.
+    if (request.idleExit !== undefined && desiredMode.idleExit !== persisted.idleExit) {
+      const running = persisted.idleExit
+        ? `idle exit after ${persisted.idleExit}s`
+        : "no idle exit";
+      console.log(colors.yellow(`It was started with ${running}; restart it to change that.`));
+    }
     console.log(
       colors.blue(`To restart: portless proxy stop${portFlag} && portless proxy start${portFlag}`)
     );
@@ -6278,6 +6371,8 @@ async function runWithTurbo(
     }
   }
 
+  if (routes.length > 0) await leaseProxy(stateDir, proxyPort, tls);
+
   const envPublication = new EnvPublication(stateDir);
   envPublication.publish(manifest);
   process.once("exit", () => envPublication.retire());
@@ -6409,6 +6504,9 @@ async function runWithDirectSpawn(
     await stopSpawnedChildren(children, settlements);
     removeRegisteredRoutes(routeEntries);
     throw err;
+  }
+  if (routeEntries.length > 0) {
+    await leaseProxy(stateDir, proxyPort, tls);
   }
 
   const taskLabels: string[] = [];
@@ -7105,8 +7203,10 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
           )
         );
       }
-      if (registered.size > 0)
+      if (registered.size > 0) {
+        await leaseProxy(dir, proxyPort, tls);
         await reportHostsSyncHere([...registered.keys()], proxyPort, tls, lanMode);
+      }
     }
     process.exit(code !== 0 ? code : conflicts.size > 0 ? 1 : 0);
   }
@@ -7119,7 +7219,9 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
     void sync().then(() => {
       if (!reported && registered.size > 0) {
         reported = true;
-        void reportHostsSyncHere([...registered.keys()], proxyPort, tls, lanMode);
+        void leaseProxy(dir, proxyPort, tls).then(() =>
+          reportHostsSyncHere([...registered.keys()], proxyPort, tls, lanMode)
+        );
       }
     });
   }, 1000);
