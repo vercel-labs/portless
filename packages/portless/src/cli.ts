@@ -5607,7 +5607,7 @@ function spawnTaskApp(
   lanMode: boolean,
   peers: readonly PeerApp[],
   exitCodes: Map<MultiAppEntry, number | null>
-): ReturnType<typeof spawn> {
+): { child: ReturnType<typeof spawn>; settled: Promise<void> } {
   const name = composeHostname(app.baseName, app.naming);
   const pkgEnv: Record<string, string | undefined> = { ...process.env };
   pkgEnv.PATH = augmentedPath(pkgEnv, app.pkg.dir);
@@ -5617,20 +5617,30 @@ function spawnTaskApp(
   const child = spawnChildProcess(app.commandArgs, { ...pkgEnv, ...built.env }, app.pkg.dir);
   pipeOutput(child, chalk.gray(`[${name}]`));
 
-  child.on("error", (err) => {
-    exitCodes.set(app, 1);
-    console.error(colors.red(`[${name}] failed to start ${app.commandArgs[0]}: ${err.message}`));
-  });
-  child.on("exit", (code, signal) => {
-    exitCodes.set(app, code);
-    if (code !== 0 && code !== null) {
-      console.error(colors.red(`[${name}] exited with code ${code}`));
-    } else if (signal) {
-      console.error(colors.yellow(`[${name}] killed by ${signal}`));
-    }
+  const settled = new Promise<void>((resolve) => {
+    let settledDone = false;
+    const finishSettle = () => {
+      if (settledDone) return;
+      settledDone = true;
+      resolve();
+    };
+    child.on("error", (err) => {
+      exitCodes.set(app, 1);
+      console.error(colors.red(`[${name}] failed to start ${app.commandArgs[0]}: ${err.message}`));
+      finishSettle();
+    });
+    child.on("exit", (code, signal) => {
+      exitCodes.set(app, code);
+      if (code !== 0 && code !== null) {
+        console.error(colors.red(`[${name}] exited with code ${code}`));
+      } else if (signal) {
+        console.error(colors.yellow(`[${name}] killed by ${signal}`));
+      }
+      finishSettle();
+    });
   });
 
-  return child;
+  return { child, settled };
 }
 
 async function handleDefaultMulti(
@@ -6075,7 +6085,9 @@ async function runWithDirectSpawn(
 
   const taskLabels: string[] = [];
   for (const app of taskApps) {
-    children.push(spawnTaskApp(app, stateDir, tls, lanMode, peers, exitCodes));
+    const { child, settled } = spawnTaskApp(app, stateDir, tls, lanMode, peers, exitCodes);
+    children.push(child);
+    routeSettlements.push(settled);
     taskLabels.push(app.label);
   }
 
@@ -6120,15 +6132,6 @@ async function runWithDirectSpawn(
   process.on("SIGTERM", cleanup);
   process.on("SIGHUP", cleanup);
 
-  await Promise.all(
-    children.map(
-      (child) =>
-        new Promise<void>((resolve) => {
-          child.on("exit", () => resolve());
-          child.on("error", () => resolve());
-        })
-    )
-  );
   await Promise.all(routeSettlements);
 
   const failed = [...exitCodes.entries()].filter(([, code]) => code !== 0 && code !== null);

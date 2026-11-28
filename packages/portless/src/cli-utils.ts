@@ -1386,13 +1386,14 @@ export function normalizeWindowsPathEnv(
 
 /**
  * Quote a single argument for `cmd.exe /d /s /c "..."` on Windows.
- * Double-quoting preserves whitespace and batch/cmd metacharacters; inner
- * quotes are doubled so command-line parsing keeps them balanced.
+ * Double-quoting preserves whitespace and batch/cmd metacharacters; backslashes
+ * preceding quotes or the closing quote are doubled per Windows CommandLineToArgvW
+ * rules so trailing backslashes never escape the closing quote.
  */
 export function quoteWindowsCmdArg(arg: string): string {
   if (arg === "") return '""';
   if (/[\s"&|<>^()%!]/.test(arg)) {
-    return `"${arg.replace(/"/g, '""')}"`;
+    return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
   }
   return arg;
 }

@@ -3008,6 +3008,7 @@ describe("Windows command spawning helpers", () => {
     expect(quoteWindowsCmdArg("")).toBe('""');
     expect(quoteWindowsCmdArg("hello world")).toBe('"hello world"');
     expect(quoteWindowsCmdArg("a&b")).toBe('"a&b"');
-    expect(quoteWindowsCmdArg('say "hi"')).toBe('"say ""hi"""');
+    expect(quoteWindowsCmdArg('say "hi"')).toBe('"say \\"hi\\""');
+    expect(quoteWindowsCmdArg("C:\\dir with space\\")).toBe('"C:\\dir with space\\\\"');
   });
 });
