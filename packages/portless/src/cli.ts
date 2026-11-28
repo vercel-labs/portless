@@ -163,6 +163,7 @@ import {
   prompt,
   resolveStateDir,
   spawnCommand,
+  spawnWorkspaceCommand,
   reportHostsSync,
   syncHostsWithWarning,
   augmentedPath,
@@ -5421,11 +5422,10 @@ function spawnChildProcess(
   env: Record<string, string | undefined>,
   cwd: string
 ): ReturnType<typeof spawn> {
-  return spawn(commandArgs[0], commandArgs.slice(1), {
+  return spawnWorkspaceCommand(commandArgs, {
     stdio: ["ignore", "pipe", "pipe"],
     env,
     cwd,
-    ...(isWindows ? {} : { detached: true }),
   });
 }
 
@@ -5543,7 +5543,27 @@ async function spawnProxiedApp(
   const capturedStore = store;
   const capturedHostnames = hostnames;
   const capturedPort = appPort;
+  const cleanupRoute = () => {
+    if (!capturedStore || capturedHostnames.length === 0) return;
+    try {
+      capturedStore.remove(capturedHostnames, process.pid);
+    } catch {
+      // Best-effort cleanup if route file was already removed.
+    }
+  };
   const settled = new Promise<void>((resolve) => {
+    let settledDone = false;
+    const finishSettle = () => {
+      if (settledDone) return;
+      settledDone = true;
+      resolve();
+    };
+    child.on("error", (err) => {
+      exitCodes.set(app, 1);
+      console.error(colors.red(`[${name}] failed to start ${app.commandArgs[0]}: ${err.message}`));
+      cleanupRoute();
+      finishSettle();
+    });
     child.on("exit", (code, signal) => {
       exitCodes.set(app, code);
       if (code !== 0 && code !== null) {
@@ -5552,7 +5572,7 @@ async function spawnProxiedApp(
         console.error(colors.yellow(`[${name}] killed by ${signal}`));
       }
       if (!capturedStore || capturedHostnames.length === 0 || capturedPort === undefined) {
-        resolve();
+        finishSettle();
         return;
       }
       const transfer = signal
@@ -5570,13 +5590,8 @@ async function spawnProxiedApp(
           // Best-effort; the routes are removed below.
         })
         .finally(() => {
-          try {
-            capturedStore.remove(capturedHostnames, process.pid);
-          } catch {
-            resolve();
-            return;
-          }
-          resolve();
+          cleanupRoute();
+          finishSettle();
         });
     });
   });
@@ -5602,6 +5617,10 @@ function spawnTaskApp(
   const child = spawnChildProcess(app.commandArgs, { ...pkgEnv, ...built.env }, app.pkg.dir);
   pipeOutput(child, chalk.gray(`[${name}]`));
 
+  child.on("error", (err) => {
+    exitCodes.set(app, 1);
+    console.error(colors.red(`[${name}] failed to start ${app.commandArgs[0]}: ${err.message}`));
+  });
   child.on("exit", (code, signal) => {
     exitCodes.set(app, code);
     if (code !== 0 && code !== null) {
@@ -5962,15 +5981,16 @@ async function runWithTurbo(
     : packageManagerExec(pm, ["turbo", "run", scriptName, ...turboPassThrough]);
 
   const turboSpawnedAt = Date.now();
-  const turboChild = spawn(turboArgs[0], turboArgs.slice(1), {
+  const turboEnv: Record<string, string | undefined> = {
+    ...process.env,
+    ...sharedEnv,
+    NODE_OPTIONS: buildNodeOptions(stateDir),
+  };
+  turboEnv.PATH = augmentedPath(turboEnv, wsRoot);
+  const turboChild = spawnWorkspaceCommand(turboArgs, {
     stdio: noStdin ? ["ignore", "inherit", "inherit"] : "inherit",
     cwd: wsRoot,
-    env: {
-      ...process.env,
-      ...sharedEnv,
-      NODE_OPTIONS: buildNodeOptions(stateDir),
-    },
-    ...(isWindows ? {} : { detached: true }),
+    env: turboEnv,
   });
   guardWindowsOrphans(turboChild, turboSpawnedAt);
 
@@ -6002,6 +6022,10 @@ async function runWithTurbo(
   process.on("SIGHUP", cleanup);
 
   const exitCode = await new Promise<number | null>((resolve) => {
+    turboChild.on("error", (err) => {
+      console.error(colors.red(`Failed to run ${turboArgs[0]}: ${err.message}`));
+      resolve(1);
+    });
     turboChild.on("exit", (code) => resolve(code));
   });
 
@@ -6101,6 +6125,7 @@ async function runWithDirectSpawn(
       (child) =>
         new Promise<void>((resolve) => {
           child.on("exit", () => resolve());
+          child.on("error", () => resolve());
         })
     )
   );

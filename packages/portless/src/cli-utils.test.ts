@@ -39,6 +39,8 @@ import {
   syncHostsWithWarning,
   listenOnProxyInterface,
   parsePidFromNetstat,
+  quoteWindowsCmdArg,
+  normalizeWindowsPathEnv,
   resolveStateDir,
   ownedProcessIds,
   getProcessStartTime,
@@ -2980,5 +2982,32 @@ describe("collectPortlessEnvArgs", () => {
       "PORTLESS_TLD=localhost",
       "PORTLESS_SYNC_HOSTS=0",
     ]);
+  });
+});
+
+describe("Windows command spawning helpers", () => {
+  it("normalizes PATH casing variants while preserving Path fallback", () => {
+    expect(
+      normalizeWindowsPathEnv(
+        { Path: "C:\\Windows", PATH: "C:\\Custom;C:\\Windows", path: "C:\\Old" },
+        true
+      )
+    ).toEqual({ PATH: "C:\\Custom;C:\\Windows" });
+
+    expect(normalizeWindowsPathEnv({ Path: "C:\\Windows" }, true)).toEqual({
+      PATH: "C:\\Windows",
+    });
+
+    const posix = { Path: "/custom", PATH: "/usr/bin" };
+    expect(normalizeWindowsPathEnv(posix, false)).toBe(posix);
+  });
+
+  it("quotes cmd.exe arguments with whitespace, empty strings, or metacharacters", () => {
+    expect(quoteWindowsCmdArg("pnpm")).toBe("pnpm");
+    expect(quoteWindowsCmdArg("start:dev")).toBe("start:dev");
+    expect(quoteWindowsCmdArg("")).toBe('""');
+    expect(quoteWindowsCmdArg("hello world")).toBe('"hello world"');
+    expect(quoteWindowsCmdArg("a&b")).toBe('"a&b"');
+    expect(quoteWindowsCmdArg('say "hi"')).toBe('"say ""hi"""');
   });
 });

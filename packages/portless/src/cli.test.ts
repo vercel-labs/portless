@@ -7641,13 +7641,7 @@ describe("CLI", { timeout: 15_000 }, () => {
   });
 
   describe("multi-app worktree routing (issue #269)", () => {
-    // Skipped on Windows: multi-app mode spawns the package manager
-    // (`npm run dev`), and spawnChildProcess does not use a shell, so
-    // spawn("npm") fails with ENOENT on Windows (npm is npm.cmd there). That is
-    // a separate limitation of the multi-app spawn path, not the worktree-prefix
-    // logic under test here, which is platform-agnostic and covered
-    // cross-platform by the detectWorktreePrefix unit tests. Runs on macOS/Linux.
-    it.skipIf(process.platform === "win32").each([{ noWorktree: false }, { noWorktree: true }])(
+    it.each([{ noWorktree: false }, { noWorktree: true }])(
       "applies worktree naming to every app unless disabled (noWorktree=$noWorktree)",
       async ({ noWorktree }) => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-multi-wt-"));
@@ -7943,91 +7937,157 @@ describe("CLI", { timeout: 15_000 }, () => {
   });
 
   describe("multi-app script selection", () => {
-    // Skipped on Windows for the same reason as the multi-app worktree test:
-    // multi-app mode spawns the package manager, and spawn("npm") fails there.
-    it.skipIf(process.platform === "win32")(
-      "lets --script override a per-app script and keeps the app script otherwise",
-      () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-multi-script-"));
-        const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-multi-script-state-"));
-        const marks = path.join(root, "marks.txt");
-        const readMarks = () => fs.readFileSync(marks, "utf-8").split("\n").filter(Boolean).sort();
+    it("lets --script override a per-app script and keeps the app script otherwise", () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-multi-script-"));
+      const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-multi-script-state-"));
+      const marks = path.join(root, "marks.txt");
+      const readMarks = () => fs.readFileSync(marks, "utf-8").split("\n").filter(Boolean).sort();
 
-        try {
+      try {
+        fs.writeFileSync(
+          path.join(root, "package.json"),
+          JSON.stringify({
+            name: "myrepo",
+            private: true,
+            packageManager: "npm@10.0.0",
+            workspaces: ["packages/*"],
+          })
+        );
+        // Both apps pin "start": web in the root apps map, api in its own
+        // portless config. Neither may beat an explicit --script.
+        fs.writeFileSync(
+          path.join(root, "portless.json"),
+          JSON.stringify({ apps: { "packages/web": { script: "start", proxy: false } } })
+        );
+        for (const name of ["web", "api"]) {
+          const dir = path.join(root, "packages", name);
+          fs.mkdirSync(dir, { recursive: true });
           fs.writeFileSync(
-            path.join(root, "package.json"),
+            path.join(dir, "mark.cjs"),
+            `require("node:fs").appendFileSync(process.env.MARK_FILE, "${name}:" + process.argv[2] + "\\n");\n`
+          );
+          fs.writeFileSync(
+            path.join(dir, "package.json"),
             JSON.stringify({
-              name: "myrepo",
-              private: true,
-              packageManager: "npm@10.0.0",
-              workspaces: ["packages/*"],
+              name,
+              version: "0.0.0",
+              scripts: { dev: "node mark.cjs dev", start: "node mark.cjs start" },
+              portless: { proxy: false, ...(name === "api" ? { script: "start" } : {}) },
             })
           );
-          // Both apps pin "start": web in the root apps map, api in its own
-          // portless config. Neither may beat an explicit --script.
-          fs.writeFileSync(
-            path.join(root, "portless.json"),
-            JSON.stringify({ apps: { "packages/web": { script: "start", proxy: false } } })
-          );
-          for (const name of ["web", "api"]) {
-            const dir = path.join(root, "packages", name);
-            fs.mkdirSync(dir, { recursive: true });
-            fs.writeFileSync(
-              path.join(dir, "mark.cjs"),
-              `require("node:fs").appendFileSync(process.env.MARK_FILE, "${name}:" + process.argv[2] + "\\n");\n`
-            );
-            fs.writeFileSync(
-              path.join(dir, "package.json"),
-              JSON.stringify({
-                name,
-                version: "0.0.0",
-                scripts: { dev: "node mark.cjs dev", start: "node mark.cjs start" },
-                portless: { proxy: false, ...(name === "api" ? { script: "start" } : {}) },
-              })
-            );
-          }
-
-          // Strip parent-only npm/pnpm vars so the spawned `npm run <script>` is
-          // real npm, not the vitest runner's pnpm (npm_execpath).
-          const childEnv: Record<string, string | undefined> = { ...process.env };
-          for (const key of Object.keys(childEnv)) {
-            if (key.startsWith("npm_") || key.startsWith("PNPM_")) delete childEnv[key];
-          }
-          childEnv.PORTLESS_STATE_DIR = stateDir;
-          childEnv.PORTLESS_HTTPS = "0";
-          childEnv.NO_COLOR = "1";
-          childEnv.MARK_FILE = marks;
-          delete childEnv.PORTLESS_PREFIX;
-
-          const runWorkspace = (args: string[]) => {
-            fs.writeFileSync(marks, "");
-            const result = spawnSync(process.execPath, [CLI_PATH, ...args], {
-              encoding: "utf-8",
-              timeout: 45_000,
-              cwd: root,
-              env: childEnv,
-            });
-            return {
-              status: result.status,
-              marks: readMarks(),
-              output: `${result.stdout}${result.stderr}`,
-            };
-          };
-
-          const flagged = runWorkspace(["--script", "dev"]);
-          expect(flagged.marks, flagged.output).toEqual(["api:dev", "web:dev"]);
-          expect(flagged.status, flagged.output).toBe(0);
-
-          const bare = runWorkspace([]);
-          expect(bare.marks, bare.output).toEqual(["api:start", "web:start"]);
-          expect(bare.status, bare.output).toBe(0);
-        } finally {
-          fs.rmSync(root, { recursive: true, force: true });
-          fs.rmSync(stateDir, { recursive: true, force: true });
         }
-      },
-      60_000
-    );
+
+        // Strip parent-only npm/pnpm vars so the spawned `npm run <script>` is
+        // real npm, not the vitest runner's pnpm (npm_execpath).
+        const childEnv: Record<string, string | undefined> = { ...process.env };
+        for (const key of Object.keys(childEnv)) {
+          if (key.startsWith("npm_") || key.startsWith("PNPM_")) delete childEnv[key];
+        }
+        childEnv.PORTLESS_STATE_DIR = stateDir;
+        childEnv.PORTLESS_HTTPS = "0";
+        childEnv.NO_COLOR = "1";
+        childEnv.MARK_FILE = marks;
+        delete childEnv.PORTLESS_PREFIX;
+
+        const runWorkspace = (args: string[]) => {
+          fs.writeFileSync(marks, "");
+          const result = spawnSync(process.execPath, [CLI_PATH, ...args], {
+            encoding: "utf-8",
+            timeout: 45_000,
+            cwd: root,
+            env: childEnv,
+          });
+          return {
+            status: result.status,
+            marks: readMarks(),
+            output: `${result.stdout}${result.stderr}`,
+          };
+        };
+
+        const flagged = runWorkspace(["--script", "dev"]);
+        expect(flagged.marks, flagged.output).toEqual(["api:dev", "web:dev"]);
+        expect(flagged.status, flagged.output).toBe(0);
+
+        const bare = runWorkspace([]);
+        expect(bare.marks, bare.output).toEqual(["api:start", "web:start"]);
+        expect(bare.status, bare.output).toBe(0);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(stateDir, { recursive: true, force: true });
+      }
+    }, 60_000);
+
+    it("spawns pnpm monorepo apps cleanly when packageManager uses .cmd shim on Windows (issue #638)", () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-multi-pnpm-"));
+      const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-multi-pnpm-state-"));
+      const binDir = path.join(root, "node_modules", ".bin");
+      const capturePath = path.join(stateDir, "invocations.txt");
+      const shimScript = path.join(root, "shim.cjs");
+
+      try {
+        fs.mkdirSync(binDir, { recursive: true });
+        fs.writeFileSync(
+          shimScript,
+          `require("node:fs").appendFileSync(${JSON.stringify(capturePath)}, process.cwd() + "|" + process.argv.slice(2).join(" ") + "\\n");\n`
+        );
+        if (process.platform === "win32") {
+          fs.writeFileSync(
+            path.join(binDir, "pnpm.cmd"),
+            `@echo off\r\n"${process.execPath}" "${shimScript}" %*\r\n`
+          );
+        } else {
+          const shimPath = path.join(binDir, "pnpm");
+          fs.writeFileSync(shimPath, `#!/bin/sh\n"${process.execPath}" "${shimScript}" "$@"\n`, {
+            mode: 0o755,
+          });
+        }
+
+        fs.writeFileSync(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n");
+        fs.writeFileSync(path.join(root, "portless.json"), JSON.stringify({ script: "start:dev" }));
+        fs.writeFileSync(
+          path.join(root, "package.json"),
+          JSON.stringify({ name: "myrepo", private: true, packageManager: "pnpm@11.1.3" })
+        );
+        for (const name of ["web", "api"]) {
+          const pkgDir = path.join(root, "packages", name);
+          fs.mkdirSync(pkgDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(pkgDir, "package.json"),
+            JSON.stringify({
+              name,
+              version: "0.0.0",
+              scripts: { "start:dev": `node -e ""` },
+              portless: { proxy: false },
+            })
+          );
+        }
+
+        const childEnv: Record<string, string | undefined> = { ...process.env };
+        for (const key of Object.keys(childEnv)) {
+          if (key.startsWith("npm_") || key.startsWith("PNPM_")) delete childEnv[key];
+        }
+        childEnv.PORTLESS_STATE_DIR = stateDir;
+        childEnv.PORTLESS_HTTPS = "0";
+        childEnv.NO_COLOR = "1";
+
+        const result = spawnSync(process.execPath, [CLI_PATH], {
+          encoding: "utf-8",
+          timeout: 30_000,
+          cwd: root,
+          env: childEnv,
+        });
+        const output = `${result.stdout}${result.stderr}`;
+        expect(result.status, output).toBe(0);
+        const lines = fs.readFileSync(capturePath, "utf-8").split(/\r?\n/).filter(Boolean).sort();
+        expect(lines).toEqual([
+          `${path.join(root, "packages", "api")}|run start:dev`,
+          `${path.join(root, "packages", "web")}|run start:dev`,
+        ]);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(stateDir, { recursive: true, force: true });
+      }
+    }, 30_000);
   });
 
   describe("zero-argument argument forwarding", () => {

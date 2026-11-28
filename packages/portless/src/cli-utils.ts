@@ -1362,6 +1362,76 @@ export function augmentedPath(env: NodeJS.ProcessEnv | undefined, cwd?: string):
 }
 
 /**
+ * Normalize PATH casing in a cloned/mutable env map on Windows.
+ * Deleting stale casing variants (e.g. "Path") ensures `cmd.exe` sees the
+ * updated `PATH` (for example after `augmentedPath`), while preserving an
+ * existing `"Path"` value if uppercase `"PATH"` was not set.
+ */
+export function normalizeWindowsPathEnv(
+  env: Record<string, string | undefined>,
+  windows: boolean = isWindows
+): Record<string, string | undefined> {
+  if (!windows) return env;
+  const pathValue = env.PATH ?? Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1];
+  for (const key of Object.keys(env)) {
+    if (key !== "PATH" && key.toUpperCase() === "PATH") {
+      delete env[key];
+    }
+  }
+  if (pathValue !== undefined) {
+    env.PATH = pathValue;
+  }
+  return env;
+}
+
+/**
+ * Quote a single argument for `cmd.exe /d /s /c "..."` on Windows.
+ * Double-quoting preserves whitespace and batch/cmd metacharacters; inner
+ * quotes are doubled so command-line parsing keeps them balanced.
+ */
+export function quoteWindowsCmdArg(arg: string): string {
+  if (arg === "") return '""';
+  if (/[\s"&|<>^()%!]/.test(arg)) {
+    return `"${arg.replace(/"/g, '""')}"`;
+  }
+  return arg;
+}
+
+/**
+ * Spawn a workspace/package-manager command cleanly across platforms.
+ * On Windows, package manager shims (`pnpm`, `npm`, `yarn`) are `.cmd` batch
+ * files that cannot be spawned directly without a shell, so this runs through
+ * `cmd.exe /d /s /c` with an outer-quoted command line and normalized `PATH`
+ * casing. On Unix, spawns directly in a new process group (`detached: true`)
+ * so `killTree` terminates the entire tree.
+ */
+export function spawnWorkspaceCommand(
+  commandArgs: string[],
+  options: {
+    stdio: StdioOptions;
+    env: Record<string, string | undefined>;
+    cwd?: string;
+  }
+): ReturnType<typeof spawn> {
+  if (isWindows) {
+    const cmdLine = `"${commandArgs.map(quoteWindowsCmdArg).join(" ")}"`;
+    const env = normalizeWindowsPathEnv({ ...options.env });
+    return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdLine], {
+      stdio: options.stdio,
+      env,
+      cwd: options.cwd,
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawn(commandArgs[0], commandArgs.slice(1), {
+    stdio: options.stdio,
+    env: options.env,
+    cwd: options.cwd,
+    detached: true,
+  });
+}
+
+/**
  * Spawn a command with proper signal forwarding, error handling, and exit
  * code propagation. Uses /bin/sh (Unix) or cmd.exe (Windows) so that shell
  * scripts and version manager shims are resolved. Prepends node_modules/.bin
@@ -1379,23 +1449,10 @@ export function spawnCommand(
     onSpawn?: (pid: number) => void;
   }
 ): void {
-  const env: Record<string, string | undefined> = {
+  const env = normalizeWindowsPathEnv({
     ...(options?.env ?? process.env),
     PATH: augmentedPath(options?.env),
-  };
-
-  // On Windows, process.env is a case-insensitive Proxy, but spreading it into
-  // a plain object creates case-sensitive keys. The path variable may exist as
-  // "Path" (Windows convention) alongside the "PATH" we just set above. cmd.exe
-  // may read the wrong key, causing tools like bun to be missing from the child
-  // process PATH. Delete any residual casing variants so only our "PATH" remains.
-  if (isWindows) {
-    for (const key of Object.keys(env)) {
-      if (key !== "PATH" && key.toUpperCase() === "PATH") {
-        delete env[key];
-      }
-    }
-  }
+  });
 
   const stdio: StdioOptions = options?.noStdin ? ["ignore", "inherit", "inherit"] : "inherit";
   const spawnedAt = Date.now();
