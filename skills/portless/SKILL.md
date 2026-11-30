@@ -566,8 +566,16 @@ Portless auto-injects the right `--port` flag and, when needed, a matching `--ho
 
 For other frameworks that don't read `PORT`, pass the port manually:
 
-- **Webpack Dev Server**: use `--port $PORT`
+- **Webpack Dev Server**: use `--port $PORT` in the package script that portless runs (`"dev": "webpack serve --port $PORT"`, then `portless run pnpm dev`)
 - **Custom servers**: read `process.env.PORT` and listen on it
+
+`$PORT` must expand after portless sets it. On the `portless` command line itself, including inside a package script such as `"storybook": "portless run storybook dev -p $PORT"`, the outer shell expands it first and the framework gets the outer `PORT`, which is usually empty. Single-quote the command and run it through a shell instead:
+
+```bash
+portless run sh -c 'storybook dev -p $PORT'
+```
+
+Portless finds the framework from the first word of the command, looking past package runners such as `npx` and `pnpm exec`, but not inside `sh -c`. A wrapped command gets no flags, even for a supported framework: `portless run sh -c 'wrangler dev'` keeps Wrangler on its own port and the app returns 502. Leave supported frameworks unwrapped, or pass the flags yourself (`sh -c 'wrangler dev --port $PORT --ip $HOST'`).
 
 ### Permission errors
 
