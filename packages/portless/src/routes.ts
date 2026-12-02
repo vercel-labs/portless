@@ -711,9 +711,7 @@ export class RouteStore {
             input.port === undefined &&
             routes.some(
               (route) =>
-                route.port === port &&
-                !isOwnerStale(route) &&
-                !preKilledPids.includes(route.pid)
+                route.port === port && !isOwnerStale(route) && !preKilledPids.includes(route.pid)
             )
           ) {
             return { value: undefined, changed: false };
@@ -765,9 +763,7 @@ export class RouteStore {
     }
     const reclaimed = this.reclaimFullRange(hostnames, pid, force === true, range);
     if (reclaimed.owners.length > 0) {
-      const freedPort = await this.waitForReleasedPort(
-        reclaimed.owners.map((owner) => owner.port)
-      );
+      const freedPort = await this.waitForReleasedPort(reclaimed.owners.map((owner) => owner.port));
       if (freedPort !== undefined) {
         const result = registerPort(freedPort, { preKilledPids: reclaimed.preKilledPids });
         if (result) return result;
