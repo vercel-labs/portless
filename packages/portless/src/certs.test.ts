@@ -1439,6 +1439,27 @@ describe("macOS CA trust", () => {
     expect([...trust.admin]).toEqual([sha1(unrelated)]);
   });
 
+  it("removes a valid CA after an unterminated PEM block", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const cert = readCert(caPath);
+    const keychain = simulateKeychain(false);
+    const { exec, loginKeychain, macos } = keychain;
+    keychain.seed(loginKeychain, cert);
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      const output = run(command, args, options);
+      return args[0] === "find-certificate" && args.at(-1) === loginKeychain
+        ? `-----BEGIN CERTIFICATE-----\nbWFsZm9ybWVk\n${output}`
+        : output;
+    });
+
+    expect(untrustCAMacOS(caPath, macos)).toEqual({ removed: true });
+    expect(keychain.callsFor("delete-certificate")).toEqual([
+      ["security", "delete-certificate", "-Z", sha1(cert), loginKeychain],
+    ]);
+    expect(keychain.fingerprints(loginKeychain)).toEqual([]);
+  });
+
   it("clears the login keychain but reports remaining System copies without root", () => {
     const { caPath } = ensureCerts(tmpDir);
     const first = readCert(caPath);
@@ -1513,6 +1534,28 @@ describe("macOS CA trust", () => {
       );
     }
   );
+
+  it("does not install trust when Keychain enumeration reports an invalid keychain file", () => {
+    ensureCerts(tmpDir);
+    const keychain = simulateKeychain(false);
+    const { exec, systemKeychain, macos } = keychain;
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      if (args[0] === "find-certificate" && args.at(-1) === systemKeychain) {
+        throw Object.assign(new Error("security find-certificate failed"), {
+          stderr:
+            "security: SecKeychainSearchCopyNext: The specified keychain is not a valid keychain file.",
+        });
+      }
+      return run(command, args, options);
+    });
+
+    const result = withDarwin(() => ensureTrust(tmpDir, { macos }));
+
+    expect(result.state).toBe("unavailable");
+    expect(result.error).toContain("not a valid keychain file");
+    expect(keychain.callsFor("add-trusted-cert")).toEqual([]);
+  });
 
   it.each([false, true])("installs only the current CA as root (rotate: %s)", (rotate) => {
     const { caPath } = ensureCerts(tmpDir);

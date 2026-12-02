@@ -1821,9 +1821,7 @@ function resolveMacOSKeychains(options?: MacOSKeychainOptions): string[] {
 }
 
 function isMacOSNotFoundError(err: unknown): boolean {
-  return /could not be found|errSecItemNotFound|SecKeychainSearchCopyNext/i.test(
-    trustErrorDetail(err)
-  );
+  return /could not be found|errSecItemNotFound/i.test(trustErrorDetail(err));
 }
 
 function macOSKeychainErrorDetail(err: unknown): string {
@@ -1845,7 +1843,7 @@ function parseMacOSKeychainCerts(output: string, keychain: string): MacOSKeychai
   const certs: MacOSKeychainCert[] = [];
   let previousEnd = 0;
   for (const match of output.matchAll(
-    /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g
+    /-----BEGIN CERTIFICATE-----(?:(?!-----BEGIN CERTIFICATE-----)[\s\S])*?-----END CERTIFICATE-----/g
   )) {
     const pem = match[0];
     const metadata = output.slice(previousEnd, match.index);
