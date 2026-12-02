@@ -401,6 +401,62 @@ function failingLsofPath(dir: string): string {
   return `${bin}${path.delimiter}${process.env.PATH ?? ""}`;
 }
 
+/** Whether the git CLI is available for linked worktree fixtures. */
+function hasGit(): boolean {
+  return spawnSync("git", ["--version"], { stdio: "ignore" }).status === 0;
+}
+
+/** Run git in `cwd` with a fixed identity, throwing when it fails. */
+function runGit(cwd: string, args: string[]): void {
+  const result = spawnSync(
+    "git",
+    [
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "user.name=Portless Test",
+      "-c",
+      "commit.gpgsign=false",
+      ...args,
+    ],
+    { cwd, encoding: "utf-8" }
+  );
+  if (result.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+  }
+}
+
+/** Lowest port of `count` ports that are all free right now. */
+async function freeConsecutiveRange(count: number): Promise<[number, number]> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const min = await getFreePort();
+    if (min + count - 1 > 65535) continue;
+    const servers: net.Server[] = [];
+    let bound = true;
+    try {
+      for (let offset = 0; offset < count; offset++) {
+        const server = net.createServer();
+        const ok = await new Promise<boolean>((resolve) => {
+          server.once("error", () => resolve(false));
+          server.listen(min + offset, "127.0.0.1", () => resolve(true));
+        });
+        if (!ok) {
+          bound = false;
+          server.close();
+          break;
+        }
+        servers.push(server);
+      }
+    } finally {
+      await Promise.all(
+        servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve())))
+      );
+    }
+    if (bound) return [min, min + count - 1];
+  }
+  throw new Error(`Could not find ${count} consecutive free ports`);
+}
+
 async function startMockProxy(
   dir: string,
   options: {
@@ -972,6 +1028,64 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(row("legacy.localhost")).toMatch(/ {2}\(pid \d+\)$/);
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("reports route origin and a missing recorded directory", () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-list-origin-"));
+      const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-list-live-"));
+      const goneDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-list-gone-"));
+      const options = { cwd: tmpDir, env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" } };
+      try {
+        fs.writeFileSync(
+          path.join(tmpDir, "routes.json"),
+          JSON.stringify([
+            {
+              hostname: "live.localhost",
+              port: 4001,
+              pid: process.pid,
+              cwd: liveDir,
+              worktreeRoot: liveDir,
+              branch: "team-a/live",
+            },
+            {
+              hostname: "gone.localhost",
+              port: 4002,
+              pid: process.pid,
+              cwd: goneDir,
+              worktreeRoot: goneDir,
+              branch: "team-a/gone",
+            },
+          ])
+        );
+        fs.rmSync(goneDir, { recursive: true, force: true });
+
+        const json = run(["list", "--json"], options);
+        expect(json.status, json.stderr).toBe(0);
+        const listed = JSON.parse(json.stdout).routes as Array<Record<string, unknown>>;
+        const live = listed.find((route) => route.hostname === "live.localhost")!;
+        expect(live).toEqual(
+          expect.objectContaining({ cwd: liveDir, worktreeRoot: liveDir, branch: "team-a/live" })
+        );
+        expect(live).not.toHaveProperty("state");
+        const gone = listed.find((route) => route.hostname === "gone.localhost")!;
+        expect(gone).toEqual(
+          expect.objectContaining({
+            cwd: goneDir,
+            worktreeRoot: goneDir,
+            branch: "team-a/gone",
+            state: "live-missing-dir",
+          })
+        );
+
+        const human = run(["list"], options);
+        expect(human.status, human.stderr).toBe(0);
+        expect(human.stdout).toContain(`Directory no longer exists: ${goneDir}`);
+        expect(human.stdout).not.toContain(`Directory no longer exists: ${liveDir}`);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        fs.rmSync(liveDir, { recursive: true, force: true });
+        fs.rmSync(goneDir, { recursive: true, force: true });
       }
     });
   });
@@ -2641,6 +2755,49 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(stderr).toContain("Did you mean --force?");
         expect(fs.readFileSync(routesPath, "utf-8")).toBe(routes);
       } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("reports and keeps a live route whose recorded directory is gone", async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-prune-missing-dir-"));
+      const goneDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-prune-gone-"));
+      const routesPath = path.join(tmpDir, "routes.json");
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      });
+      const pid = child.pid!;
+      const routes = JSON.stringify([
+        {
+          hostname: "leftover.localhost",
+          port: await getFreePort(),
+          pid,
+          cwd: goneDir,
+          branch: "team-a/gone",
+        },
+      ]);
+      fs.writeFileSync(routesPath, routes);
+      fs.rmSync(goneDir, { recursive: true, force: true });
+      try {
+        const result = run(["prune"], {
+          env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_SYNC_HOSTS: "0" },
+        });
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain(
+          `directory ${goneDir} no longer exists, but PID ${pid} is still running; route kept`
+        );
+        expect(result.stdout).toContain(
+          "No stale routes. 1 running route has a missing directory and was kept."
+        );
+        expect(result.stdout).not.toContain("killed process group");
+        expect(isAlivePid(pid)).toBe(true);
+        expect(fs.readFileSync(routesPath, "utf-8")).toBe(routes);
+      } finally {
+        child.kill("SIGKILL");
+        await new Promise<void>((resolve) => {
+          if (child.exitCode !== null) return resolve();
+          child.once("exit", () => resolve());
+        });
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
@@ -5550,6 +5707,70 @@ describe("CLI", { timeout: 15_000 }, () => {
     });
   });
 
+  describe("run route conflicts", () => {
+    let tmpDir: string;
+    let proxy: Awaited<ReturnType<typeof startMockProxy>>;
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-conflict-"));
+      proxy = await startMockProxy(tmpDir);
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(proxy.port));
+    });
+
+    afterEach(async () => {
+      await stopChild(proxy.child);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("names the recorded directory and branch, and reports a missing one", () => {
+      const scriptPath = path.join(tmpDir, "app.cjs");
+      fs.writeFileSync(scriptPath, 'console.log("app ran");\n');
+      const routesPath = path.join(tmpDir, "routes.json");
+      const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-conflict-live-"));
+      const goneDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-conflict-gone-"));
+      const options = {
+        cwd: tmpDir,
+        env: {
+          PORTLESS_STATE_DIR: tmpDir,
+          PORTLESS_HTTPS: "0",
+          PORTLESS_SYNC_HOSTS: "0",
+          PORTLESS_PREFIX: "",
+        },
+      };
+      const route = (cwd: string) =>
+        JSON.stringify([
+          {
+            hostname: "app.localhost",
+            port: 4321,
+            pid: process.pid,
+            cwd,
+            branch: "team-a/login",
+          },
+        ]);
+      try {
+        fs.writeFileSync(routesPath, route(liveDir));
+        const live = run(["run", "--name", "app", process.execPath, scriptPath], options);
+        expect(live.status).toBe(1);
+        expect(live.stdout).not.toContain("app ran");
+        expect(live.stderr).toContain(
+          `"app.localhost" is already registered by a running process (PID ${process.pid}) from ${liveDir} (branch team-a/login). Use --force to override.`
+        );
+
+        fs.rmSync(goneDir, { recursive: true, force: true });
+        fs.writeFileSync(routesPath, route(goneDir));
+        const gone = run(["run", "--name", "app", process.execPath, scriptPath], options);
+        expect(gone.status).toBe(1);
+        expect(gone.stdout).not.toContain("app ran");
+        expect(gone.stderr).toContain(
+          `from ${goneDir} (branch team-a/login), which no longer exists. It is probably left over from a removed worktree. Use --force to stop it and take over the route, or stop PID ${process.pid} yourself.`
+        );
+      } finally {
+        fs.rmSync(liveDir, { recursive: true, force: true });
+        fs.rmSync(goneDir, { recursive: true, force: true });
+      }
+    });
+  });
+
   describe("repeated --name validation", () => {
     it("rejects colliding hostnames before starting the proxy or app", () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-name-collision-"));
@@ -5941,6 +6162,113 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(result.stderr).toContain("Invalid JSON");
       }
     });
+
+    it("requires an active route with --running", () => {
+      const options = { cwd: tmpDir, env: { ...getEnv(), PORTLESS_PREFIX: "" } };
+      const routePath = path.join(tmpDir, "routes.json");
+      const originDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-get-origin-"));
+      try {
+        fs.writeFileSync(
+          routePath,
+          JSON.stringify([
+            {
+              hostname: "backend.localhost",
+              port: 4321,
+              pid: process.pid,
+              cwd: originDir,
+              worktreeRoot: originDir,
+              branch: "team-a/login",
+            },
+          ])
+        );
+
+        const plain = run(["get", "backend", "--running"], options);
+        expect(plain.status, plain.stderr).toBe(0);
+        expect(plain.stdout.trim()).toMatch(/^https?:\/\/backend\.localhost(:\d+)?$/);
+
+        const active = run(["get", "backend", "--running", "--json"], options);
+        expect(active.status, active.stderr).toBe(0);
+        expect(JSON.parse(active.stdout)).toEqual({
+          name: "backend",
+          hostname: "backend.localhost",
+          url: plain.stdout.trim(),
+          port: 4321,
+          cwd: originDir,
+          worktreeRoot: originDir,
+          branch: "team-a/login",
+        });
+
+        fs.rmSync(originDir, { recursive: true, force: true });
+        const gone = run(["get", "backend", "--running", "--json"], options);
+        expect(gone.status, gone.stderr).toBe(0);
+        expect(JSON.parse(gone.stdout)).toEqual({
+          name: "backend",
+          hostname: "backend.localhost",
+          url: plain.stdout.trim(),
+          port: 4321,
+          cwd: originDir,
+          worktreeRoot: originDir,
+          branch: "team-a/login",
+          state: "live-missing-dir",
+        });
+      } finally {
+        fs.rmSync(originDir, { recursive: true, force: true });
+      }
+    });
+
+    it("exits 1 with empty stdout when --running finds no active route", () => {
+      const options = { cwd: tmpDir, env: { ...getEnv(), PORTLESS_PREFIX: "" } };
+      const routePath = path.join(tmpDir, "routes.json");
+
+      const missing = run(["get", "backend", "--running"], options);
+      expect(missing.status).toBe(1);
+      expect(missing.stdout).toBe("");
+      expect(missing.stderr).toContain("No active route for backend.localhost");
+
+      fs.writeFileSync(
+        routePath,
+        JSON.stringify([{ hostname: "backend.localhost", port: 4321, pid: 2147483647 }])
+      );
+      const dead = run(["get", "backend", "--running"], options);
+      expect(dead.status).toBe(1);
+      expect(dead.stdout).toBe("");
+      expect(dead.stderr).toContain("No active route for backend.localhost");
+
+      const composed = run(["get", "backend"], options);
+      expect(composed.status, composed.stderr).toBe(0);
+      expect(composed.stdout.trim()).toMatch(/^https?:\/\/backend\.localhost(:\d+)?$/);
+    });
+
+    it.skipIf(!hasGit())(
+      "keeps the linked worktree directory label across a branch switch and detached HEAD",
+      () => {
+        const repo = path.join(tmpDir, "main");
+        const linked = path.join(tmpDir, "wt-lane");
+        fs.mkdirSync(repo, { recursive: true });
+        runGit(repo, ["init", "-b", "main"]);
+        fs.writeFileSync(
+          path.join(repo, "portless.json"),
+          JSON.stringify({ worktree: { prefix: "directory" } })
+        );
+        runGit(repo, ["add", "portless.json"]);
+        runGit(repo, ["commit", "-m", "init"]);
+        runGit(repo, ["worktree", "add", "-b", "feature-a", linked]);
+
+        const hostnameIn = (cwd: string) => {
+          const result = run(["get", "app", "--json"], { cwd, env: getEnv() });
+          expect(result.status, result.stderr).toBe(0);
+          return (JSON.parse(result.stdout) as { hostname: string }).hostname;
+        };
+
+        expect(hostnameIn(linked)).toBe("wt-lane.app.localhost");
+        runGit(linked, ["checkout", "-b", "feature-b"]);
+        expect(hostnameIn(linked)).toBe("wt-lane.app.localhost");
+        runGit(linked, ["checkout", "--detach"]);
+        expect(hostnameIn(linked)).toBe("wt-lane.app.localhost");
+        expect(hostnameIn(repo)).toBe("app.localhost");
+      },
+      30_000
+    );
   });
 
   describe("--name flag", () => {
@@ -7990,6 +8318,142 @@ describe("CLI", { timeout: 15_000 }, () => {
       } finally {
         fs.rmSync(root, { recursive: true, force: true });
         fs.rmSync(stateDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("app port strategy and range", () => {
+    let stateDir: string;
+    let proxy: Awaited<ReturnType<typeof startMockProxy>>;
+
+    beforeEach(async () => {
+      stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-app-port-"));
+      proxy = await startMockProxy(stateDir);
+      fs.writeFileSync(path.join(stateDir, "proxy.port"), String(proxy.port));
+    });
+
+    afterEach(async () => {
+      await stopChild(proxy.child);
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    });
+
+    const appEnv = (extra: Record<string, string | undefined> = {}) => {
+      const env: Record<string, string | undefined> = { ...process.env };
+      for (const key of Object.keys(env)) {
+        if (key.startsWith("npm_") || key.startsWith("PNPM_")) delete env[key];
+      }
+      env.PORTLESS_STATE_DIR = stateDir;
+      env.PORTLESS_HTTPS = "0";
+      env.PORTLESS_SYNC_HOSTS = "0";
+      env.PORTLESS_PREFIX = "";
+      env.PORTLESS = undefined;
+      env.PORTLESS_QUIET = undefined;
+      env.NO_COLOR = "1";
+      return { ...env, ...extra };
+    };
+
+    it("assigns the bottom sequential port and the next port to a concurrent app", async () => {
+      const [min, max] = await freeConsecutiveRange(2);
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-sequential-"));
+      const firstDir = path.join(root, "first");
+      const secondDir = path.join(root, "second");
+      const holdScript = path.join(root, "hold.cjs");
+      const onceScript = path.join(root, "once.cjs");
+      const config = { appPortStrategy: "sequential", appPortRange: [min, max] };
+      fs.mkdirSync(firstDir);
+      fs.mkdirSync(secondDir);
+      fs.writeFileSync(path.join(firstDir, "portless.json"), JSON.stringify(config));
+      fs.writeFileSync(path.join(secondDir, "portless.json"), JSON.stringify(config));
+      fs.writeFileSync(holdScript, "setInterval(() => {}, 1000);\n");
+      fs.writeFileSync(onceScript, "console.log(process.env.PORT);\n");
+      let first: ReturnType<typeof spawn> | undefined;
+      try {
+        first = spawn(
+          process.execPath,
+          [CLI_PATH, "run", "--name", "first", process.execPath, holdScript],
+          { cwd: firstDir, env: appEnv(), stdio: ["ignore", "pipe", "pipe"] }
+        );
+        let firstStderr = "";
+        first.stderr?.on("data", (chunk) => (firstStderr += chunk.toString()));
+        for (let i = 0; i < 60 && !firstStderr.includes("Using port"); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        expect(firstStderr).toContain(`Using port ${min} (sequential in ${min}-${max})`);
+
+        const second = run(["run", "--name", "second", process.execPath, onceScript], {
+          cwd: secondDir,
+          env: appEnv(),
+        });
+        expect(second.status, second.stderr).toBe(0);
+        expect(second.stderr).toContain(`Using port ${min + 1} (sequential in ${min}-${max})`);
+        expect(second.stdout.trim()).toBe(String(min + 1));
+      } finally {
+        if (first) await stopChild(first);
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    it("keeps a stable port across restarts and lets a fixed port win", async () => {
+      const [min, max] = await freeConsecutiveRange(6);
+      const fixedPort = await getFreePort();
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-stable-"));
+      const scriptPath = path.join(dir, "port.cjs");
+      fs.writeFileSync(scriptPath, "console.log(process.env.PORT);\n");
+      fs.writeFileSync(
+        path.join(dir, "portless.json"),
+        JSON.stringify({ appPortStrategy: "sequential", appPortRange: [max, max] })
+      );
+      const strategyEnv = {
+        PORTLESS_APP_PORT_STRATEGY: "stable",
+        PORTLESS_APP_PORT_RANGE: `${min}-${max}`,
+      };
+      const banner = (stderr: string) => stderr.match(/Using port (\d+) \(([^)]+)\)/);
+      try {
+        const first = run(["run", "--name", "steady", process.execPath, scriptPath], {
+          cwd: dir,
+          env: appEnv(strategyEnv),
+        });
+        expect(first.status, first.stderr).toBe(0);
+        expect(banner(first.stderr)?.[2]).toBe(`stable in ${min}-${max}`);
+        const port = Number(banner(first.stderr)?.[1]);
+        expect(port).toBeGreaterThanOrEqual(min);
+        expect(port).toBeLessThanOrEqual(max);
+        expect(first.stdout.trim()).toBe(String(port));
+
+        const second = run(["run", "--name", "steady", process.execPath, scriptPath], {
+          cwd: dir,
+          env: appEnv(strategyEnv),
+        });
+        expect(second.status, second.stderr).toBe(0);
+        expect(banner(second.stderr)?.[1]).toBe(String(port));
+
+        const fixed = run(["run", "--name", "steady", process.execPath, scriptPath], {
+          cwd: dir,
+          env: appEnv({ ...strategyEnv, PORTLESS_APP_PORT: String(fixedPort) }),
+        });
+        expect(fixed.status, fixed.stderr).toBe(0);
+        expect(fixed.stderr).toContain(`Using port ${fixedPort} (fixed)`);
+        expect(fixed.stdout.trim()).toBe(String(fixedPort));
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    it("rejects a config that sets both appPort and appPortStrategy", () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-app-port-invalid-"));
+      try {
+        fs.writeFileSync(
+          path.join(dir, "portless.json"),
+          JSON.stringify({ appPort: 4321, appPortStrategy: "stable" })
+        );
+        const result = run(["get", "app"], { cwd: dir, env: appEnv() });
+        expect(result.status).toBe(1);
+        expect(result.stdout).toBe("");
+        expect(result.stderr).toContain(
+          '"appPort" fixes the port, so "appPortStrategy" has nothing to decide'
+        );
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
       }
     });
   });

@@ -160,7 +160,7 @@ portless run next dev   # -> https://fix-ui.myapp.localhost
 
 No config changes needed. Put `portless run` in `package.json` once and it works in all worktrees.
 
-Only the last `/` segment of the branch is used by default. Set `worktree.prefix` to `"branch"` to use the whole branch. Use `--prefix <label>` or `PORTLESS_PREFIX` to set the label yourself (`""` for none), including outside a worktree.
+Only the last `/` segment of the branch is used by default. Set `worktree.prefix` to `"branch"` to use the whole branch, or `"directory"` to use the worktree directory name, which keeps the hostname stable across branch switches, a detached HEAD, and `main` or `master`; all three styles apply only in linked worktrees. Use `--prefix <label>` or `PORTLESS_PREFIX` to set the label yourself (`""` for none), including outside a worktree.
 
 When a label exists, the hostname layout is selected in this order:
 
@@ -169,7 +169,7 @@ When a label exists, the hostname layout is selected in this order:
 3. `worktree.base` inserts the label before a matching DNS suffix. With `"base": "myapp"`, `api.myapp` becomes `api.fix-ui.myapp`. Matching ignores case and respects label boundaries; unrelated names use the default layout.
 4. The default prepends the label, producing `fix-ui.api.myapp`.
 
-`--no-worktree` wins over `--prefix` and `PORTLESS_PREFIX`. In bare and `run` launches, it skips worktree naming but keeps normal launch configuration. Named launches use the supplied hostname unchanged, with or without the flag. `get --no-worktree` skips config loading as well as naming. Without it, `get` reads worktree config from the current directory, including workspace root defaults, not the named service's package; `cd` into a package to use its per-app options. Invalid config fails instead of printing a guessed URL. Worktree options inherit from the workspace root into package directories, and a package's own config applies in a root multi-app startup. Duplicate proxied hostnames fail before app startup. Use unique app names or, when a worktree template is active, include `{name}`.
+`--no-worktree` wins over `--prefix` and `PORTLESS_PREFIX`. In bare and `run` launches, it skips worktree naming but keeps normal launch configuration. Named launches use the supplied hostname unchanged, with or without the flag. `get --no-worktree` skips config loading as well as naming. Without it, `get` reads worktree config from the current directory, including workspace root defaults, not the named service's package; `cd` into a package to use its per-app options. Invalid config fails instead of printing a guessed URL. Worktree options inherit from the workspace root into package directories, and a package's own config applies in a root multi-app startup. Duplicate proxied hostnames fail before app startup. Use unique app names or, when a worktree template is active, include `{name}`. A conflicting route error names the existing route's directory and branch when it has them, and says when that directory no longer exists, which usually means a removed worktree.
 
 ### Bypassing portless
 
@@ -186,7 +186,7 @@ period.
 ## How It Works
 
 1. `portless proxy start` starts an HTTPS reverse proxy on port 443 as a background daemon. Auto-elevates with sudo on macOS/Linux; falls back to port 1355 if sudo is unavailable. Use `--no-tls` for plain HTTP on port 80. Configurable with `-p` / `--port` or the `PORTLESS_PORT` env var. The proxy also auto-starts when you run an app.
-2. `portless <name> <cmd>` assigns a random free port (4000-4999) via the `PORT` env var and registers the app with the proxy
+2. `portless <name> <cmd>` assigns a free port via the `PORT` env var and registers the app with the proxy. Ports are random in the 4000-4999 range by default, or use `appPortStrategy` (`stable` or `sequential`) within `appPortRange`
 3. The browser hits `https://<name>.localhost`; the proxy forwards to the app's assigned port
 
 Outside LAN mode, the proxy and its HTTP redirect listener bind only to the IPv4 and IPv6 loopback addresses, `127.0.0.1` and `::1`. They do not accept connections through LAN, VPN, or other network interfaces.
@@ -242,6 +242,8 @@ Portless stores its state (routes, PID file, port file) in `~/.portless`. When t
 | `PORTLESS_PORT`              | Override the default proxy port (default: 443 with HTTPS, 80 without)                  |
 | `PORTLESS_QUIET`             | Set to `1` to hide startup status lines (same as `--quiet`)                            |
 | `PORTLESS_APP_PORT`          | Use a fixed port for the app; several proxied apps need per-app `appPort`              |
+| `PORTLESS_APP_PORT_STRATEGY` | `random`, `stable`, or `sequential`; a fixed port always wins                          |
+| `PORTLESS_APP_PORT_RANGE`    | Port range as `min-max` (e.g. `4200-4999`, default 4000-4999)                          |
 | `PORTLESS_PORT_VAR`          | Rename the app port variable (same as `--port-var`, default: `PORT`)                   |
 | `PORTLESS_HOST_VAR`          | Rename the app host variable (same as `--host-var`, default: `HOST`)                   |
 | `PORTLESS_PREFIX`            | Set the worktree prefix (`""` for none, same as `--prefix`)                            |
@@ -424,13 +426,14 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 | `portless <name> <cmd> [args...]`                 | Run app at `https://<name>.localhost` (auto-starts proxy)                           |
 | `portless get <name>`                             | Print URL for a service (for cross-service wiring)                                  |
 | `portless get <name> --no-worktree`               | Print URL without worktree config or naming                                         |
-| `portless get <name> --json`                      | Print name, hostname, URL, and active route port as JSON                            |
+| `portless get <name> --running`                   | Exit 1 when no active route serves the resolved hostname                            |
+| `portless get <name> --json`                      | Print name, hostname, URL, origin fields, and route state as JSON                   |
 | `portless env`                                    | Print shell exports for sibling processes (CA trust, LAN mode)                      |
 | `portless env <name>`                             | Also export `PORTLESS_URL` for a service                                            |
 | `portless env VAR=name [VAR=name...]`             | Resolve service URLs into your own variable names                                   |
 | `portless env --json`                             | Print the same variables as JSON                                                    |
 | `portless list`                                   | Show active routes and uptime                                                       |
-| `portless list --json`                            | Print routes as JSON                                                                |
+| `portless list --json`                            | Print routes as JSON, including origin fields and `live-missing-dir` state          |
 | `portless doctor`                                 | Check proxy, routes, DNS, CA trust, and LAN prerequisites                           |
 | `portless trust`                                  | Add local CA to system trust store (for HTTPS)                                      |
 | `portless trust --device`                         | Trust the local CA on a phone or other device (QR code)                             |
@@ -484,7 +487,9 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 
 `--port-var` and `--host-var` also work in zero-arg and multi-app mode. They win over `PORTLESS_PORT_VAR`, `PORTLESS_HOST_VAR`, and the config fields `portVar` and `hostVar`.
 
-`portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. Prune and clean stop recorded ngrok, cloudflared, and NetBird tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
+`portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. A live route whose recorded directory no longer exists is reported and kept without signaling its PID; stop the process yourself, or override the route with `portless run --force`. Prune and clean stop recorded ngrok, cloudflared, and NetBird tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
+
+`portless get <name>` prints a composed URL and exits 0 whether or not anything serves that hostname. With `--running`, it requires an active route for the resolved hostname: a match prints the URL (or JSON with `--json`) and exits 0, and a miss prints nothing to stdout, writes `No active route for <hostname>` to stderr, and exits 1. Usage errors exit 2. JSON output includes `cwd`, `worktreeRoot`, and `branch` when the route records them, and `state: "live-missing-dir"` when the owning process is alive but its recorded directory is gone.
 
 App ports referenced by stale Tailscale Serve or Funnel records stay reserved, even after the dev server stops. Automatic assignment skips them, and fixed-port registration refuses them even with `--force`. Run `portless prune` to clean up stale shares before reusing their ports.
 
@@ -514,19 +519,21 @@ portless completion fish > ~/.config/fish/completions/portless.fish
 
 Optional config file. Portless looks for it in the current directory; `worktree` options also inherit from the workspace root into package directories.
 
-| Field      | Type    | Default                    | Description                                              |
-| ---------- | ------- | -------------------------- | -------------------------------------------------------- |
-| `name`     | string  | inferred from package.json | Base app name (worktree prefix still applies)            |
-| `script`   | string  | `"dev"`                    | Name of a package.json script to run                     |
-| `appPort`  | number  | auto-assigned              | Fixed port for the child process                         |
-| `portVar`  | string  | `PORT`                     | Environment variable that carries the app port           |
-| `hostVar`  | string  | `HOST`                     | Environment variable that carries the app host           |
-| `proxy`    | boolean | auto-detected              | Whether to route through the proxy (`false` for tasks)   |
-| `apps`     | object  |                            | Overrides for workspace packages, keyed by relative path |
-| `worktree` | object  |                            | Worktree label style and hostname layout                 |
-| `turbo`    | boolean | `true`                     | Set `false` to use direct spawning instead of turborepo  |
+| Field             | Type               | Default                    | Description                                                                |
+| ----------------- | ------------------ | -------------------------- | -------------------------------------------------------------------------- |
+| `name`            | string             | inferred from package.json | Base app name (worktree prefix still applies)                              |
+| `script`          | string             | `"dev"`                    | Name of a package.json script to run                                       |
+| `appPort`         | number             | auto-assigned              | Fixed port for the child process                                           |
+| `appPortStrategy` | string             | `"random"`                 | Port strategy when `appPort` is unset: `random`, `stable`, or `sequential` |
+| `appPortRange`    | `[number, number]` | `[4000, 4999]`             | Inclusive port range for automatic assignment                              |
+| `portVar`         | string             | `PORT`                     | Environment variable that carries the app port                             |
+| `hostVar`         | string             | `HOST`                     | Environment variable that carries the app host                             |
+| `proxy`           | boolean            | auto-detected              | Whether to route through the proxy (`false` for tasks)                     |
+| `apps`            | object             |                            | Overrides for workspace packages, keyed by relative path                   |
+| `worktree`        | object             |                            | Worktree label style and hostname layout                                   |
+| `turbo`           | boolean            | `true`                     | Set `false` to use direct spawning instead of turborepo                    |
 
-Each `apps` entry has the same shape (`name`, `script`, `appPort`, `portVar`, `hostVar`, `proxy`, `worktree`). When `apps` is present, top-level fields apply only in single-app mode; the top-level `worktree` sets defaults for every app, and app entries override it by key.
+Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `portVar`, `hostVar`, `proxy`, `worktree`). When `apps` is present, top-level fields apply only in single-app mode; the top-level `worktree` sets defaults for every app, app entries override it by key, top-level `appPortStrategy` applies to entries that set neither `appPort` nor `appPortStrategy`, and top-level `appPortRange` applies to entries that set no `appPortRange`.
 
 ### package.json "portless" key
 
@@ -536,7 +543,7 @@ Instead of a separate `portless.json`, you can add a `"portless"` key to your `p
 { "portless": "myapp" }
 ```
 
-An object supports all per-app fields (`name`, `script`, `appPort`, `portVar`, `hostVar`, `proxy`, `worktree`):
+An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `portVar`, `hostVar`, `proxy`, `worktree`):
 
 ```json
 { "portless": { "name": "myapp", "script": "dev:app" } }
@@ -545,6 +552,8 @@ An object supports all per-app fields (`name`, `script`, `appPort`, `portVar`, `
 Precedence (closest wins): CLI flags > the package's own config > the root config's `apps` entry (when run from the workspace root) > defaults. The package's own config is the first available source in that directory: `portless.json`, `.config/portless.json`, or the `package.json` `"portless"` key.
 
 For the port and host variable names: `--port-var` and `--host-var` > `PORTLESS_PORT_VAR` and `PORTLESS_HOST_VAR` > package config `portVar` and `hostVar` > `PORT` and `HOST`.
+
+For the port strategy: `PORTLESS_APP_PORT_STRATEGY` and `PORTLESS_APP_PORT_RANGE` > package config > root `apps` entry > `"random"` and `[4000, 4999]`. A fixed port from `--app-port`, `PORTLESS_APP_PORT`, or `appPort` wins over the strategy, and setting `appPort` with `appPortStrategy` in the same config object is an error.
 
 ## Troubleshooting
 
