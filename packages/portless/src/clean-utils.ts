@@ -131,8 +131,6 @@ function removeCABundleFiles(dir: string): string[] {
   return failures;
 }
 
-const CA_LOCK_STALE_MS = 60_000;
-
 /** Return whether a ca.lock directory is actively held by a live process. */
 function isLiveCALock(lockDir: string): boolean {
   let stat: fs.Stats;
@@ -142,11 +140,10 @@ function isLiveCALock(lockDir: string): boolean {
     return false;
   }
   if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-  if (Date.now() - stat.mtimeMs > CA_LOCK_STALE_MS) return false;
   try {
     const owner = fs.readFileSync(path.join(lockDir, "owner"), "utf-8").trim();
-    const pid = Number(owner.split(":")[0]);
-    if (!Number.isInteger(pid) || pid <= 0) return false;
+    const pid = Number(/^([1-9]\d*)(?::\S+)?$/.exec(owner)?.[1]);
+    if (!Number.isInteger(pid) || pid > 0x7fffffff) return false;
     process.kill(pid, 0);
     return true;
   } catch (error) {
@@ -172,17 +169,19 @@ export function removePortlessStateFiles(
   if (!isCleanableStateDir(dir)) return [dir];
 
   const failures: string[] = [];
+  const caLockPath = path.join(dir, "ca.lock");
+  const liveCALock = !options.preserveCAIdentity && isLiveCALock(caLockPath);
+  if (liveCALock) failures.push(caLockPath);
+  const preserveCAIdentity = Boolean(options.preserveCAIdentity) || liveCALock;
+
   for (const f of PORTLESS_STATE_FILES) {
-    if (options.preserveCAIdentity && CA_IDENTITY_FILES.has(f)) continue;
+    if (preserveCAIdentity && CA_IDENTITY_FILES.has(f)) continue;
     if (options.preserveProxyRuntime && PROXY_RUNTIME_FILES.has(f)) continue;
     if (options.preserveRoutes && ROUTE_FILES.has(f)) continue;
     const file = path.join(dir, f);
     try {
-      if (f === "routes.lock") {
+      if (f === "routes.lock" || f === "ca.lock") {
         fs.rmSync(file, { recursive: true, force: true });
-      } else if (f === "ca.lock") {
-        if (isLiveCALock(file)) failures.push(file);
-        else fs.rmSync(file, { recursive: true, force: true });
       } else {
         fs.unlinkSync(file);
       }

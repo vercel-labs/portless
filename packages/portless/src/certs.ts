@@ -105,10 +105,10 @@ function isCALockStale(owner: string | undefined, mtimeMs: number): boolean {
 
   try {
     process.kill(pid, 0);
+    return false;
   } catch (err: unknown) {
-    if (isErrnoException(err) && err.code === "ESRCH") return true;
+    return isErrnoException(err) && err.code === "ESRCH";
   }
-  return age > CA_LOCK_STALE_MS * 2;
 }
 
 function isSameCALock(a: fs.Stats, b: fs.Stats): boolean {
@@ -2533,7 +2533,7 @@ export function untrustCA(
   }
 
   const runningInWSL = isWSL();
-  try {
+  const runRemoval = (): { removed: boolean; error?: string } => {
     let result: { removed: boolean; error?: string };
     if (process.platform === "darwin") {
       result = untrustCAMacOS(caCertPath, options?.macos);
@@ -2557,6 +2557,11 @@ export function untrustCA(
       if (canonicalStateDir !== stateDir) clearTrustMarker(stateDir);
     }
     return result;
+  };
+  try {
+    return isCleanableStateDir(canonicalStateDir)
+      ? withCALock(canonicalStateDir, runRemoval)
+      : runRemoval();
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     return { removed: false, error: message };

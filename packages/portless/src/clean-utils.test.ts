@@ -360,20 +360,26 @@ describe("removePortlessStateFiles", () => {
     expect(fs.existsSync(path.join(tmpDir, "server.pem"))).toBe(false);
   });
 
-  it("reports a live CA lock and removes it once the owner file is gone", () => {
+  it("reports a live CA lock, preserves CA identity, and removes it once the owner file is gone", () => {
     const lockDir = path.join(tmpDir, "ca.lock");
     const ownerPath = path.join(lockDir, "owner");
     const owner = `${process.pid}:test-token`;
     fs.mkdirSync(lockDir);
     fs.writeFileSync(ownerPath, owner);
+    fs.writeFileSync(path.join(tmpDir, "ca.pem"), "certificate");
+    fs.writeFileSync(path.join(tmpDir, "ca-key.pem"), "private key");
 
     expect(removePortlessStateFiles(tmpDir)).toEqual([lockDir]);
     expect(fs.readFileSync(ownerPath, "utf-8")).toBe(owner);
+    expect(fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8")).toBe("certificate");
+    expect(fs.readFileSync(path.join(tmpDir, "ca-key.pem"), "utf-8")).toBe("private key");
 
     fs.unlinkSync(ownerPath);
 
     expect(removePortlessStateFiles(tmpDir)).toEqual([]);
     expect(fs.existsSync(lockDir)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "ca-key.pem"))).toBe(false);
   });
 });
 
