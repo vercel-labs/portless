@@ -1133,16 +1133,17 @@ function probeHostsSyncAuth(
         ...(tls ? { rejectUnauthorized: false } : {}),
       },
       (res) => {
+        const isPortless = res.headers[PORTLESS_HEADER.toLowerCase()] === "1";
         const expectedProof = token ? createHostsSyncProof(token, challenge) : null;
         const suppliedProof = res.headers[HOSTS_SYNC_AUTH_PROOF_HEADER];
         const available =
-          res.headers[PORTLESS_HEADER.toLowerCase()] === "1" &&
+          isPortless &&
           typeof suppliedProof === "string" &&
           expectedProof !== null &&
           isValidHostsSyncToken(suppliedProof) &&
           crypto.timingSafeEqual(Buffer.from(suppliedProof), Buffer.from(expectedProof));
         res.resume();
-        res.on("end", () => resolve(available ? "available" : "mute"));
+        res.on("end", () => resolve(available ? "available" : isPortless ? "mute" : "absent"));
         res.on("error", () => resolve("mute"));
       }
     );

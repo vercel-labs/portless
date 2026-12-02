@@ -147,6 +147,20 @@ describe("hosts-sync internal client", () => {
     expect(posts).toBe(0);
   });
 
+  it("reports absent when a non-portless HTTP server answers on the port", async () => {
+    const dir = createDir();
+    writeHostsSyncToken(dir, "a".repeat(64));
+    let posts = 0;
+    const server = await listenHttp((req, res) => {
+      if (req.method === "POST") posts += 1;
+      res.writeHead(404);
+      res.end();
+    });
+
+    expect(await triggerHostsSync(server.port, false, dir)).toBe("absent");
+    expect(posts).toBe(0);
+  });
+
   it("shares one 500 ms deadline across capability discovery and the privileged request", async () => {
     const dir = createDir();
     const token = "a".repeat(64);
