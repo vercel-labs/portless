@@ -93,6 +93,7 @@ export interface ProcessTunnelSpec {
   readonly help: string;
   readonly runHelp?: string;
   readonly extraFlags?: readonly ProcessTunnelExtraFlag[];
+  readonly preservesHostHeader?: boolean;
   readonly versionArgs: readonly string[];
   readonly validateReady?: (result: TunnelCommandResult) => void;
   readonly prepare?: (options: TunnelStartOptions) => void;
@@ -477,12 +478,16 @@ function extractLocaltunnelUrl(output: string): string | null {
 }
 
 const DATUM_TUNNEL_READY_PATTERN = /tunnel ready[^:\n]*:\s*(https?:\/\/[^\s"'<>]+)/i;
+const DATUM_PROXY_PROBE_PATTERN =
+  /\bproxy (?:not )?responding\b[^\n]*\[(https?:\/\/[^\s\]"'<>]+)\]/i;
 const DATUM_URL_LINE_PATTERN =
   /^\s*(?:(?:public\s+)?url:\s*)?(https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:datumproxy\.net|tunnels\.datum\.net)(?:\/\S*)?)\s*$/im;
 
 function extractDatumUrl(output: string): string | null {
   const ready = output.match(DATUM_TUNNEL_READY_PATTERN);
   if (ready) return parsePublicHttpUrl(ready[1]);
+  const probe = output.match(DATUM_PROXY_PROBE_PATTERN);
+  if (probe) return parsePublicHttpUrl(probe[1]);
   const line = output.match(DATUM_URL_LINE_PATTERN);
   return line ? parsePublicHttpUrl(line[1]) : null;
 }
@@ -594,6 +599,7 @@ const netbird = defineProcessTunnel({
   install: "https://netbird.io/download",
   help: "Share the app via NetBird",
   extraFlags: [netbirdPasswordFlag, netbirdPinFlag, netbirdGroupsFlag],
+  preservesHostHeader: true,
   versionArgs: ["status", "--json"],
   validateReady: (result) => {
     let status: string | undefined;
@@ -648,6 +654,7 @@ const localtunnel = defineProcessTunnel({
   install: "npm install -g localtunnel",
   help: "Share the app publicly via localtunnel",
   runHelp: "Share the app publicly via localtunnel (requires lt)",
+  preservesHostHeader: true,
   versionArgs: ["--version"],
   buildArgs: (localPort) => ["--port", String(localPort)],
   extractUrl: extractLocaltunnelUrl,
@@ -671,6 +678,7 @@ const datum = defineProcessTunnel({
   install: "https://github.com/datum-cloud/app",
   help: "Share the app publicly via Datum",
   runHelp: "Share the app publicly via Datum (requires datum-connect)",
+  preservesHostHeader: true,
   versionArgs: ["--version"],
   buildArgs: (localPort) => ["tunnel", "listen", "--endpoint", `127.0.0.1:${localPort}`],
   extractUrl: extractDatumUrl,

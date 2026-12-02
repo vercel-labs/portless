@@ -7377,12 +7377,15 @@ describe("CLI", { timeout: 15_000 }, () => {
           fs.writeFileSync(
             path.join(binDir, "datum-connect"),
             [
-              "#!/bin/sh",
-              'if [ "$1" = "--version" ]; then echo 0.1.0; exit 0; fi',
-              'echo "Verifying connectivity..."',
-              'echo "[https://not-ready.datumproxy.net]"',
-              'echo "Tunnel ready after 8 sec: https://stub-datum.datumproxy.net"',
-              "while true; do sleep 1; done",
+              "#!/usr/bin/env node",
+              'if (process.argv.includes("--version")) { console.log("0.1.0"); process.exit(0); }',
+              'const epIdx = process.argv.indexOf("--endpoint");',
+              'const endpoint = epIdx >= 0 ? process.argv[epIdx + 1] : "127.0.0.1:0";',
+              'console.log("Setting up tunnel...");',
+              'console.log("Verifying connectivity...");',
+              "console.log(`  ... origin not reachable (0s) [http://${endpoint}]: connection refused`);",
+              'console.log("  ... proxy not responding (0s) [https://stub-datum.datumproxy.net]: HTTP 503");',
+              "setInterval(() => {}, 1000);",
               "",
             ].join("\n"),
             { mode: 0o755 }
@@ -7411,7 +7414,7 @@ describe("CLI", { timeout: 15_000 }, () => {
               "--datum",
               process.execPath,
               "-e",
-              `require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ localtunnelUrl: process.env.PORTLESS_LOCALTUNNEL_URL, datumUrl: process.env.PORTLESS_DATUM_URL, localtunnelFlag: process.env.PORTLESS_LOCALTUNNEL, datumFlag: process.env.PORTLESS_DATUM }));setInterval(() => {}, 1000);`,
+              `require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ localtunnelUrl: process.env.PORTLESS_LOCALTUNNEL_URL, datumUrl: process.env.PORTLESS_DATUM_URL, localtunnelFlag: process.env.PORTLESS_LOCALTUNNEL, datumFlag: process.env.PORTLESS_DATUM, viteAllowedHosts: process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS }));setInterval(() => {}, 1000);`,
             ],
             {
               env: cliEnv,
@@ -7444,11 +7447,11 @@ describe("CLI", { timeout: 15_000 }, () => {
 
           expect(output).toContain("localtunnel -> https://stub-lt.loca.lt");
           expect(output).toContain("Datum -> https://stub-datum.datumproxy.net");
-          expect(output).not.toContain("not-ready.datumproxy.net");
           expect(captured.localtunnelUrl, output).toBe("https://stub-lt.loca.lt");
           expect(captured.datumUrl, output).toBe("https://stub-datum.datumproxy.net");
           expect(captured.localtunnelFlag).toBeUndefined();
           expect(captured.datumFlag).toBeUndefined();
+          expect(captured.viteAllowedHosts).toBe("stub-lt.loca.lt");
 
           let route: { tunnels?: Record<string, { url?: string; pid?: number }> } | undefined;
           for (let i = 0; i < 40; i++) {

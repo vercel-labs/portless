@@ -83,7 +83,7 @@ localtunnel sharing runs `lt --port <port>` and requires the `lt` CLI from `npm 
 
 Datum sharing runs `datum-connect tunnel listen --endpoint 127.0.0.1:<port>` and requires the `datum-connect` CLI (https://github.com/datum-cloud/app) authenticated with `datum-connect auth login`. Portless sets `PORTLESS_DATUM_URL` on the child and records the tunnel PID for cleanup on exit and by `portless prune`. Use `PORTLESS_DATUM=1` to enable it by default or `0` to disable it.
 
-With Vite and Tailscale or Funnel, the active share hostname fills `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`, so the shared URL loads. This applies to `--tailscale`, `--funnel`, `PORTLESS_TAILSCALE=1`, and `PORTLESS_FUNNEL=1`. Vite treats that variable as one host before 8.1, so the share hostname takes the slot while `localhost` stays allowed and custom TLDs are not added during sharing. ngrok and Cloudflare rewrite the upstream `Host` header to the local app hostname, so the local TLD allowlist already covers them.
+With Vite and Tailscale, Funnel, NetBird, localtunnel, or Datum, the active share hostname fills `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`, so the shared URL loads. Vite treats that variable as one host before 8.1, so the share hostname takes the slot while `localhost` stays allowed and custom TLDs are not added during sharing. ngrok and Cloudflare rewrite the upstream `Host` header to the local app hostname, so the local TLD allowlist already covers them.
 
 portless writes its own status lines to stderr, so stdout carries only your app's output. A non-empty `NO_COLOR` disables color, while `FORCE_COLOR=0` disables it and `FORCE_COLOR=1` forces it.
 

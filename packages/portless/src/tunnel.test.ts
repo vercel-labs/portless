@@ -755,16 +755,36 @@ describe("datum", () => {
     );
   });
 
-  it("ignores the connectivity probe and the loopback origin", () => {
+  it("extracts the public URL from connectivity verification before the local app answers", () => {
+    expect(
+      datum.extractUrl(
+        [
+          "Verifying connectivity...",
+          "  ... origin not reachable (0s) [http://127.0.0.1:4123]: connection refused",
+          "  ... proxy not responding (0s) [https://feast-large-ytc91.datumproxy.net]: HTTP 503",
+        ].join("\n")
+      )
+    ).toBe("https://feast-large-ytc91.datumproxy.net");
+  });
+
+  it("ignores unrelated bracketed URLs and the loopback origin", () => {
     expect(
       datum.extractUrl(
         [
           "Verifying connectivity...",
           "[https://not-ready.datumproxy.net]",
-          "Origin: 127.0.0.1:4123",
+          "  ... origin not reachable (0s) [http://127.0.0.1:4123]: connection refused",
         ].join("\n")
       )
     ).toBeNull();
+  });
+
+  it("marks backends that preserve the public Host header", () => {
+    expect(ngrok.preservesHostHeader).toBeFalsy();
+    expect(cloudflare.preservesHostHeader).toBeFalsy();
+    expect(netbird.preservesHostHeader).toBe(true);
+    expect(localtunnel.preservesHostHeader).toBe(true);
+    expect(datum.preservesHostHeader).toBe(true);
   });
 
   it("accepts a bare public URL line", () => {

@@ -2323,6 +2323,10 @@ async function runApp(
   for (const run of tunnelRuns) {
     if (run.proc && !run.handled) shareEnv[run.request.spec.urlEnv] = run.proc.url;
   }
+  const viteShareUrl =
+    tailscaleUrl ??
+    tunnelRuns.find((run) => run.request.spec.preservesHostHeader && run.proc && !run.handled)?.proc
+      ?.url;
   const caPath = tls ? path.join(stateDir, "ca.pem") : undefined;
   const built = childEnv(
     {
@@ -2334,7 +2338,7 @@ async function runApp(
       lan: lanMode,
       shareEnv,
     },
-    { naming: envVarNaming, shareUrl: tailscaleUrl, caPath }
+    { naming: envVarNaming, shareUrl: viteShareUrl, caPath }
   );
   reporter.status(chalk.gray(`Running: ${built.display} ${prepared.args.join(" ")}\n`));
 
