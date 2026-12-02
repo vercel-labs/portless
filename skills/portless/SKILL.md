@@ -566,16 +566,17 @@ Portless auto-injects the right `--port` flag and, when needed, a matching `--ho
 
 For other frameworks that don't read `PORT`, pass the port manually:
 
-- **Webpack Dev Server**: use `--port $PORT` in the `package.json` script that portless runs (`"dev": "webpack serve --port $PORT"`, then `portless run pnpm dev`)
+- **Webpack Dev Server**: use `--port $PORT` in the `package.json` script that portless runs in a POSIX shell (`"dev": "webpack serve --port $PORT"`, then `portless run pnpm dev`)
+- **Laravel**: rename the port and host variables with `portless run --port-var SERVER_PORT --host-var SERVER_HOST php artisan serve`
 - **Custom servers**: read `process.env.PORT` and listen on it
 
-`$PORT` (or the variable chosen by `--port-var`) has to expand after portless assigns it. When `$PORT` appears on the `portless` command line, including in a `package.json` script such as `"storybook": "portless run storybook dev -p $PORT"`, the shell that reads the line expands it before portless starts. The app then gets the outer `PORT` value, which is usually empty. On macOS and Linux, single-quote the command and run it through a shell, so the inner shell expands `$PORT` after portless sets it:
+`$PORT` (or the variable chosen by `--port-var`) has to expand after portless assigns it. When `$PORT` appears on the `portless` command line, including in a `package.json` script such as `"storybook": "portless run storybook dev -p $PORT"`, the shell that reads the line expands it before portless starts. The `-p` argument then receives the outer `PORT` value, which is usually empty, even though portless still sets `PORT` in the child environment. On macOS and Linux, single-quote the command and run it through a shell, so the inner shell expands `$PORT` after portless sets it:
 
 ```bash
 portless run sh -c 'storybook dev -p $PORT'
 ```
 
-Portless finds a supported framework from the first word of the command, looking past package runners such as `npx` and `pnpm exec`. It does not look inside `sh -c`, so a wrapped command gets no injected flags, even when the program inside is supported. `portless run sh -c 'wrangler dev'` leaves Wrangler on its default port, and the route returns 502. Leave supported frameworks unwrapped, or pass their flags inside the wrapped command: `portless run sh -c 'wrangler dev --port $PORT --ip $HOST'`.
+Portless finds a supported framework from the first word of the command, looking past package runners such as `npx` and `pnpm exec`. It does not look inside `sh -c`, so a wrapped command gets no injected flags, even when the program inside is supported. `portless run sh -c 'wrangler dev'` leaves Wrangler on its default port, so requests to the route return 502 unless `appPort` matches it. Leave supported frameworks unwrapped, or pass their flags inside the wrapped command: `portless run sh -c 'wrangler dev --port $PORT --ip $HOST'`.
 
 ### Permission errors
 

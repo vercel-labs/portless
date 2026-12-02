@@ -1568,7 +1568,7 @@ ${colors.bold("Notes:")}
   On Linux, Node under a non-root user's home directory (such as nvm, fnm,
   volta, or mise) uses a systemd user service (systemctl --user) that resolves
   node from PATH at startup, avoiding SELinux enforcing denials. User services
-  start at login (run loginctl enable-linger <user> to start at boot) and
+  start at login (run loginctl enable-linger <username> to start at boot) and
   require unprivileged port access or --port 1024 or higher.
   Linux systemd units allow 5 starts per 60 seconds
   (StartLimitIntervalSec=60, StartLimitBurst=5).
