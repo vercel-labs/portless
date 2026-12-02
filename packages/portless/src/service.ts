@@ -1223,9 +1223,9 @@ function prepareServiceState(stateDir: string): void {
   if (unsafe) throw new Error(`Cannot install the service with state in ${stateDir}: ${unsafe}`);
 }
 
-function prepareTrust(stateDir: string): void {
+function prepareTrust(stateDir: string, tlds: readonly string[]): void {
   try {
-    ensureCerts(stateDir);
+    ensureCerts(stateDir, { tlds });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
@@ -1294,7 +1294,7 @@ async function installService(
   prepareServiceState(spec.stateDir);
 
   if (spec.config.useHttps && !spec.config.customCertPath) {
-    prepareTrust(spec.stateDir);
+    prepareTrust(spec.stateDir, spec.config.tlds);
   }
 
   if (spec.platform === "darwin") {
