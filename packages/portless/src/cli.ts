@@ -2264,6 +2264,11 @@ async function runApp(
 
   const cleanupTailscaleAndRoutes = () => {
     try {
+      store.updateRoute(hostname, { tunnelPending: null });
+    } catch {
+      void 0;
+    }
+    try {
       if (tailscaleRecord) {
         const result = store.releaseOwnedTailscaleShare(
           hostname,
@@ -2349,6 +2354,14 @@ async function runApp(
     }
   }
 
+  if (tunnelRuns.length > 0) {
+    try {
+      store.updateRoute(hostname, { tunnelPending: true });
+    } catch {
+      void 0;
+    }
+  }
+
   for (const run of tunnelRuns) {
     try {
       run.proc = await run.t.start(port, {
@@ -2386,6 +2399,14 @@ async function runApp(
       for (const started of tunnelRuns) stopTunnelProcess(started.proc?.child);
       cleanupTailscaleAndRoutes();
       process.exit(1);
+    }
+  }
+
+  if (tunnelRuns.length > 0) {
+    try {
+      store.updateRoute(hostname, { tunnelPending: null });
+    } catch {
+      void 0;
     }
   }
 

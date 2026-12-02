@@ -114,6 +114,8 @@ export interface RouteMapping extends RouteInfo {
   cloudflarePid?: number;
   netbirdUrl?: string;
   netbirdPid?: number;
+  /** Set while a public tunnel for this route starts or runs, so its port stays reserved. */
+  tunnelPending?: true;
 }
 
 type RouteMetadataPatch = {
@@ -130,6 +132,7 @@ type RouteMetadataPatch = {
   cloudflarePid?: number | null;
   netbirdUrl?: string | null;
   netbirdPid?: number | null;
+  tunnelPending?: true | null;
 };
 
 /** A live route that holds a port in the range a forced registration wants. */
@@ -226,9 +229,23 @@ function recordedTunnelPids(route: RouteMapping): number[] {
   );
 }
 
-/** Whether a recorded public tunnel for the route still runs and can forward to its port. */
+/** Whether the route records a public tunnel at all, running or not. */
+function hasRecordedTunnel(route: RouteMapping): boolean {
+  return (
+    route.tunnelPending === true ||
+    route.ngrokUrl !== undefined ||
+    route.cloudflareUrl !== undefined ||
+    route.netbirdUrl !== undefined ||
+    recordedTunnelPids(route).length > 0
+  );
+}
+
+/** Whether a recorded public tunnel for the route still runs or is still starting. */
 function hasLiveRecordedTunnel(route: RouteMapping): boolean {
-  return recordedTunnelPids(route).some((tunnelPid) => isPidAlive(tunnelPid));
+  return (
+    (!isOwnerStale(route) && route.tunnelPending === true) ||
+    recordedTunnelPids(route).some((tunnelPid) => isPidAlive(tunnelPid))
+  );
 }
 
 /** What a stored route record means right now. */
@@ -623,7 +640,11 @@ export class RouteStore {
           }
           const kept = routes.flatMap((route): RouteMapping[] => {
             if (!hostnames.includes(route.hostname) || isOwnerStale(route)) return [route];
-            if (hasTailscaleShare(route) && route.pid !== pid) return [{ ...route, retired: true }];
+            if ((hasTailscaleShare(route) || hasLiveRecordedTunnel(route)) && route.pid !== pid) {
+              const retired: RouteMapping = { ...route, retired: true };
+              delete retired.tunnelPending;
+              return [retired];
+            }
             return [];
           });
           for (const hostname of hostnames) {
@@ -695,8 +716,11 @@ export class RouteStore {
             !isOwnerStale(route) &&
             !hostnames.includes(route.hostname)
         );
-        const portHasShare = routes.some(
-          (route) => route.port === existing.port && hasTailscaleShare(route)
+        const portHasShareOrTunnel = routes.some(
+          (route) =>
+            route.port === existing.port &&
+            (hasTailscaleShare(route) ||
+              (!isOwnerStale(route) ? hasRecordedTunnel(route) : hasLiveRecordedTunnel(route)))
         );
         if (
           existing.pid !== 0 &&
@@ -704,7 +728,7 @@ export class RouteStore {
           existing.port <= range[1] &&
           !BLOCKED_PORTS.has(existing.port) &&
           !portHeldElsewhere &&
-          !portHasShare &&
+          !portHasShareOrTunnel &&
           !owners.some((owner) => owner.pid === existing.pid && owner.port === existing.port)
         ) {
           owners.push({
@@ -728,7 +752,24 @@ export class RouteStore {
   }
 
   /**
+   * Whether a stored route still holds `port` through a Tailscale share or a
+   * public tunnel. Fails closed if the table cannot be trusted or read.
+   */
+  private portHeldByShareOrTunnel(port: number): boolean {
+    let routes: RouteMapping[];
+    try {
+      routes = this.loadTrustedRoutes({ includeStale: true });
+    } catch {
+      return true;
+    }
+    return routes.some(
+      (route) => route.port === port && (hasTailscaleShare(route) || hasLiveRecordedTunnel(route))
+    );
+  }
+
+  /**
    * Poll until a signaled owner has fully exited together with every recorded
+   * tunnel, nothing else in the table claims the port through a share or a live
    * tunnel, and its port is free again. Returns the first reclaimed port.
    */
   private async waitForReclaimedPort(
@@ -739,6 +780,7 @@ export class RouteStore {
       for (const owner of owners) {
         if (isPidAlive(owner.pid)) continue;
         if (owner.tunnelPids.some((tunnelPid) => isPidAlive(tunnelPid))) continue;
+        if (this.portHeldByShareOrTunnel(owner.port)) continue;
         if (await isPortFree(owner.port)) return owner.port;
       }
       if (Date.now() >= deadline) return undefined;
@@ -1016,6 +1058,10 @@ export class RouteStore {
         if (fields.netbirdPid === null) delete route.netbirdPid;
         else if (fields.netbirdPid !== undefined) route.netbirdPid = fields.netbirdPid;
       }
+      if ("tunnelPending" in fields) {
+        if (fields.tunnelPending === null) delete route.tunnelPending;
+        else if (fields.tunnelPending !== undefined) route.tunnelPending = fields.tunnelPending;
+      }
       return { value: undefined, changed: true };
     });
   }
@@ -1038,6 +1084,7 @@ export class RouteStore {
       delete route.cloudflarePid;
       delete route.netbirdUrl;
       delete route.netbirdPid;
+      delete route.tunnelPending;
       delete route.tailscaleUrl;
       delete route.tailscaleShare;
       delete route.tailscaleSharePending;
@@ -1047,15 +1094,30 @@ export class RouteStore {
     });
   }
 
+  /**
+   * Remove the routes for `hostnames`, skipping entries owned by another pid.
+   * A live route whose recorded tunnel still runs is retired instead, so its
+   * port stays reserved until that tunnel exits.
+   */
   remove(hostnames: readonly string[], ownerPid?: number): void {
     this.mutateRoutes((routes) => {
-      const kept = routes.filter(
-        (route) =>
-          !hostnames.includes(route.hostname) ||
-          isOwnerStale(route) ||
-          (ownerPid !== undefined && route.pid !== ownerPid)
-      );
-      const changed = kept.length !== routes.length;
+      let changed = false;
+      const kept: RouteMapping[] = [];
+      for (const route of routes) {
+        const targeted =
+          hostnames.includes(route.hostname) &&
+          !isOwnerStale(route) &&
+          (ownerPid === undefined || route.pid === ownerPid);
+        if (!targeted) {
+          kept.push(route);
+          continue;
+        }
+        changed = true;
+        if (!recordedTunnelPids(route).some((tunnelPid) => isPidAlive(tunnelPid))) continue;
+        const retired: RouteMapping = { ...route, retired: true };
+        delete retired.tunnelPending;
+        kept.push(retired);
+      }
       routes.length = 0;
       routes.push(...kept);
       return { value: undefined, changed };
