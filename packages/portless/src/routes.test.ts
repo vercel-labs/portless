@@ -122,6 +122,24 @@ describe("RouteStore", () => {
       }
     );
 
+    it.skipIf(process.platform === "win32")(
+      "rejects a symlinked or world-writable routes file",
+      () => {
+        store.ensureDir();
+        const target = path.join(tmpDir, "target.json");
+        fs.writeFileSync(target, "[]");
+        fs.symlinkSync(target, store.getRoutesPath());
+
+        expect(() => store.loadTrustedRoutes()).toThrow("Refusing symlinked file");
+
+        fs.rmSync(store.getRoutesPath());
+        fs.writeFileSync(store.getRoutesPath(), "[]");
+        fs.chmodSync(store.getRoutesPath(), 0o666);
+
+        expect(() => store.loadTrustedRoutes()).toThrow("writable by others");
+      }
+    );
+
     it("returns empty array when routes file does not exist", () => {
       expect(store.loadRoutes()).toEqual([]);
     });
