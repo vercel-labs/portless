@@ -1,8 +1,12 @@
 import net from "node:net";
-import { describe, it, expect, afterEach, vi } from "vitest";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { describe, it, expect, afterEach, beforeEach, vi, type MockInstance } from "vitest";
 import {
   createLoopbackConnection,
   escapeHtml,
+  explainUnsafeStateDir,
+  findStateDirProblem,
   formatUptime,
   formatUrl,
   isErrnoException,
@@ -12,6 +16,18 @@ import {
   parsePort,
   resolveUserHome,
 } from "./utils.js";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    lstatSync: vi.fn(actual.lstatSync),
+    readFileSync: vi.fn(actual.readFileSync),
+    readlinkSync: vi.fn(actual.readlinkSync),
+  };
+});
+
+const actualFs = await vi.importActual<typeof import("node:fs")>("node:fs");
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -597,4 +613,212 @@ describe("createLoopbackConnection", () => {
       }
     }
   );
+});
+
+type FakeEntry = { uid: number; mode: number; type?: "dir" | "link" };
+
+const CURRENT_UID = 1000;
+const OVERFLOW_UID = 65534;
+const STATE_DIR = "/home/agent/.portless";
+const TMP_STATE_DIR = "/tmp/agent/.portless";
+const NAMESPACE_UID_MAP = "      1000          0          1\n";
+
+function fakeStat(entry: FakeEntry): fs.Stats {
+  return {
+    uid: entry.uid,
+    mode: entry.mode,
+    isDirectory: () => (entry.type ?? "dir") === "dir",
+    isSymbolicLink: () => entry.type === "link",
+  } as unknown as fs.Stats;
+}
+
+function missing(target: string): Error {
+  return Object.assign(new Error(`ENOENT: no such file or directory, lstat '${target}'`), {
+    code: "ENOENT",
+  });
+}
+
+function installFs(entries: Record<string, FakeEntry>): void {
+  vi.mocked(fs.lstatSync).mockImplementation(((target: fs.PathLike) => {
+    const entry = entries[String(target)];
+    if (!entry) throw missing(String(target));
+    return fakeStat(entry);
+  }) as typeof fs.lstatSync);
+}
+
+function installProc(files: Record<string, string | null>): void {
+  vi.mocked(fs.readFileSync).mockImplementation(((target: fs.PathLike) => {
+    const content = files[String(target)];
+    if (content === undefined || content === null) throw missing(String(target));
+    return content;
+  }) as typeof fs.readFileSync);
+}
+
+function installReadlink(links: Record<string, string>): void {
+  vi.mocked(fs.readlinkSync).mockImplementation(((target: fs.PathLike) => {
+    const link = links[String(target)];
+    if (link === undefined) throw missing(String(target));
+    return link;
+  }) as typeof fs.readlinkSync);
+}
+
+function installNamespace(
+  uidMap: string | null = NAMESPACE_UID_MAP,
+  overflowUid: string | null = "65534\n"
+): void {
+  installProc({ "/proc/self/uid_map": uidMap, "/proc/sys/kernel/overflowuid": overflowUid });
+}
+
+function pathTree(
+  stateDir: string,
+  owners: Record<string, FakeEntry> = {}
+): Record<string, FakeEntry> {
+  const entries: Record<string, FakeEntry> = { "/": { uid: 0, mode: 0o755 } };
+  for (let current = path.dirname(stateDir); current !== "/"; current = path.dirname(current)) {
+    entries[current] = { uid: CURRENT_UID, mode: 0o755 };
+  }
+  entries[stateDir] = { uid: CURRENT_UID, mode: 0o755 };
+  return { ...entries, ...owners };
+}
+
+describe("state directory trust", () => {
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  let getuidSpy: MockInstance<() => number> | undefined;
+
+  function setPlatform(platform: NodeJS.Platform): void {
+    Object.defineProperty(process, "platform", { value: platform, configurable: true });
+  }
+
+  beforeEach(() => {
+    setPlatform("linux");
+    getuidSpy = process.getuid
+      ? vi.spyOn(process, "getuid").mockReturnValue(CURRENT_UID)
+      : undefined;
+  });
+
+  afterEach(() => {
+    vi.mocked(fs.lstatSync).mockImplementation(actualFs.lstatSync);
+    vi.mocked(fs.readFileSync).mockImplementation(actualFs.readFileSync);
+    vi.mocked(fs.readlinkSync).mockImplementation(actualFs.readlinkSync);
+    Object.defineProperty(process, "platform", platformDescriptor);
+    getuidSpy?.mockRestore();
+    getuidSpy = undefined;
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    ["home directory ancestors", STATE_DIR, { "/home": { uid: OVERFLOW_UID, mode: 0o755 } }],
+    ["root ancestors", STATE_DIR, { "/": { uid: OVERFLOW_UID, mode: 0o755 } }],
+    ["sticky shared ancestors", TMP_STATE_DIR, { "/tmp": { uid: OVERFLOW_UID, mode: 0o1777 } }],
+  ] as Array<[string, string, Record<string, FakeEntry>]>)(
+    "trusts an unmapped overflow UID on %s inside a Linux user namespace",
+    (_label, stateDir, owners) => {
+      installNamespace();
+      installFs(pathTree(stateDir, owners));
+      expect(findStateDirProblem(stateDir)).toBeNull();
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "honors a custom overflow UID from /proc when it is unmapped",
+    () => {
+      installNamespace(NAMESPACE_UID_MAP, "65535\n");
+      installFs(
+        pathTree(STATE_DIR, {
+          "/home": { uid: 65535, mode: 0o755 },
+          "/home/agent": { uid: 65535, mode: 0o755 },
+        })
+      );
+      expect(findStateDirProblem(STATE_DIR)).toBeNull();
+      installFs(pathTree(STATE_DIR, { "/home": { uid: OVERFLOW_UID, mode: 0o755 } }));
+      expect(findStateDirProblem(STATE_DIR)).toEqual({ reason: "unsafe-parent", path: "/home" });
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "falls back to 65534 when /proc/sys/kernel/overflowuid is unreadable",
+    () => {
+      installNamespace(NAMESPACE_UID_MAP, null);
+      installFs(pathTree(STATE_DIR, { "/home": { uid: OVERFLOW_UID, mode: 0o755 } }));
+      expect(findStateDirProblem(STATE_DIR)).toBeNull();
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a state directory owned by the overflow UID inside a Linux user namespace",
+    () => {
+      installNamespace();
+      installFs({ ...pathTree(STATE_DIR), [STATE_DIR]: { uid: OVERFLOW_UID, mode: 0o755 } });
+      expect(findStateDirProblem(STATE_DIR)).toEqual({ reason: "foreign-owner", path: STATE_DIR });
+    }
+  );
+
+  it.skipIf(process.platform === "win32")("rejects a world-writable state directory", () => {
+    installNamespace();
+    installFs({ ...pathTree(STATE_DIR), [STATE_DIR]: { uid: CURRENT_UID, mode: 0o777 } });
+    expect(findStateDirProblem(STATE_DIR)).toEqual({
+      reason: "writable-by-others",
+      path: STATE_DIR,
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a non-sticky world-writable overflow-owned ancestor",
+    () => {
+      installNamespace();
+      installFs(pathTree(STATE_DIR, { "/home": { uid: OVERFLOW_UID, mode: 0o777 } }));
+      expect(findStateDirProblem(STATE_DIR)).toEqual({ reason: "unsafe-parent", path: "/home" });
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "accepts a caller-owned symlink under overflow-owned ancestors",
+    () => {
+      const link = "/home/agent/current";
+      installNamespace();
+      installFs({
+        "/": { uid: 0, mode: 0o755 },
+        "/home": { uid: OVERFLOW_UID, mode: 0o755 },
+        "/home/agent": { uid: OVERFLOW_UID, mode: 0o755 },
+        [link]: { uid: CURRENT_UID, mode: 0o777, type: "link" },
+        [STATE_DIR]: { uid: CURRENT_UID, mode: 0o755 },
+      });
+      installReadlink({ [link]: STATE_DIR });
+      expect(explainUnsafeStateDir(link)).toBeNull();
+    }
+  );
+
+  it.skipIf(process.platform === "win32")("rejects a symlink owned by the overflow UID", () => {
+    const link = "/home/agent/current";
+    installNamespace();
+    installFs({
+      "/": { uid: 0, mode: 0o755 },
+      "/home": { uid: OVERFLOW_UID, mode: 0o755 },
+      "/home/agent": { uid: OVERFLOW_UID, mode: 0o755 },
+      [link]: { uid: OVERFLOW_UID, mode: 0o777, type: "link" },
+    });
+    expect(explainUnsafeStateDir(link)).toBe(`other users can redirect it through ${link}`);
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    ["a standard Linux host", "linux", "         0          0 4294967295\n"],
+    ["a user namespace that maps the overflow UID", "linux", "0 1000 1\n1 100000 65536\n"],
+    ["an unreadable uid map", "linux", null],
+    ["an empty uid map", "linux", ""],
+    ["a malformed uid map line", "linux", "0 1000 1\n0 1000\n"],
+    ["a darwin host", "darwin", NAMESPACE_UID_MAP],
+  ] as Array<[string, NodeJS.Platform, string | null]>)(
+    "rejects a 65534-owned ancestor on %s",
+    (_label, platform, uidMap) => {
+      setPlatform(platform);
+      installNamespace(uidMap);
+      installFs(pathTree(STATE_DIR, { "/home": { uid: OVERFLOW_UID, mode: 0o755 } }));
+      expect(findStateDirProblem(STATE_DIR)).toEqual({ reason: "unsafe-parent", path: "/home" });
+    }
+  );
+
+  it("skips ownership checks on win32", () => {
+    setPlatform("win32");
+    installFs({ "/state": { uid: OVERFLOW_UID, mode: 0o777 } });
+    expect(findStateDirProblem("/state")).toBeNull();
+  });
 });
