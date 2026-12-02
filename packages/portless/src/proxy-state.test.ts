@@ -3,12 +3,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_TLD, PORT_FILE, ProxyState, readProxyStateFile } from "./proxy-state.js";
-import { fixOwnership } from "./utils.js";
 
-vi.mock("./utils.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./utils.js")>();
-  return { ...actual, fixOwnership: vi.fn(actual.fixOwnership) };
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, fchownSync: vi.fn(actual.fchownSync) };
 });
+
+const actualFs = await vi.importActual<typeof import("node:fs")>("node:fs");
 
 describe("ProxyState", () => {
   let dir: string;
@@ -17,14 +18,26 @@ describe("ProxyState", () => {
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-proxy-state-"));
     state = new ProxyState(dir);
-    vi.mocked(fixOwnership).mockClear();
+    vi.mocked(fs.fchownSync).mockImplementation(actualFs.fchownSync);
+    vi.mocked(fs.fchownSync).mockClear();
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("hands all published state files back to the invoking user", () => {
+  it("hands all published state files back to the invoking sudo user via fchown", () => {
+    const fchown = vi.mocked(fs.fchownSync);
+    if (process.platform !== "win32") {
+      const uid = process.getuid?.() ?? 1000;
+      const gid = process.getgid?.() ?? uid;
+      vi.spyOn(process, "getuid").mockReturnValue(0);
+      vi.stubEnv("SUDO_UID", String(uid));
+      vi.stubEnv("SUDO_GID", String(gid));
+      fchown.mockImplementation(() => undefined);
+    }
     state.publishListener(1234, 443, "start-time");
     state.publish({
       tls: true,
@@ -33,22 +46,15 @@ describe("ProxyState", () => {
       lanIp: "192.168.1.42",
       tlds: ["localhost", "test"],
     });
-    const paths = vi.mocked(fixOwnership).mock.calls.flat();
-    for (const name of [
-      "proxy.pid",
-      "proxy.port",
-      "proxy.tls",
-      "proxy.custom-cert",
-      "proxy.unprivileged",
-      "proxy.lan",
-      "proxy.tld",
-      "proxy.tlds",
-    ]) {
-      expect(
-        paths.some((file) => file.startsWith(path.join(dir, `${name}.`)) && file.endsWith(".tmp"))
-      ).toBe(true);
+    if (process.platform !== "win32") {
+      const uid = Number(process.env.SUDO_UID);
+      const gid = Number(process.env.SUDO_GID);
+      expect(fchown.mock.calls.length).toBeGreaterThanOrEqual(9);
+      for (const [, targetUid, targetGid] of fchown.mock.calls) {
+        expect(targetUid).toBe(uid);
+        expect(targetGid).toBe(gid);
+      }
     }
-    expect(paths).toContain(path.join(dir, "proxy.start.tmp"));
     expect(fs.readFileSync(path.join(dir, "proxy.start"), "utf-8")).toBe("start-time");
     state.reset();
     expect(fs.existsSync(path.join(dir, "proxy.start"))).toBe(false);
@@ -183,7 +189,7 @@ describe("ProxyState", () => {
       tlds: [DEFAULT_TLD],
     });
     expect(() => readProxyStateFile(path.join(dir, "proxy.port"))).toThrow(
-      "Unsafe proxy state file"
+      "Refusing symlinked file"
     );
     expect(fs.readFileSync(target, "utf-8")).toBe("sensitive.example");
   });

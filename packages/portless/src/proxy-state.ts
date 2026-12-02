@@ -1,8 +1,6 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
 import { HOSTS_SYNC_AUTH_FILE, HOSTS_SYNC_AUTH_TEMP_FILE } from "./hosts-sync-auth.js";
-import { fixOwnership, isErrnoException } from "./utils.js";
+import { openTrustedStateDir, withEnsuredStateDir, type TrustedStateDir } from "./state-dir.js";
 
 /** Default TLD when PORTLESS_TLD is not set. */
 export const DEFAULT_TLD = "localhost";
@@ -52,132 +50,140 @@ export type ProxySettings = {
   tlds: string[];
 };
 
-function hasEntry(dir: string, name: string): boolean {
-  try {
-    return fs.lstatSync(path.join(dir, name)).isFile();
-  } catch {
-    return false;
-  }
-}
-
+/** Read a proxy state file through its pinned directory handle, returning null when missing. */
 export function readProxyStateFile(file: string): string | null {
+  const dir = path.dirname(file);
+  const opened = openTrustedStateDir(dir);
+  if (opened.status === "missing") return null;
+  if (opened.status !== "ok") {
+    throw new Error(`Cannot use state directory ${dir}: ${opened.error}`);
+  }
   try {
-    const entry = fs.lstatSync(file);
-    if (entry.isSymbolicLink() || !entry.isFile()) {
-      throw new Error(`Unsafe proxy state file: ${file}`);
-    }
-    const flags =
-      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
-    const fd = fs.openSync(file, flags);
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.size > MAX_STATE_FILE_BYTES) {
-        throw new Error(`Unsafe proxy state file: ${file}`);
-      }
-      return fs.readFileSync(fd, "utf-8").trim();
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch (error) {
-    if (isErrnoException(error) && error.code === "ENOENT") return null;
-    throw error;
+    const content = opened.handle.readFile(path.basename(file), MAX_STATE_FILE_BYTES);
+    return content === null ? null : content.toString("utf-8").trim();
+  } finally {
+    opened.handle.close();
   }
 }
 
-function readEntry(dir: string, name: string): string | null {
+function readText(handle: TrustedStateDir, name: string): string | null {
   try {
-    return readProxyStateFile(path.join(dir, name)) || null;
+    return handle.readFile(name, MAX_STATE_FILE_BYTES)?.toString("utf-8").trim() || null;
   } catch {
     return null;
   }
 }
 
-function writeEntry(dir: string, name: string, contents: string): void {
-  const file = path.join(dir, name);
-  const tempPath = `${file}.${randomUUID()}.tmp`;
-  let created = false;
+function removeBestEffort(handle: TrustedStateDir, name: string): void {
   try {
-    const flags =
-      fs.constants.O_WRONLY |
-      fs.constants.O_CREAT |
-      fs.constants.O_EXCL |
-      (fs.constants.O_NOFOLLOW ?? 0);
-    const fd = fs.openSync(tempPath, flags, 0o644);
-    created = true;
-    try {
-      fs.writeFileSync(fd, contents);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fixOwnership(tempPath);
-    fs.renameSync(tempPath, file);
-  } catch (error) {
-    if (created) fs.rmSync(tempPath, { force: true });
-    throw error;
-  }
-}
-
-function removeEntry(dir: string, name: string): void {
-  try {
-    fs.unlinkSync(path.join(dir, name));
+    handle.removeFile(name);
   } catch {
     return;
   }
 }
 
-function setMarker(dir: string, name: string, enabled: boolean): void {
-  if (enabled) {
-    writeEntry(dir, name, "1");
-  } else {
-    removeEntry(dir, name);
+function setMarker(handle: TrustedStateDir, name: string, enabled: boolean): void {
+  if (enabled) handle.writeAtomicFile(name, "1");
+  else removeBestEffort(handle, name);
+}
+
+function parsePort(raw: string | null): number | null {
+  if (raw === null) return null;
+  const port = parseInt(raw, 10);
+  return isNaN(port) ? null : port;
+}
+
+function readTldsFrom(handle: TrustedStateDir): string[] {
+  const legacy = () => readText(handle, TLD_FILE) ?? DEFAULT_TLD;
+  const raw = readText(handle, TLDS_FILE);
+  if (raw === null) return [legacy()];
+  try {
+    const parsed: unknown = raw.startsWith("[")
+      ? JSON.parse(raw)
+      : raw
+          .split(/\r?\n/)
+          .flatMap((line) => line.split(","))
+          .map((line) => line.trim())
+          .filter(Boolean);
+    if (!Array.isArray(parsed)) return [legacy()];
+    const tlds: string[] = parsed.flatMap((value: unknown) => {
+      if (typeof value !== "string") return [];
+      try {
+        return parseTldList(value);
+      } catch {
+        console.warn(`Warning: ignoring invalid TLD entry in ${TLDS_FILE}`);
+        return [];
+      }
+    });
+    return tlds.length > 0 ? [...new Set(tlds)] : [DEFAULT_TLD];
+  } catch {
+    return [legacy()];
   }
+}
+
+function writeTldsTo(handle: TrustedStateDir, tlds: readonly string[]): void {
+  const unique = [...new Set(tlds)];
+  if (unique.length === 1 && unique[0] === DEFAULT_TLD) {
+    removeBestEffort(handle, TLDS_FILE);
+    removeBestEffort(handle, TLD_FILE);
+    return;
+  }
+  handle.writeAtomicFile(TLDS_FILE, unique.join("\n") + "\n");
+  handle.writeAtomicFile(TLD_FILE, unique[0] ?? DEFAULT_TLD);
 }
 
 /** Reads and writes the proxy's state directory. */
 export class ProxyState {
   readonly dir: string;
+  private readonly followSymlinks: boolean;
 
-  constructor(dir: string) {
+  constructor(dir: string, options?: { followSymlinks?: boolean }) {
     this.dir = dir;
+    this.followSymlinks = options?.followSymlinks ?? true;
   }
 
-  /** Read the persisted settings, falling back to defaults for absent files. */
+  private withOpen<T>(fallback: T, fn: (handle: TrustedStateDir) => T): T {
+    const opened = openTrustedStateDir(this.dir, { followSymlinks: this.followSymlinks });
+    if (opened.status !== "ok") return fallback;
+    try {
+      return fn(opened.handle);
+    } finally {
+      opened.handle.close();
+    }
+  }
+
+  /** Read the persisted settings from one pinned handle, falling back to defaults for absent files. */
   read(): ProxySettings {
-    return {
-      port: this.readPort(),
-      tls: this.readTls(),
-      customCert: this.readCustomCert(),
-      unprivileged: this.readUnprivileged(),
-      lanIp: this.readLanIp(),
-      tlds: this.readTlds(),
+    const defaults: ProxySettings = {
+      port: null,
+      tls: false,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
     };
+    return this.withOpen(defaults, (handle) => ({
+      port: parsePort(readText(handle, PORT_FILE)),
+      tls: handle.hasRegularFile(TLS_FILE),
+      customCert: handle.hasRegularFile(CUSTOM_CERT_FILE),
+      unprivileged: handle.hasRegularFile(UNPRIVILEGED_FILE),
+      lanIp: readText(handle, LAN_FILE),
+      tlds: readTldsFrom(handle),
+    }));
   }
 
   publishListener(pid: number, port: number, startTime: string | null): void {
-    const startPath = path.join(this.dir, START_FILE);
-    const tempPath = path.join(this.dir, START_TEMP_FILE);
-    const discardTemp = () => {
+    withEnsuredStateDir(this.dir, (handle) => {
       try {
-        fs.rmSync(tempPath, { force: true });
+        removeBestEffort(handle, START_TEMP_FILE);
+        if (startTime === null) removeBestEffort(handle, START_FILE);
+        else handle.writeAtomicFile(START_FILE, startTime);
       } catch {
-        return;
+        removeBestEffort(handle, START_FILE);
       }
-    };
-    try {
-      discardTemp();
-      if (startTime === null) {
-        fs.rmSync(startPath, { force: true });
-      } else {
-        fs.writeFileSync(tempPath, startTime, { encoding: "utf-8", mode: 0o644, flag: "wx" });
-        fixOwnership(tempPath);
-        fs.renameSync(tempPath, startPath);
-      }
-    } catch {
-      discardTemp();
-    }
-    writeEntry(this.dir, PID_FILE, String(pid));
-    writeEntry(this.dir, PORT_FILE, String(port));
-    fixOwnership(this.dir);
+      handle.writeAtomicFile(PID_FILE, String(pid));
+      handle.writeAtomicFile(PORT_FILE, String(port));
+    });
   }
 
   /** Persist what a freshly started proxy is serving. */
@@ -188,102 +194,58 @@ export class ProxyState {
     lanIp: string | null;
     tlds: readonly string[];
   }): void {
-    setMarker(this.dir, TLS_FILE, settings.tls);
-    setMarker(this.dir, CUSTOM_CERT_FILE, settings.tls && settings.customCert);
-    this.writeTlds(settings.tlds);
-    this.setLanIp(settings.lanIp);
-    setMarker(this.dir, UNPRIVILEGED_FILE, settings.unprivileged);
+    withEnsuredStateDir(this.dir, (handle) => {
+      setMarker(handle, TLS_FILE, settings.tls);
+      setMarker(handle, CUSTOM_CERT_FILE, settings.tls && settings.customCert);
+      writeTldsTo(handle, settings.tlds);
+      if (settings.lanIp) handle.writeAtomicFile(LAN_FILE, settings.lanIp);
+      else removeBestEffort(handle, LAN_FILE);
+      setMarker(handle, UNPRIVILEGED_FILE, settings.unprivileged);
+    });
   }
 
   /** Record the last known LAN IP, or clear the LAN marker with null. */
   setLanIp(ip: string | null): void {
-    if (ip) {
-      writeEntry(this.dir, LAN_FILE, ip);
-    } else {
-      removeEntry(this.dir, LAN_FILE);
-    }
+    withEnsuredStateDir(this.dir, (handle) => {
+      if (ip) handle.writeAtomicFile(LAN_FILE, ip);
+      else removeBestEffort(handle, LAN_FILE);
+    });
   }
 
   /** Clear the runtime markers a stopped proxy leaves behind, keeping the TLS marker an unprivileged proxy needs to stay HTTPS. */
   reset(): void {
-    for (const name of [START_FILE, START_TEMP_FILE]) {
-      try {
-        fs.rmSync(path.join(this.dir, name), { force: true });
-      } catch {
-        continue;
-      }
-    }
-    if (!hasEntry(this.dir, UNPRIVILEGED_FILE)) {
-      setMarker(this.dir, TLS_FILE, false);
-    }
-    setMarker(this.dir, CUSTOM_CERT_FILE, false);
-    this.writeTlds([DEFAULT_TLD]);
-    this.setLanIp(null);
+    this.withOpen<void>(undefined, (handle) => {
+      removeBestEffort(handle, START_FILE);
+      removeBestEffort(handle, START_TEMP_FILE);
+      if (!handle.hasRegularFile(UNPRIVILEGED_FILE)) removeBestEffort(handle, TLS_FILE);
+      removeBestEffort(handle, CUSTOM_CERT_FILE);
+      writeTldsTo(handle, [DEFAULT_TLD]);
+      removeBestEffort(handle, LAN_FILE);
+    });
   }
 
   readPort(): number | null {
-    const raw = readEntry(this.dir, PORT_FILE);
-    if (raw === null) return null;
-    const port = parseInt(raw, 10);
-    return isNaN(port) ? null : port;
+    return this.withOpen(null, (handle) => parsePort(readText(handle, PORT_FILE)));
   }
 
   readTls(): boolean {
-    return hasEntry(this.dir, TLS_FILE);
+    return this.withOpen(false, (handle) => handle.hasRegularFile(TLS_FILE));
   }
 
   readCustomCert(): boolean {
-    return hasEntry(this.dir, CUSTOM_CERT_FILE);
+    return this.withOpen(false, (handle) => handle.hasRegularFile(CUSTOM_CERT_FILE));
   }
 
   readUnprivileged(): boolean {
-    return hasEntry(this.dir, UNPRIVILEGED_FILE);
+    return this.withOpen(false, (handle) => handle.hasRegularFile(UNPRIVILEGED_FILE));
   }
 
   readLanIp(): string | null {
-    return readEntry(this.dir, LAN_FILE);
-  }
-
-  private readLegacyTld(): string {
-    return readEntry(this.dir, TLD_FILE) ?? DEFAULT_TLD;
+    return this.withOpen(null, (handle) => readText(handle, LAN_FILE));
   }
 
   readTlds(): string[] {
-    const raw = readEntry(this.dir, TLDS_FILE);
-    if (raw === null) return [this.readLegacyTld()];
-    try {
-      const parsed: unknown = raw.startsWith("[")
-        ? JSON.parse(raw)
-        : raw
-            .split(/\r?\n/)
-            .flatMap((line) => line.split(","))
-            .map((line) => line.trim())
-            .filter(Boolean);
-      if (!Array.isArray(parsed)) return [this.readLegacyTld()];
-      const tlds: string[] = parsed.flatMap((value: unknown) => {
-        if (typeof value !== "string") return [];
-        try {
-          return parseTldList(value);
-        } catch {
-          console.warn(`Warning: ignoring invalid TLD entry in ${TLDS_FILE}`);
-          return [];
-        }
-      });
-      return tlds.length > 0 ? [...new Set(tlds)] : [DEFAULT_TLD];
-    } catch {
-      return [this.readLegacyTld()];
-    }
-  }
-
-  private writeTlds(tlds: readonly string[]): void {
-    const unique = [...new Set(tlds)];
-    if (unique.length === 1 && unique[0] === DEFAULT_TLD) {
-      removeEntry(this.dir, TLDS_FILE);
-      removeEntry(this.dir, TLD_FILE);
-      return;
-    }
-    writeEntry(this.dir, TLDS_FILE, unique.join("\n") + "\n");
-    writeEntry(this.dir, TLD_FILE, unique[0] ?? DEFAULT_TLD);
+    return this.withOpen([DEFAULT_TLD], (handle) => readTldsFrom(handle));
   }
 }
 

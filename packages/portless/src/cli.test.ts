@@ -6374,7 +6374,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         fs.symlinkSync(target, path.join(tmpDir, "proxy.pid"));
         const stop = run(["proxy", "stop"], { cwd: tmpDir, env: proxyEnv() });
         expect(stop.status).toBe(1);
-        expect(stop.stderr).toContain("Unsafe proxy state file");
+        expect(stop.stderr).toContain("Refusing symlinked file");
         expect(stop.stderr).not.toContain("sensitive value");
         expect(fs.readFileSync(target, "utf-8")).toBe("sensitive value");
       }

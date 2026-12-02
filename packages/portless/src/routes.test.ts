@@ -21,6 +21,7 @@ vi.mock("node:fs", async (importOriginal) => {
     ...actual,
     mkdirSync: vi.fn(actual.mkdirSync),
     writeFileSync: vi.fn(actual.writeFileSync),
+    fstatSync: vi.fn(actual.fstatSync),
   };
 });
 
@@ -600,16 +601,18 @@ describe("RouteStore", () => {
     it("never exposes a partially written routes file to readers", async () => {
       await store.register({ hostnames: ["app.localhost"], pid: process.pid, port: 4001 });
       const stable = fs.readFileSync(store.getRoutesPath(), "utf-8");
-      fs.writeFileSync(`${store.getRoutesPath()}.tmp`, "stale", { mode: 0o444 });
       const write = vi.mocked(fs.writeFileSync);
       const writeActual = write.getMockImplementation()!;
       let observedDuringWrite: string | undefined;
       write.mockImplementation((target, data, options) => {
-        if (target !== `${store.getRoutesPath()}.tmp`) return writeActual(target, data, options);
+        if (typeof target !== "number" || !String(data).includes('"hostname"')) {
+          return writeActual(target, data, options);
+        }
         const text = String(data);
-        writeActual(target, text.slice(0, Math.floor(text.length / 2)), options);
+        const half = Math.floor(text.length / 2);
+        writeActual(target, text.slice(0, half), options);
         observedDuringWrite = fs.readFileSync(store.getRoutesPath(), "utf-8");
-        writeActual(target, text);
+        writeActual(target, text.slice(half), options);
       });
 
       try {
@@ -727,9 +730,11 @@ describe("RouteStore", () => {
             })
           ).rejects.toThrow("Cannot use state directory");
           expect(isAlive(otherPid)).toBe(true);
-          expect(store.loadRoutes().find((route) => route.hostname === "app.localhost")?.pid).toBe(
-            otherPid
-          );
+          const saved = JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8")) as {
+            hostname: string;
+            pid: number;
+          }[];
+          expect(saved.find((route) => route.hostname === "app.localhost")?.pid).toBe(otherPid);
         } finally {
           fs.chmodSync(tmpDir, 0o755);
           if (isAlive(otherPid)) process.kill(otherPid, "SIGTERM");
@@ -790,6 +795,141 @@ describe("RouteStore", () => {
         kill.mockRestore();
       }
     });
+
+    function seedForgedRoutes(file: string, pid: number): void {
+      fs.writeFileSync(
+        file,
+        JSON.stringify([{ hostname: "app.localhost", port: 4001, pid, registeredAt: Date.now() }])
+      );
+    }
+
+    it.skipIf(process.platform === "win32")(
+      "register --force refuses a symlinked routes file and spares the forged PID",
+      async () => {
+        const forgedPid = spawnSleeper();
+        try {
+          store.ensureDir();
+          const target = path.join(tmpDir, "forged.json");
+          seedForgedRoutes(target, forgedPid);
+          fs.symlinkSync(target, store.getRoutesPath());
+          await expect(
+            store.register({
+              hostnames: ["app.localhost"],
+              pid: process.pid,
+              port: 4002,
+              force: true,
+            })
+          ).rejects.toThrow("Refusing symlinked file");
+          expect(isAlive(forgedPid)).toBe(true);
+        } finally {
+          stop(forgedPid);
+        }
+      }
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "register --force refuses a world-writable routes file and spares the forged PID",
+      async () => {
+        const forgedPid = spawnSleeper();
+        try {
+          store.ensureDir();
+          seedForgedRoutes(store.getRoutesPath(), forgedPid);
+          fs.chmodSync(store.getRoutesPath(), 0o666);
+          await expect(
+            store.register({
+              hostnames: ["app.localhost"],
+              pid: process.pid,
+              port: 4002,
+              force: true,
+            })
+          ).rejects.toThrow("writable by others");
+          expect(isAlive(forgedPid)).toBe(true);
+        } finally {
+          stop(forgedPid);
+        }
+      }
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "register --force refuses a routes file owned by another user and spares the forged PID",
+      async () => {
+        const forgedPid = spawnSleeper();
+        const foreignUid = (process.getuid?.() ?? 0) + 4321;
+        const fstat = vi.mocked(fs.fstatSync);
+        const realFstat = fstat.getMockImplementation()!;
+        try {
+          store.ensureDir();
+          seedForgedRoutes(store.getRoutesPath(), forgedPid);
+          const routesIno = fs.statSync(store.getRoutesPath()).ino;
+          fstat.mockImplementation(((fd: number) => {
+            const stat = realFstat(fd) as fs.Stats;
+            return stat.isFile() && stat.ino === routesIno
+              ? Object.assign(stat, { uid: foreignUid })
+              : stat;
+          }) as unknown as typeof fs.fstatSync);
+          await expect(
+            store.register({
+              hostnames: ["app.localhost"],
+              pid: process.pid,
+              port: 4002,
+              force: true,
+            })
+          ).rejects.toThrow("Refusing file owned by another user");
+          expect(isAlive(forgedPid)).toBe(true);
+        } finally {
+          fstat.mockImplementation(realFstat);
+          stop(forgedPid);
+        }
+      }
+    );
+
+    it.skipIf(process.platform !== "linux")(
+      "keeps register --force on the pinned directory when its path is swapped mid-lock",
+      async () => {
+        const victimDir = path.join(tmpDir, "victim");
+        const movedDir = path.join(tmpDir, "victim-moved");
+        const attackerDir = path.join(tmpDir, "attacker");
+        const forgedPid = spawnSleeper();
+        try {
+          fs.mkdirSync(victimDir);
+          fs.mkdirSync(attackerDir);
+          seedForgedRoutes(path.join(attackerDir, "routes.json"), forgedPid);
+
+          const mkdir = vi.mocked(fs.mkdirSync);
+          const realMkdir = mkdir.getMockImplementation()!;
+          mkdir.mockImplementationOnce((target, options) => {
+            fs.renameSync(victimDir, movedDir);
+            fs.renameSync(attackerDir, victimDir);
+            return realMkdir(target, options);
+          });
+          try {
+            const { killedPids } = await new RouteStore(victimDir).register({
+              hostnames: ["app.localhost"],
+              pid: process.pid,
+              port: 4002,
+              force: true,
+            });
+            expect(fs.existsSync(movedDir)).toBe(true);
+            expect(killedPids).toEqual([]);
+            expect(isAlive(forgedPid)).toBe(true);
+            const victimRoutes = JSON.parse(
+              fs.readFileSync(path.join(movedDir, "routes.json"), "utf-8")
+            ) as { hostname: string; port: number; pid: number }[];
+            expect(victimRoutes).toEqual([
+              expect.objectContaining({ hostname: "app.localhost", port: 4002, pid: process.pid }),
+            ]);
+            const swapped = JSON.parse(
+              fs.readFileSync(path.join(victimDir, "routes.json"), "utf-8")
+            ) as { pid: number }[];
+            expect(swapped[0].pid).toBe(forgedPid);
+          } finally {
+            mkdir.mockImplementation(realMkdir);
+          }
+        } finally {
+          stop(forgedPid);
+        }
+      }
+    );
   });
 
   describe("remove", () => {
@@ -1105,7 +1245,7 @@ describe("RouteStore", () => {
         let lockMode: number | undefined;
         let ownerMode: number | undefined;
         write.mockImplementation((target, data, options) => {
-          if (typeof target === "number") {
+          if (typeof target === "number" && ownerMode === undefined && fs.existsSync(ownerPath())) {
             lockMode = fs.statSync(lockPath()).mode & 0o777;
             ownerMode = fs.statSync(ownerPath()).mode & 0o777;
           }
