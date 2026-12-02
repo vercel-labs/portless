@@ -138,6 +138,25 @@ function evictStaleCALock(stateDir: string, lockPath: string, ownerPath: string)
   return true;
 }
 
+function waitForExistingCALock(stateDir: string): void {
+  const lockPath = path.join(stateDir, CA_LOCK_DIR);
+  const ownerPath = path.join(lockPath, "owner");
+  const deadline = Date.now() + 10_000;
+  const sleep = new Int32Array(new SharedArrayBuffer(4));
+
+  while (true) {
+    const lock = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+    if (!lock) return;
+    if (!lock.isDirectory() || lock.isSymbolicLink()) return;
+    const owner = readCALockOwner(ownerPath);
+    if (isCALockStale(owner, lock.mtimeMs)) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for the CA lock: ${lockPath}`);
+    }
+    Atomics.wait(sleep, 0, 0, 25);
+  }
+}
+
 function withCALock<T>(stateDir: string, fn: () => T): T {
   const lockPath = path.join(stateDir, CA_LOCK_DIR);
   const ownerPath = path.join(lockPath, "owner");
@@ -166,7 +185,11 @@ function withCALock<T>(stateDir: string, fn: () => T): T {
       if (owner === ownerToken || (!ownerWritten && owner === undefined)) {
         const current = fs.lstatSync(lockPath, { throwIfNoEntry: false });
         if (current && isSameCALock(lock, current)) {
-          fs.rmSync(lockPath, { recursive: true, force: true });
+          try {
+            fs.rmSync(lockPath, { recursive: true, force: true });
+          } catch {
+            removeTempFiles(ownerPath);
+          }
         }
       }
     }
@@ -2559,9 +2582,8 @@ export function untrustCA(
     return result;
   };
   try {
-    return isCleanableStateDir(canonicalStateDir)
-      ? withCALock(canonicalStateDir, runRemoval)
-      : runRemoval();
+    if (isCleanableStateDir(canonicalStateDir)) waitForExistingCALock(canonicalStateDir);
+    return runRemoval();
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     return { removed: false, error: message };
