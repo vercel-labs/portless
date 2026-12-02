@@ -23,10 +23,11 @@ import {
   requireStateDir,
 } from "./utils.js";
 
-/** File permission mode for route and state files. */
+/** File permission mode for state files. */
 export const FILE_MODE = 0o644;
 
 const ROUTES_FILE = "routes.json";
+const ROUTES_FILE_MODE = 0o600;
 const LOCK_DIR = "routes.lock";
 const RANDOM_PORT_ATTEMPTS = 50;
 
@@ -551,7 +552,7 @@ export class RouteStore {
     handle.writeAtomicFile(
       ROUTES_FILE,
       JSON.stringify([...orderActiveFirst(routes), ...kept], null, 2),
-      FILE_MODE
+      ROUTES_FILE_MODE
     );
   }
 

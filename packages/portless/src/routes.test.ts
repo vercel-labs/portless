@@ -1590,6 +1590,10 @@ describe("RouteStore", () => {
         branch: "",
       });
 
+      if (process.platform !== "win32") {
+        expect(fs.statSync(store.getRoutesPath()).mode & 0o777).toBe(0o600);
+      }
+
       const raw = JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8")) as Array<{
         hostname: string;
         [key: string]: unknown;
