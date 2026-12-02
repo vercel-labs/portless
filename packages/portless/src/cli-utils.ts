@@ -1281,14 +1281,16 @@ function tokenizeWindowsCommandLine(commandLine: string): string[] {
 
 /** The executable a cmd.exe `/c` command line runs, with any outer quoting removed. */
 function cmdExecutableToken(commandLine: string): string {
-  const match = commandLine.match(/\/c\s+([\s\S]+)$/i);
+  const match = commandLine.match(/(?:^|\s)\/c\s+([\s\S]+)$/i);
   if (!match) return "";
+  const prefix = commandLine.slice(0, match.index ?? 0);
+  const hasStripFlag = /(?:^|\s)\/s(?=\s|$)/i.test(prefix);
   let cmdPart = (match[1] ?? "").trim();
-  if (cmdPart.startsWith('""') && cmdPart.endsWith('"')) {
-    cmdPart = cmdPart.slice(1, -1).trim();
-  } else if (cmdPart.startsWith('"') && cmdPart.endsWith('"')) {
+  if (cmdPart.startsWith('"') && cmdPart.endsWith('"') && cmdPart.length >= 2) {
     const quotes = cmdPart.split('"').length - 1;
-    if (quotes > 2) cmdPart = cmdPart.slice(1, -1).trim();
+    if (hasStripFlag || cmdPart.startsWith('""') || quotes > 2) {
+      cmdPart = cmdPart.slice(1, -1).trim();
+    }
   }
   if (cmdPart.startsWith('"')) {
     const close = cmdPart.indexOf('"', 1);

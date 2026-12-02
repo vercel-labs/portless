@@ -1179,6 +1179,7 @@ describe.skipIf(process.platform === "win32")("inspectProcessCommand", () => {
 
 describe("matchWindowsCommandLine", () => {
   const cmdWrapper = String.raw`cmd.exe /d /v:off /s /c ""C:\Users\Jane Doe\AppData\Roaming\npm\lt.cmd" --port 4123"`;
+  const cmdWrapperNoSpaces = String.raw`cmd.exe /d /v:off /s /c "C:\npm\lt.cmd --port 4123"`;
   const quotedShim = String.raw`cmd.exe /c "C:\Users\Jane Doe\lt.cmd"`;
   const unquotedShim = String.raw`cmd.exe /c C:\npm\lt.cmd --port 4123`;
   const unrelatedCmd = String.raw`cmd.exe /d /s /c "echo lt"`;
@@ -1188,6 +1189,8 @@ describe("matchWindowsCommandLine", () => {
   it("treats the cmd.exe wrapper from resolveWindowsSpawn as the shim's process tree", () => {
     expect(matchWindowsCommandLine("cmd", cmdWrapper, "lt")).toBe("match-tree");
     expect(matchWindowsCommandLine("cmd", cmdWrapper, "ngrok")).toBe("mismatch");
+    expect(matchWindowsCommandLine("cmd", cmdWrapperNoSpaces, "lt")).toBe("match-tree");
+    expect(matchWindowsCommandLine("cmd", cmdWrapperNoSpaces, "ngrok")).toBe("mismatch");
   });
 
   it("treats a quoted cmd.exe shim as a process tree", () => {

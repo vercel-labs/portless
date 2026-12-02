@@ -139,6 +139,7 @@ function defaultSpawner(
   if (process.platform === "win32") {
     const nativeKill = child.kill.bind(child);
     child.kill = ((signal?: NodeJS.Signals | number) => {
+      if (child.exitCode !== null || child.signalCode !== null) return false;
       if (child.pid) {
         killWindowsTree(child.pid);
         return true;

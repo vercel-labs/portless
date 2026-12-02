@@ -2354,7 +2354,7 @@ async function runApp(
     "PORTLESS_FUNNEL",
     ...PROCESS_TUNNEL_ENV_VARS,
   ]) {
-    delete childBaseEnv[key];
+    deleteEnvVar(childBaseEnv, key);
   }
 
   spawnCommand(prepared.args, {
