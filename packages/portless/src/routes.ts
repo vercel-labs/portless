@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import colors from "./colors.js";
+import { DEFAULT_APP_PORT_RANGE, type AppPortStrategy } from "./config.js";
 import { PID_FILE, PORT_FILE, START_FILE } from "./proxy-state.js";
 import {
   tailscaleShareFromRoute,
@@ -33,8 +34,6 @@ const LOCK_RETRY_CAP_MS = 100;
 /** File permission mode for route and state files. */
 export const FILE_MODE = 0o644;
 
-const MIN_APP_PORT = 4000;
-const MAX_APP_PORT = 4999;
 const RANDOM_PORT_ATTEMPTS = 50;
 
 const BLOCKED_PORTS: ReadonlySet<number> = new Set([
@@ -57,6 +56,44 @@ export async function isPortFree(port: number): Promise<boolean> {
     if (!free) return false;
   }
   return true;
+}
+
+/** 32-bit FNV-1a hash of a key's Unicode code points, so a name maps to a stable start port. */
+function hashKey(key: string): number {
+  let hash = 0x811c9dc5;
+  for (const char of key) {
+    hash = (hash ^ (char.codePointAt(0) ?? 0)) >>> 0;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Yield candidate ports in the order a strategy prefers. Every port in the
+ * range is yielded once, so an exhausted loop means nothing was left untried.
+ */
+export function* portCandidates(
+  strategy: AppPortStrategy,
+  range: readonly [number, number],
+  key: string
+): Generator<number> {
+  const [min, max] = range;
+  const size = max - min + 1;
+  if (strategy === "random") {
+    for (let i = 0; i < RANDOM_PORT_ATTEMPTS; i++) {
+      yield min + Math.floor(Math.random() * size);
+    }
+    for (let port = min; port <= max; port++) yield port;
+    return;
+  }
+  if (strategy === "sequential") {
+    for (let port = min; port <= max; port++) yield port;
+    return;
+  }
+  const start = hashKey(key) % size;
+  for (let i = 0; i < size; i++) {
+    yield min + ((start + i) % size);
+  }
 }
 
 export interface RouteMapping extends RouteInfo {
@@ -134,13 +171,17 @@ export function isValidUpstream(value: unknown): value is NonNullable<RouteInfo[
 
 /** Runtime check that a parsed JSON value is a valid RouteMapping. */
 function isValidRoute(value: unknown): value is RouteMapping {
+  if (typeof value !== "object" || value === null) return false;
+  const r = value as RouteMapping;
   return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as RouteMapping).hostname === "string" &&
-    typeof (value as RouteMapping).port === "number" &&
-    typeof (value as RouteMapping).pid === "number" &&
-    (!("upstream" in value) || isValidUpstream((value as RouteMapping).upstream))
+    typeof r.hostname === "string" &&
+    typeof r.port === "number" &&
+    typeof r.pid === "number" &&
+    (!("upstream" in value) || isValidUpstream(r.upstream)) &&
+    (!("cwd" in value) || (typeof r.cwd === "string" && r.cwd.length > 0)) &&
+    (!("worktreeRoot" in value) ||
+      (typeof r.worktreeRoot === "string" && r.worktreeRoot.length > 0)) &&
+    (!("branch" in value) || (typeof r.branch === "string" && r.branch.length > 0))
   );
 }
 
@@ -159,12 +200,37 @@ function isSameRouteRecord(a: RouteMapping, b: RouteMapping): boolean {
  * Whether the portless process that registered an entry is gone. A retired
  * record stays stale whatever runs under its PID now; aliases never go stale.
  */
-function isStaleRoute(route: RouteMapping): boolean {
+function isOwnerStale(route: RouteMapping): boolean {
   return route.retired === true || (route.pid !== 0 && !isPidAlive(route.pid));
 }
 
 function hasTailscaleShare(route: RouteMapping): boolean {
   return route.tailscaleShare !== undefined || route.tailscaleHttpsPort !== undefined;
+}
+
+/** What a stored route record means right now. */
+export type RouteState = "active" | "live-missing-dir" | "dead" | "stale-with-share";
+
+/** Whether a live route's recorded working directory no longer exists. */
+function isRouteCwdMissing(route: RouteMapping): boolean {
+  if (route.pid === 0 || !route.cwd) return false;
+  try {
+    fs.statSync(route.cwd);
+    return false;
+  } catch (err) {
+    return isErrnoException(err) && (err.code === "ENOENT" || err.code === "ENOTDIR");
+  }
+}
+
+/** Classify a stored route, so every caller decides on the same named state. */
+export function classifyRoute(route: RouteMapping): RouteState {
+  if (isOwnerStale(route)) return hasTailscaleShare(route) ? "stale-with-share" : "dead";
+  if (isRouteCwdMissing(route)) return "live-missing-dir";
+  return "active";
+}
+
+function isStaleState(state: RouteState): boolean {
+  return state === "dead" || state === "stale-with-share";
 }
 
 /** Whether a stale entry still records a process group, share or member worth recovering. */
@@ -187,7 +253,7 @@ function hasRecoveryData(route: RouteMapping): boolean {
  */
 function retainStaleRecords(routes: RouteMapping[]): RouteMapping[] {
   return routes.flatMap((route) => {
-    if (!isStaleRoute(route)) return [route];
+    if (!isOwnerStale(route)) return [route];
     return hasRecoveryData(route) ? [{ ...route, retired: true as const }] : [];
   });
 }
@@ -201,34 +267,38 @@ function orderActiveFirst(routes: RouteMapping[]): RouteMapping[] {
   const active: RouteMapping[] = [];
   const stale: RouteMapping[] = [];
   for (const route of routes) {
-    (isStaleRoute(route) ? stale : active).push(route);
+    (isOwnerStale(route) ? stale : active).push(route);
   }
   return [...active, ...stale];
 }
 
-/** The entry a reader or a takeover means by a hostname: the live one. */
-function findActiveRoute(routes: RouteMapping[], hostname: string): RouteMapping | undefined {
-  return routes.find((route) => route.hostname === hostname && !isStaleRoute(route));
+/** The entry a writer or takeover means by a hostname: the first live one. */
+function findActiveRouteEntry(routes: RouteMapping[], hostname: string): RouteMapping | undefined {
+  return routes.find((route) => route.hostname === hostname && !isOwnerStale(route));
 }
 
 /**
  * Thrown when a route is already registered by a live process and --force was
- * not specified. With --force, the existing process is killed instead.
+ * not specified. Carries the stored record and its state so callers can explain
+ * the conflict; with --force, the existing process is killed instead.
  */
 export class RouteConflictError extends Error {
   readonly hostname: string;
   readonly existingPid: number;
+  readonly route: RouteMapping;
+  readonly state: RouteState;
 
-  constructor(hostname: string, existingPid: number) {
+  constructor(hostname: string, route: RouteMapping) {
     super(
-      existingPid === 0
+      route.pid === 0
         ? `"${hostname}" is a static alias. Use --force to replace it; re-add the alias with "portless alias" afterwards.`
-        : `"${hostname}" is already registered by a running process (PID ${existingPid}). ` +
-            `Use --force to override.`
+        : `"${hostname}" is already registered by a running process (PID ${route.pid}). Use --force to override.`
     );
     this.name = "RouteConflictError";
     this.hostname = hostname;
-    this.existingPid = existingPid;
+    this.existingPid = route.pid;
+    this.route = route;
+    this.state = classifyRoute(route);
   }
 }
 
@@ -276,7 +346,7 @@ export class RouteStore {
       const raw = handle.readFile(path.basename(this.routesPath));
       if (raw === null) return [];
       const routes = this.parseRouteContent(this.routesPath, raw.toString("utf-8"));
-      return options?.includeStale ? routes : routes.filter((route) => !isStaleRoute(route));
+      return options?.includeStale ? routes : routes.filter((route) => !isOwnerStale(route));
     });
   }
 
@@ -411,12 +481,23 @@ export class RouteStore {
 
   /** Whether the process that owns `route` is still running. */
   isRouteOwnerAlive(route: RouteMapping): boolean {
-    return !isStaleRoute(route);
+    return !isOwnerStale(route);
   }
 
   loadRoutes(options?: { includeStale?: boolean }): RouteMapping[] {
     const routes = this.readRouteFile(this.routesPath);
-    return options?.includeStale ? routes : routes.filter((route) => !isStaleRoute(route));
+    return options?.includeStale ? routes : routes.filter((route) => !isOwnerStale(route));
+  }
+
+  /** The live route a hostname resolves to in the trusted table, if any. */
+  findActiveRoute(hostname: string): RouteMapping | undefined {
+    if (this.untrustedReason()) return undefined;
+    try {
+      return findActiveRouteEntry(this.loadTrustedRoutes(), hostname);
+    } catch (err) {
+      if (err instanceof RoutesFileError) return undefined;
+      throw err;
+    }
   }
 
   private withLock<T>(run: () => T): T {
@@ -555,11 +636,21 @@ export class RouteStore {
     hostnames: readonly string[];
     pid: number;
     port?: number;
+    strategy?: AppPortStrategy;
+    range?: readonly [number, number];
     force?: boolean;
     upstream?: RouteInfo["upstream"];
+    cwd?: string;
+    worktreeRoot?: string;
+    branch?: string;
   }): Promise<{ port: number; killedPids: number[] }> {
     const { pid, force, upstream } = input;
     const hostnames = [...new Set(input.hostnames)];
+    const origin = {
+      ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(input.worktreeRoot ? { worktreeRoot: input.worktreeRoot } : {}),
+      ...(input.branch ? { branch: input.branch } : {}),
+    };
     if (upstream !== undefined && !isValidUpstream(upstream)) {
       throw new Error("Invalid upstream configuration");
     }
@@ -573,9 +664,9 @@ export class RouteStore {
                 `"${hostname}" has an invalid or unsupported stored route. Use --force to replace it.`
               );
             }
-            const existing = findActiveRoute(routes, hostname);
+            const existing = findActiveRouteEntry(routes, hostname);
             if (existing && existing.pid !== pid) {
-              if (!force) throw new RouteConflictError(hostname, existing.pid);
+              if (!force) throw new RouteConflictError(hostname, existing);
               if (existing.pid !== 0) targets.add(existing.pid);
             }
           }
@@ -584,9 +675,11 @@ export class RouteStore {
           const reservedByTailscale = routes.some(
             (route) =>
               route.port === port &&
-              hasTailscaleShare(route) &&
-              (isStaleRoute(route) ||
-                (force && hostnames.includes(route.hostname) && route.pid !== pid))
+              (classifyRoute(route) === "stale-with-share" ||
+                (hasTailscaleShare(route) &&
+                  force &&
+                  hostnames.includes(route.hostname) &&
+                  route.pid !== pid))
           );
           if (reservedByTailscale) {
             if (input.port !== undefined) {
@@ -598,7 +691,7 @@ export class RouteStore {
           }
           if (
             input.port === undefined &&
-            routes.some((route) => route.port === port && !isStaleRoute(route))
+            routes.some((route) => route.port === port && !isOwnerStale(route))
           ) {
             return { value: undefined, changed: false };
           }
@@ -612,7 +705,7 @@ export class RouteStore {
             }
           }
           const kept = routes.flatMap((route): RouteMapping[] => {
-            if (!hostnames.includes(route.hostname) || isStaleRoute(route)) return [route];
+            if (!hostnames.includes(route.hostname) || isOwnerStale(route)) return [route];
             if (hasTailscaleShare(route) && route.pid !== pid) return [{ ...route, retired: true }];
             return [];
           });
@@ -622,6 +715,7 @@ export class RouteStore {
               port,
               pid,
               registeredAt: Date.now(),
+              ...origin,
               ...(upstream === undefined ? {} : { upstream }),
             });
           }
@@ -633,21 +727,34 @@ export class RouteStore {
       );
 
     if (input.port !== undefined) return registerPort(input.port)!;
-    for (let i = 0; i < RANDOM_PORT_ATTEMPTS + MAX_APP_PORT - MIN_APP_PORT + 1; i++) {
-      const port =
-        i < RANDOM_PORT_ATTEMPTS
-          ? MIN_APP_PORT + Math.floor(Math.random() * (MAX_APP_PORT - MIN_APP_PORT + 1))
-          : MIN_APP_PORT + i - RANDOM_PORT_ATTEMPTS;
+    const strategy = input.strategy ?? "random";
+    const range = input.range ?? DEFAULT_APP_PORT_RANGE;
+    const key = hostnames[0] ?? "";
+    for (const port of portCandidates(strategy, range, key)) {
       if (BLOCKED_PORTS.has(port) || !(await isPortFree(port))) continue;
       const result = registerPort(port);
       if (result) return result;
     }
-    throw new Error(`No free port found in range ${MIN_APP_PORT}-${MAX_APP_PORT}`);
+    throw new Error(`No free port found in range ${range[0]}-${range[1]}`);
+  }
+
+  /** Split stored routes into dead records and live routes whose directory is gone. */
+  inspectForPrune(): { stale: RouteMapping[]; missingDir: RouteMapping[] } {
+    return this.withLock(() => {
+      const stale: RouteMapping[] = [];
+      const missingDir: RouteMapping[] = [];
+      for (const route of this.loadTrustedRoutes({ includeStale: true })) {
+        const state = classifyRoute(route);
+        if (isStaleState(state)) stale.push(route);
+        else if (state === "live-missing-dir") missingDir.push(route);
+      }
+      return { stale, missingDir };
+    });
   }
 
   /** Return routes whose owners are dead without removing them from storage. */
   findStaleRoutes(): RouteMapping[] {
-    return this.withLock(() => this.loadTrustedRoutes({ includeStale: true }).filter(isStaleRoute));
+    return this.inspectForPrune().stale;
   }
 
   /**
@@ -677,7 +784,7 @@ export class RouteStore {
   recordStaleOrphan(route: RouteMapping, orphanPid: number, orphanStartTime: string): boolean {
     return this.mutateRoutes((routes) => {
       const current = routes.find((entry) => isSameRouteRecord(entry, route));
-      if (!current || !isStaleRoute(current)) return { value: false, changed: false };
+      if (!current || !isOwnerStale(current)) return { value: false, changed: false };
       current.orphanPid = orphanPid;
       current.orphanStartTime = orphanStartTime;
       return { value: true, changed: true };
@@ -688,12 +795,12 @@ export class RouteStore {
     return this.mutateRoutes((routes) => {
       const key = tailscaleShareKey(record);
       const conflicting = routes.find((entry) => {
-        if (entry.hostname === hostname || isStaleRoute(entry)) return false;
+        if (entry.hostname === hostname || isOwnerStale(entry)) return false;
         const existing = tailscaleShareFromRoute(entry);
         return existing !== undefined && tailscaleShareKey(existing) === key;
       });
       if (conflicting) return { value: conflicting.hostname, changed: false };
-      const route = findActiveRoute(routes, hostname);
+      const route = findActiveRouteEntry(routes, hostname);
       if (!route) return { value: null, changed: false };
       route.tailscaleShare = record;
       route.tailscaleSharePending = true;
@@ -714,7 +821,7 @@ export class RouteStore {
       error?: Error;
     }>((routes) => {
       const index = routes.findIndex(
-        (route) => route.hostname === hostname && route.pid === ownerPid && isStaleRoute(route)
+        (route) => route.hostname === hostname && route.pid === ownerPid && isOwnerStale(route)
       );
       if (index === -1) return { value: { removed: false }, changed: false };
       const record = tailscaleShareFromRoute(routes[index]);
@@ -722,7 +829,7 @@ export class RouteStore {
       if (record) {
         const key = tailscaleShareKey(record);
         const claims = routes.filter((entry) => {
-          if (isStaleRoute(entry)) return false;
+          if (isOwnerStale(entry)) return false;
           const existing = tailscaleShareFromRoute(entry);
           return existing !== undefined && tailscaleShareKey(existing) === key;
         });
@@ -763,7 +870,7 @@ export class RouteStore {
     return this.mutateRoutes<{ error?: Error }>((routes) => {
       const key = tailscaleShareKey(record);
       const claimedByAnother = routes.some((entry) => {
-        if (entry.pid === ownerPid || isStaleRoute(entry) || entry.tailscaleSharePending)
+        if (entry.pid === ownerPid || isOwnerStale(entry) || entry.tailscaleSharePending)
           return false;
         const existing = tailscaleShareFromRoute(entry);
         return existing !== undefined && tailscaleShareKey(existing) === key;
@@ -775,12 +882,12 @@ export class RouteStore {
           const secondary = hostnames.filter((h) => h !== hostname);
           const kept = routes.filter(
             (entry) =>
-              !secondary.includes(entry.hostname) || isStaleRoute(entry) || entry.pid !== ownerPid
+              !secondary.includes(entry.hostname) || isOwnerStale(entry) || entry.pid !== ownerPid
           );
           const existing =
             kept.find(
               (entry) =>
-                entry.hostname === hostname && entry.pid === ownerPid && !isStaleRoute(entry)
+                entry.hostname === hostname && entry.pid === ownerPid && !isOwnerStale(entry)
             ) ??
             kept.find(
               (entry) =>
@@ -812,8 +919,8 @@ export class RouteStore {
       }
       const kept = routes.filter((entry) => {
         if (entry.pid !== ownerPid) return true;
-        if (entry.hostname === hostname && isStaleRoute(entry)) return false;
-        return !hostnames.includes(entry.hostname) || isStaleRoute(entry);
+        if (entry.hostname === hostname && isOwnerStale(entry)) return false;
+        return !hostnames.includes(entry.hostname) || isOwnerStale(entry);
       });
       const changed = kept.length !== routes.length;
       routes.length = 0;
@@ -826,7 +933,7 @@ export class RouteStore {
   removeStaleRoute(hostname: string, ownerPid: number): boolean {
     return this.mutateRoutes((routes) => {
       const index = routes.findIndex(
-        (route) => route.hostname === hostname && route.pid === ownerPid && isStaleRoute(route)
+        (route) => route.hostname === hostname && route.pid === ownerPid && isOwnerStale(route)
       );
       if (index === -1) return { value: false, changed: false };
       routes.splice(index, 1);
@@ -841,7 +948,7 @@ export class RouteStore {
    */
   updateRoute(hostname: string, fields: RouteMetadataPatch): void {
     this.mutateRoutes((routes) => {
-      const route = findActiveRoute(routes, hostname);
+      const route = findActiveRouteEntry(routes, hostname);
       if (!route) return { value: undefined, changed: false };
       if ("childPgid" in fields) {
         if (fields.childPgid === null) delete route.childPgid;
@@ -909,7 +1016,7 @@ export class RouteStore {
   transferRoute(hostname: string, fromPid: number, toPid: number): boolean {
     return this.mutateRoutes((routes) => {
       const route = routes.find(
-        (entry) => entry.hostname === hostname && entry.pid === fromPid && !isStaleRoute(entry)
+        (entry) => entry.hostname === hostname && entry.pid === fromPid && !isOwnerStale(entry)
       );
       if (!route) return { value: false, changed: false };
       route.pid = toPid;
@@ -934,7 +1041,7 @@ export class RouteStore {
       const kept = routes.filter(
         (route) =>
           !hostnames.includes(route.hostname) ||
-          isStaleRoute(route) ||
+          isOwnerStale(route) ||
           (ownerPid !== undefined && route.pid !== ownerPid)
       );
       const changed = kept.length !== routes.length;
