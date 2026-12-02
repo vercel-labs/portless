@@ -1,7 +1,14 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, renameSync: vi.fn(actual.renameSync) };
+});
+
+const actualFs = await vi.importActual<typeof import("node:fs")>("node:fs");
 import {
   HOSTS_SYNC_AUTH_FILE,
   HOSTS_SYNC_AUTH_TEMP_FILE,
@@ -61,10 +68,16 @@ describe("hosts-sync authorization state", () => {
     const activeToken = "a".repeat(64);
     const replacementToken = "b".repeat(64);
     expect(writeHostsSyncToken(dir, activeToken)).toBe(true);
-    fs.mkdirSync(path.join(dir, `${HOSTS_SYNC_AUTH_FILE}.tmp`));
-
-    expect(writeHostsSyncToken(dir, replacementToken)).toBe(false);
-    expect(readHostsSyncToken(dir)).toBe(activeToken);
+    vi.mocked(fs.renameSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    });
+    try {
+      expect(writeHostsSyncToken(dir, replacementToken)).toBe(false);
+      expect(readHostsSyncToken(dir)).toBe(activeToken);
+      expect(fs.readdirSync(dir)).toEqual([HOSTS_SYNC_AUTH_FILE]);
+    } finally {
+      vi.mocked(fs.renameSync).mockImplementation(actualFs.renameSync);
+    }
   });
 
   it("creates a challenge-bound proof of authorization", () => {

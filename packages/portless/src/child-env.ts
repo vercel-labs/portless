@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { openTrustedStateDir, type TrustedStateDir } from "./state-dir.js";
 import { PROCESS_TUNNEL_OUTPUT_ENV_VARS } from "./tunnel.js";
 
 export const DEFAULT_PORT_VAR = "PORT";
@@ -163,34 +164,37 @@ export function buildPeerUrlEnv(
   return env;
 }
 
-function matchesCaBundle(target: string, combined: string): boolean {
+function writeBundleInHandle(
+  handle: TrustedStateDir,
+  filename: string,
+  combined: string,
+  mode: number
+): void {
   try {
-    const stat = fs.lstatSync(target);
-    return !stat.isSymbolicLink() && stat.isFile() && fs.readFileSync(target, "utf-8") === combined;
+    if (handle.readFile(filename)?.toString("utf-8") === combined) return;
   } catch {
-    return false;
+    void 0;
   }
+  handle.writeAtomicFile(filename, combined, mode);
 }
 
-function writeCaBundle(dir: string, filename: string, combined: string, mode: number): string {
-  const target = path.join(dir, filename);
-  if (matchesCaBundle(target, combined)) return target;
-  const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  let written = false;
+function writeFallbackCaBundle(filename: string, combined: string): string | undefined {
   try {
-    fs.writeFileSync(tmp, combined, { mode, flag: "wx" });
-    written = true;
-    fs.renameSync(tmp, target);
-    return target;
-  } catch (error) {
-    if (written || (error as NodeJS.ErrnoException).code !== "EEXIST") {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {
-        throw error;
-      }
+    const uid = process.getuid?.();
+    const dir = path.resolve(os.tmpdir(), `portless-ca-${uid ?? "user"}`);
+    fs.mkdirSync(dir, { mode: 0o700, recursive: true });
+    const opened = openTrustedStateDir(dir, { followSymlinks: false });
+    if (opened.status !== "ok") return undefined;
+    try {
+      const stat = fs.statSync(opened.handle.basePath);
+      if ((uid !== undefined && stat.uid !== uid) || (stat.mode & 0o077) !== 0) return undefined;
+      writeBundleInHandle(opened.handle, filename, combined, 0o600);
+      return path.join(dir, filename);
+    } finally {
+      opened.handle.close();
     }
-    throw error;
+  } catch {
+    return undefined;
   }
 }
 
@@ -200,49 +204,41 @@ export function resolveExtraCaCerts(
 ): string | undefined {
   if (!caPath) return undefined;
   const absCaPath = path.resolve(caPath);
-  if (!fs.existsSync(absCaPath)) return undefined;
-  let portlessPem: string;
+  const caDir = path.dirname(absCaPath);
+  const opened = openTrustedStateDir(caDir);
+  if (opened.status !== "ok") return undefined;
   try {
-    portlessPem = fs.readFileSync(absCaPath, "utf-8");
-  } catch {
-    return undefined;
-  }
-  if (!portlessPem.trim()) return undefined;
-  const existing = parentEnv.NODE_EXTRA_CA_CERTS?.trim();
-  if (!existing) return absCaPath;
-  const absExisting = path.resolve(existing);
-  if (absExisting === absCaPath) return absCaPath;
-  let existingPem: string;
-  try {
-    existingPem = fs.readFileSync(absExisting, "utf-8");
-  } catch {
-    return absCaPath;
-  }
-  if (existingPem.includes(portlessPem.trim())) return absExisting;
-  let combined = `${existingPem.trimEnd()}\n${portlessPem.trimStart()}`;
-  if (!combined.endsWith("\n")) combined += "\n";
-  const hash = crypto.createHash("sha256").update(combined).digest("hex").slice(0, 16);
-  const filename = `${CA_BUNDLE_PREFIX}${hash}.pem`;
-  try {
-    return writeCaBundle(path.dirname(absCaPath), filename, combined, 0o644);
-  } catch {
+    let raw: Buffer | null;
     try {
-      const uid = process.getuid?.();
-      const dir = path.resolve(os.tmpdir(), `portless-ca-${uid ?? "user"}`);
-      fs.mkdirSync(dir, { mode: 0o700, recursive: true });
-      const stat = fs.lstatSync(dir);
-      if (
-        stat.isSymbolicLink() ||
-        !stat.isDirectory() ||
-        (uid !== undefined && stat.uid !== uid) ||
-        (stat.mode & 0o077) !== 0
-      ) {
-        return absCaPath;
-      }
-      return writeCaBundle(dir, filename, combined, 0o600);
+      raw = opened.handle.readFile(path.basename(absCaPath));
+    } catch {
+      return undefined;
+    }
+    const portlessPem = raw?.toString("utf-8") ?? null;
+    if (portlessPem === null || !portlessPem.trim()) return undefined;
+    const existing = parentEnv.NODE_EXTRA_CA_CERTS?.trim();
+    if (!existing) return absCaPath;
+    const absExisting = path.resolve(existing);
+    if (absExisting === absCaPath) return absCaPath;
+    let existingPem: string;
+    try {
+      existingPem = fs.readFileSync(absExisting, "utf-8");
     } catch {
       return absCaPath;
     }
+    if (existingPem.includes(portlessPem.trim())) return absExisting;
+    let combined = `${existingPem.trimEnd()}\n${portlessPem.trimStart()}`;
+    if (!combined.endsWith("\n")) combined += "\n";
+    const hash = crypto.createHash("sha256").update(combined).digest("hex").slice(0, 16);
+    const filename = `${CA_BUNDLE_PREFIX}${hash}.pem`;
+    try {
+      writeBundleInHandle(opened.handle, filename, combined, 0o644);
+      return path.join(caDir, filename);
+    } catch {
+      return writeFallbackCaBundle(filename, combined) ?? absCaPath;
+    }
+  } finally {
+    opened.handle.close();
   }
 }
 

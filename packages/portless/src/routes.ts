@@ -10,6 +10,12 @@ import {
 } from "./tailscale.js";
 import type { RouteInfo } from "./types.js";
 import {
+  openTrustedStateDir,
+  StateDirLockError,
+  withEnsuredStateDir,
+  type TrustedStateDir,
+} from "./state-dir.js";
+import {
   hasRecordedTunnelPid,
   normalizeRouteTunnels,
   stripLegacyRouteTunnelFields,
@@ -17,10 +23,8 @@ import {
   type RouteTunnelRecord,
   type RouteTunnels,
 } from "./tunnel.js";
-import { withTrustedStateDir } from "./state-dir.js";
 import {
   explainUnsafeStateDir,
-  fixOwnership,
   isErrnoException,
   isProcessAlive as isPidAlive,
   requireStateDir,
@@ -28,20 +32,11 @@ import {
 
 export type { ProcessTunnelId, RouteTunnelRecord, RouteTunnels };
 
-/** How long (ms) before a lock directory is considered stale and forcibly removed. */
-const STALE_LOCK_THRESHOLD_MS = 10_000;
-
-/** Total time budget (ms) for acquiring the file lock before giving up. */
-const LOCK_TIMEOUT_MS = 15_000;
-
-/** Initial delay (ms) between lock acquisition retries (doubles each attempt). */
-const LOCK_RETRY_BASE_MS = 10;
-
-/** Maximum delay (ms) between lock acquisition retries. */
-const LOCK_RETRY_CAP_MS = 100;
-
 /** File permission mode for route and state files. */
 export const FILE_MODE = 0o644;
+
+const ROUTES_FILE = "routes.json";
+const LOCK_DIR = "routes.lock";
 
 const MIN_APP_PORT = 4000;
 const MAX_APP_PORT = 4999;
@@ -220,6 +215,25 @@ function findActiveRoute(routes: RouteMapping[], hostname: string): RouteMapping
   return routes.find((route) => route.hostname === hostname && !isStaleRoute(route));
 }
 
+type RoutesSnapshot = { routes: RouteMapping[]; skipped: unknown[] };
+
+function hasSkippedRoute(skipped: readonly unknown[], hostname: string): boolean {
+  return skipped.some(
+    (value) =>
+      typeof value === "object" &&
+      value !== null &&
+      "hostname" in value &&
+      value.hostname === hostname
+  );
+}
+
+function isReplacedSkippedEntry(value: unknown, hostnames: readonly string[] | undefined): boolean {
+  if (hostnames === undefined || typeof value !== "object" || value === null) return false;
+  return "hostname" in value && typeof value.hostname === "string"
+    ? hostnames.includes(value.hostname)
+    : false;
+}
+
 /**
  * Thrown when a route is already registered by a live process and --force was
  * not specified. With --force, the existing process is killed instead.
@@ -249,7 +263,6 @@ export class RouteStore {
   /** The state directory path. */
   readonly dir: string;
   private readonly routesPath: string;
-  private readonly lockPath: string;
   readonly pidPath: string;
   readonly portFilePath: string;
   readonly startTimePath: string;
@@ -257,8 +270,7 @@ export class RouteStore {
 
   constructor(dir: string, options?: { onWarning?: (message: string) => void }) {
     this.dir = dir;
-    this.routesPath = path.join(dir, "routes.json");
-    this.lockPath = path.join(dir, "routes.lock");
+    this.routesPath = path.join(dir, ROUTES_FILE);
     this.pidPath = path.join(dir, PID_FILE);
     this.portFilePath = path.join(dir, PORT_FILE);
     this.startTimePath = path.join(dir, START_FILE);
@@ -280,13 +292,17 @@ export class RouteStore {
 
   /** Routes for the proxy to serve. Throws when the directory cannot be trusted. */
   loadTrustedRoutes(options?: { includeStale?: boolean }): RouteMapping[] {
-    if (!fs.existsSync(this.dir)) return [];
-    return withTrustedStateDir(this.dir, (handle) => {
-      const raw = handle.readFile(path.basename(this.routesPath));
-      if (raw === null) return [];
-      const routes = this.parseRouteContent(this.routesPath, raw.toString("utf-8"));
+    const opened = openTrustedStateDir(this.dir);
+    if (opened.status === "missing") return [];
+    if (opened.status !== "ok") {
+      throw new Error(`Cannot use state directory ${this.dir}: ${opened.error}`);
+    }
+    try {
+      const { routes } = this.readRoutesFile(opened.handle);
       return options?.includeStale ? routes : routes.filter((route) => !isStaleRoute(route));
-    });
+    } finally {
+      opened.handle.close();
+    }
   }
 
   getRoutesPath(): string {
@@ -294,129 +310,27 @@ export class RouteStore {
   }
 
   watch(onChange: () => void): () => void {
-    this.ensureDir();
-    if (!fs.existsSync(this.routesPath)) {
-      fs.writeFileSync(this.routesPath, "[]", { mode: FILE_MODE });
-    }
-    try {
-      fs.chmodSync(this.routesPath, FILE_MODE);
-    } catch {
-      void 0;
-    }
-    fixOwnership(this.routesPath);
-
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      const watcher = fs.watch(this.dir, (_event, filename) => {
-        if (filename && filename !== path.basename(this.routesPath)) return;
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(onChange, 100);
-      });
-      return () => {
-        if (debounceTimer) clearTimeout(debounceTimer);
-        watcher.close();
-      };
-    } catch {
-      console.warn(
-        colors.yellow("fs.watch unavailable; falling back to polling for route changes")
-      );
-      const pollingInterval = setInterval(onChange, 3000);
-      return () => clearInterval(pollingInterval);
-    }
-  }
-
-  // Locking
-  // ---------------------------------------------------------------------------
-
-  private static readonly sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
-
-  private syncSleep(ms: number): void {
-    Atomics.wait(RouteStore.sleepBuffer, 0, 0, ms);
-  }
-
-  private acquireLock(): boolean {
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    let delay = LOCK_RETRY_BASE_MS;
-
-    while (Date.now() < deadline) {
+    return withEnsuredStateDir(this.dir, (handle) => {
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
       try {
-        fs.mkdirSync(this.lockPath, { mode: 0o700 });
-        try {
-          const ownerPath = path.join(this.lockPath, "owner");
-          const ownerFlags =
-            fs.constants.O_WRONLY |
-            fs.constants.O_CREAT |
-            fs.constants.O_EXCL |
-            (fs.constants.O_NOFOLLOW ?? 0);
-          const fd = fs.openSync(ownerPath, ownerFlags, 0o600);
-          try {
-            fs.writeFileSync(fd, JSON.stringify({ pid: process.pid }));
-          } finally {
-            fs.closeSync(fd);
-          }
-        } catch (writeError) {
-          fs.rmSync(this.lockPath, { recursive: true, force: true });
-          throw writeError;
-        }
-        return true;
-      } catch (err: unknown) {
-        if (!isErrnoException(err)) return false;
-        if (err.code === "EEXIST") {
-          try {
-            const stat = fs.statSync(this.lockPath);
-            if (Date.now() - stat.mtimeMs > STALE_LOCK_THRESHOLD_MS) {
-              let pid: unknown;
-              try {
-                const ownerFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-                const fd = fs.openSync(path.join(this.lockPath, "owner"), ownerFlags);
-                try {
-                  const owner: unknown = JSON.parse(fs.readFileSync(fd, "utf-8"));
-                  if (typeof owner === "object" && owner !== null && "pid" in owner)
-                    pid = owner.pid;
-                } finally {
-                  fs.closeSync(fd);
-                }
-              } catch {
-                void 0;
-              }
-              let reclaim =
-                typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid > 2147483647;
-              if (!reclaim && typeof pid === "number") {
-                try {
-                  process.kill(pid, 0);
-                } catch (error) {
-                  reclaim = isErrnoException(error) && error.code === "ESRCH";
-                }
-              }
-              if (reclaim) {
-                fs.rmSync(this.lockPath, { recursive: true });
-                continue;
-              }
-            }
-          } catch {
-            continue;
-          }
-        } else if (process.platform !== "win32" || err.code !== "EPERM") {
-          return false;
-        }
-        const jitter = Math.floor(Math.random() * delay);
-        this.syncSleep(delay + jitter);
-        delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
+        const watcher = fs.watch(handle.basePath, (_event, filename) => {
+          if (filename && filename !== ROUTES_FILE) return;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(onChange, 100);
+        });
+        return () => {
+          if (debounceTimer) clearTimeout(debounceTimer);
+          watcher.close();
+        };
+      } catch {
+        console.warn(
+          colors.yellow("fs.watch unavailable; falling back to polling for route changes")
+        );
+        const pollingInterval = setInterval(onChange, 3000);
+        return () => clearInterval(pollingInterval);
       }
-    }
-    return false;
+    });
   }
-
-  private releaseLock(): void {
-    try {
-      fs.rmSync(this.lockPath, { recursive: true });
-    } catch {
-      void 0;
-    }
-  }
-
-  // Route I/O
-  // ---------------------------------------------------------------------------
 
   /** Whether the process that owns `route` is still running. */
   isRouteOwnerAlive(route: RouteMapping): boolean {
@@ -424,68 +338,69 @@ export class RouteStore {
   }
 
   loadRoutes(options?: { includeStale?: boolean }): RouteMapping[] {
-    const routes = this.readRouteFile(this.routesPath);
-    return options?.includeStale ? routes : routes.filter((route) => !isStaleRoute(route));
-  }
-
-  private withLock<T>(run: () => T): T {
-    this.ensureDir();
-    if (!this.acquireLock()) {
-      throw new Error("Failed to acquire route lock");
-    }
-    try {
-      return run();
-    } finally {
-      this.releaseLock();
-    }
+    return this.loadTrustedRoutes(options);
   }
 
   /**
-   * Read and validate the routes file. A missing file is an empty table. An
-   * unreadable or corrupt file throws, so callers never report it as empty.
+   * Run `run` while holding the route lock, with one verified state directory
+   * handle open for the whole sequence so every read and write stays on it.
    */
-  private readRouteFile(file: string): RouteMapping[] {
-    if (!fs.existsSync(file)) {
-      return [];
-    }
-    let raw: string;
-    try {
-      raw = fs.readFileSync(file, "utf-8");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new RoutesFileError(
-        file,
-        "unreadable",
-        `Could not read routes file ${file}: ${message}`
-      );
-    }
-    return this.parseRouteContent(file, raw);
+  private withLock<T>(run: (handle: TrustedStateDir) => T): T {
+    return withEnsuredStateDir(this.dir, (handle) => {
+      try {
+        return handle.withLock(LOCK_DIR, () => run(handle));
+      } catch (err) {
+        if (err instanceof StateDirLockError) throw new Error("Failed to acquire route lock");
+        throw err;
+      }
+    });
   }
 
-  /** Parse and validate routes file content read from a trusted source. */
-  private parseRouteContent(file: string, raw: string): RouteMapping[] {
+  /**
+   * Read and validate the routes file through the pinned handle. A missing file
+   * is an empty table. Security refusals from the handle propagate unchanged;
+   * unreadable or corrupt content throws RoutesFileError.
+   */
+  private readRoutesFile(handle: TrustedStateDir): RoutesSnapshot {
+    let raw: Buffer | null;
+    try {
+      raw = handle.readFile(ROUTES_FILE);
+    } catch (err) {
+      if (!isErrnoException(err)) throw err;
+      throw new RoutesFileError(
+        this.routesPath,
+        "unreadable",
+        `Could not read routes file ${this.routesPath}: ${err.message}`
+      );
+    }
+    if (raw === null) return { routes: [], skipped: [] };
+    return this.parseRoutesContent(raw.toString("utf-8"));
+  }
+
+  private parseRoutesContent(raw: string): RoutesSnapshot {
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
       throw new RoutesFileError(
-        file,
+        this.routesPath,
         "corrupt",
-        `Corrupted routes file (invalid JSON): ${file}. Move it aside.`
+        `Corrupted routes file (invalid JSON): ${this.routesPath}. Move it aside.`
       );
     }
     if (!Array.isArray(parsed)) {
       throw new RoutesFileError(
-        file,
+        this.routesPath,
         "corrupt",
-        `Corrupted routes file (expected array): ${file}. Move it aside.`
+        `Corrupted routes file (expected array): ${this.routesPath}. Move it aside.`
       );
     }
     const routes = orderActiveFirst(parsed.filter(isValidRoute).map(normalizeRoute));
-    if (routes.length !== parsed.length) {
-      this.onWarning?.(`Skipped invalid route entries in ${file}`);
+    const skipped = parsed.filter((value) => !isValidRoute(value));
+    if (skipped.length > 0) {
+      this.onWarning?.(`Skipped invalid route entries in ${this.routesPath}`);
     }
-    return routes;
+    return { routes, skipped };
   }
 
   /**
@@ -494,70 +409,31 @@ export class RouteStore {
    * updates, takeover and removals until `prune` resolves them.
    */
   private mutateRoutes<T>(
-    mutate: (routes: RouteMapping[]) => { value: T; changed: boolean },
+    mutate: (routes: RouteMapping[], skipped: readonly unknown[]) => { value: T; changed: boolean },
     replaceSkippedHostnames?: readonly string[]
   ): T {
-    return this.withLock(() => {
-      const routes = this.readRouteFile(this.routesPath);
-      const outcome = mutate(routes);
-      if (outcome.changed) this.saveRoutes(retainStaleRecords(routes), replaceSkippedHostnames);
+    return this.withLock((handle) => {
+      const { routes, skipped } = this.readRoutesFile(handle);
+      const outcome = mutate(routes, skipped);
+      if (outcome.changed) {
+        this.saveRoutes(handle, retainStaleRecords(routes), skipped, replaceSkippedHostnames);
+      }
       return outcome.value;
     });
   }
 
-  private skippedRoutes(): unknown[] {
-    let raw: string;
-    try {
-      raw = fs.readFileSync(this.routesPath, "utf-8");
-    } catch (err) {
-      if (isErrnoException(err) && err.code === "ENOENT") return [];
-      throw err;
-    }
-    try {
-      const existing: unknown = JSON.parse(raw);
-      return Array.isArray(existing) ? existing.filter((value) => !isValidRoute(value)) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  private hasSkippedRoute(hostname: string): boolean {
-    return this.skippedRoutes().some(
-      (value) =>
-        typeof value === "object" &&
-        value !== null &&
-        "hostname" in value &&
-        value.hostname === hostname
+  private saveRoutes(
+    handle: TrustedStateDir,
+    routes: RouteMapping[],
+    skipped: readonly unknown[],
+    replaceSkippedHostnames?: readonly string[]
+  ): void {
+    const kept = skipped.filter((value) => !isReplacedSkippedEntry(value, replaceSkippedHostnames));
+    handle.writeAtomicFile(
+      ROUTES_FILE,
+      JSON.stringify([...orderActiveFirst(routes), ...kept], null, 2),
+      FILE_MODE
     );
-  }
-
-  private saveRoutes(routes: RouteMapping[], replaceSkippedHostnames?: readonly string[]): void {
-    const skipped = this.skippedRoutes().filter(
-      (value) =>
-        replaceSkippedHostnames === undefined ||
-        typeof value !== "object" ||
-        value === null ||
-        !("hostname" in value) ||
-        typeof value.hostname !== "string" ||
-        !replaceSkippedHostnames.includes(value.hostname)
-    );
-    const tempPath = `${this.routesPath}.tmp`;
-    try {
-      fs.rmSync(tempPath, { force: true });
-      fs.writeFileSync(
-        tempPath,
-        JSON.stringify([...orderActiveFirst(routes), ...skipped], null, 2),
-        {
-          mode: FILE_MODE,
-          flag: "wx",
-        }
-      );
-      fixOwnership(tempPath);
-      fs.renameSync(tempPath, this.routesPath);
-    } catch (err) {
-      fs.rmSync(tempPath, { force: true });
-      throw err;
-    }
   }
 
   async register(input: {
@@ -574,10 +450,10 @@ export class RouteStore {
     }
     const registerPort = (port: number): { port: number; killedPids: number[] } | undefined =>
       this.mutateRoutes(
-        (routes) => {
+        (routes, skipped) => {
           const targets = new Set<number>();
           for (const hostname of hostnames) {
-            if (!force && this.hasSkippedRoute(hostname)) {
+            if (!force && hasSkippedRoute(skipped, hostname)) {
               throw new Error(
                 `"${hostname}" has an invalid or unsupported stored route. Use --force to replace it.`
               );
@@ -656,7 +532,7 @@ export class RouteStore {
 
   /** Return routes whose owners are dead without removing them from storage. */
   findStaleRoutes(): RouteMapping[] {
-    return this.withLock(() => this.loadTrustedRoutes({ includeStale: true }).filter(isStaleRoute));
+    return this.withLock((handle) => this.readRoutesFile(handle).routes.filter(isStaleRoute));
   }
 
   /**
@@ -665,15 +541,17 @@ export class RouteStore {
    * throws because it cannot be moved.
    */
   recoverCorruptRoutesFile(): boolean {
-    return this.withLock(() => {
+    return this.withLock((handle) => {
       try {
-        this.readRouteFile(this.routesPath);
+        this.readRoutesFile(handle);
         return false;
       } catch (err) {
         if (!(err instanceof RoutesFileError) || err.reason !== "corrupt") throw err;
-        const backup = `${this.routesPath}.corrupt-${Date.now()}`;
-        fs.renameSync(this.routesPath, backup);
-        this.onWarning?.(`Moved corrupted routes file to ${backup}. Starting with no routes.`);
+        const backupName = `${ROUTES_FILE}.corrupt-${Date.now()}`;
+        handle.renameEntry(ROUTES_FILE, backupName);
+        this.onWarning?.(
+          `Moved corrupted routes file to ${path.join(this.dir, backupName)}. Starting with no routes.`
+        );
         return true;
       }
     });

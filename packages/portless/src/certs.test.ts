@@ -2,6 +2,17 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    lstatSync: vi.fn(actual.lstatSync),
+    fstatSync: vi.fn(actual.fstatSync),
+  };
+});
+
+const actualFs = await vi.importActual<typeof import("node:fs")>("node:fs");
 import * as crypto from "node:crypto";
 import * as tls from "node:tls";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -770,39 +781,107 @@ describe("CertIssuer", () => {
     expect(cert.subjectAltName).toBe("DNS:myapp.localhost");
   });
 
-  const canSimulateReadOnlySerial =
-    process.platform !== "win32" && (process.getuid?.() ?? -1) !== 0;
+  it("leaves no partial cert files and logs the OpenSSL error when signing fails", async () => {
+    const caKeyPath = path.join(tmpDir, "ca-key.pem");
+    const hostDir = path.join(tmpDir, "host-certs");
+    const originalCaKey = fs.readFileSync(caKeyPath);
+    fs.writeFileSync(caKeyPath, "not a valid private key\n", { mode: 0o600 });
 
-  it.skipIf(!canSimulateReadOnlySerial)(
-    "removes partial cert files and logs the OpenSSL error when signing fails",
-    async () => {
-      const srlPath = path.join(tmpDir, "ca.srl");
-      const hostDir = path.join(tmpDir, "host-certs");
-      fs.chmodSync(srlPath, 0o444);
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const sniCallback = makeIssuer().sniCallback;
+      const error = await new Promise<Error | null>((resolve) => {
+        sniCallback("blocked.localhost", (err) => resolve(err));
+      });
 
-      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-      try {
-        const sniCallback = makeIssuer().sniCallback;
-        const error = await new Promise<Error | null>((resolve) => {
-          sniCallback("blocked.localhost", (err) => resolve(err));
-        });
-
-        expect(error).toBeInstanceOf(Error);
-        expect(error?.message).toMatch(/ca\.srl|Permission denied/);
-        for (const file of [
-          "blocked_localhost.pem",
-          "blocked_localhost-key.pem",
-          "blocked_localhost.csr",
-          "blocked_localhost-ext.cnf",
-        ]) {
-          expect(fs.existsSync(path.join(hostDir, file))).toBe(false);
-        }
-        expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("blocked.localhost"));
-        expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("ca.srl"));
-      } finally {
-        fs.chmodSync(srlPath, 0o644);
-        consoleError.mockRestore();
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).toMatch(/openssl failed/);
+      for (const file of [
+        "blocked_localhost.pem",
+        "blocked_localhost-key.pem",
+        "blocked_localhost.csr",
+        "blocked_localhost-ext.cnf",
+      ]) {
+        expect(fs.existsSync(path.join(hostDir, file))).toBe(false);
       }
+      expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("blocked.localhost"));
+      expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("openssl failed"));
+    } finally {
+      fs.writeFileSync(caKeyPath, originalCaKey, { mode: 0o600 });
+      consoleError.mockRestore();
+    }
+  });
+
+  it("reissues a cached host cert when its issuer CA has been rotated", async () => {
+    const firstIssuer = makeIssuer({ getAllowedHostnames: () => ["rotate.localhost"] });
+    await request(firstIssuer, "rotate.localhost");
+    const hostCertPath = path.join(tmpDir, "host-certs", "rotate_localhost.pem");
+    const hostKeyPath = path.join(tmpDir, "host-certs", "rotate_localhost-key.pem");
+    const oldCert = fs.readFileSync(hostCertPath);
+    const oldKey = fs.readFileSync(hostKeyPath);
+
+    replaceCA(tmpDir);
+    fs.mkdirSync(path.dirname(hostCertPath), { recursive: true });
+    fs.writeFileSync(hostCertPath, oldCert, { mode: 0o644 });
+    fs.writeFileSync(hostKeyPath, oldKey, { mode: 0o600 });
+
+    const secondIssuer = makeIssuer({ getAllowedHostnames: () => ["rotate.localhost"] });
+    await request(secondIssuer, "rotate.localhost");
+    const reissued = new crypto.X509Certificate(fs.readFileSync(hostCertPath));
+    const currentCa = new crypto.X509Certificate(fs.readFileSync(path.join(tmpDir, "ca.pem")));
+    expect(reissued.checkIssued(currentCa)).toBe(true);
+    expect(reissued.verify(currentCa.publicKey)).toBe(true);
+  });
+
+  it("discards an in-flight retired-CA cert and re-signs under the replacement CA", async () => {
+    const issuer = makeIssuer({ getAllowedHostnames: () => ["inflight.localhost"] });
+    const origMkdtemp = fs.promises.mkdtemp;
+    let rotatedOnce = false;
+    const mkdtempSpy = vi.spyOn(fs.promises, "mkdtemp").mockImplementation(async (...args) => {
+      const created = await origMkdtemp(...args);
+      if (!rotatedOnce && String(args[0]).includes("portless-host-cert-")) {
+        rotatedOnce = true;
+        replaceCA(tmpDir);
+      }
+      return created;
+    });
+    try {
+      await request(issuer, "inflight.localhost");
+    } finally {
+      mkdtempSpy.mockRestore();
+    }
+    expect(rotatedOnce).toBe(true);
+    const persisted = new crypto.X509Certificate(
+      fs.readFileSync(path.join(tmpDir, "host-certs", "inflight_localhost.pem"))
+    );
+    const currentCa = new crypto.X509Certificate(fs.readFileSync(path.join(tmpDir, "ca.pem")));
+    expect(persisted.checkIssued(currentCa)).toBe(true);
+    expect(persisted.verify(currentCa.publicKey)).toBe(true);
+  });
+
+  it("persists a certificate for a near-253-character hostname without ENAMETOOLONG", async () => {
+    const longHost = `${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(55)}.localhost`;
+    expect(longHost.length).toBeLessThanOrEqual(253);
+    const issuer = makeIssuer({ getAllowedHostnames: () => [longHost] });
+    await request(issuer, longHost);
+    const files = fs.readdirSync(path.join(tmpDir, "host-certs"));
+    expect(files.some((f) => f.endsWith("-key.pem"))).toBe(true);
+    expect(files.some((f) => f.endsWith(".pem") && !f.endsWith("-key.pem"))).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "does not clobber a symlinked ext config inside host-certs during SNI issuance",
+    async () => {
+      const hostDir = path.join(tmpDir, "host-certs");
+      const victim = path.join(tmpDir, "victim.txt");
+      fs.mkdirSync(hostDir, { recursive: true });
+      fs.writeFileSync(victim, "untouched", { mode: 0o600 });
+      fs.symlinkSync(victim, path.join(hostDir, "safe_localhost-ext.cnf"));
+
+      const issuer = makeIssuer({ getAllowedHostnames: () => ["safe.localhost"] });
+      await request(issuer, "safe.localhost");
+      expect(fs.readFileSync(victim, "utf-8")).toBe("untouched");
+      expect(fs.existsSync(path.join(hostDir, "safe_localhost.pem"))).toBe(true);
     }
   );
 
@@ -1253,7 +1332,8 @@ describe("CertIssuer", () => {
       expect(results.every((result) => result.status === "rejected")).toBe(true);
       expect(consoleError).toHaveBeenCalledTimes(1);
       expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("myapp.localhost"));
-      expect(fs.readdirSync(path.join(tmpDir, "host-certs"))).toEqual([]);
+      const hostDir = path.join(tmpDir, "host-certs");
+      expect(fs.existsSync(hostDir) ? fs.readdirSync(hostDir) : []).toEqual([]);
     } finally {
       consoleError.mockRestore();
     }
@@ -2208,7 +2288,23 @@ describe("Linux CA trust", () => {
       vi.stubEnv("SUDO_USER", "");
       vi.stubEnv("SUDO_UID", "");
       vi.stubEnv("SUDO_GID", "");
+      const realUid = process.getuid?.();
+      const remapUid = (stat: fs.Stats): fs.Stats =>
+        realUid !== undefined && stat.uid === realUid
+          ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: 0 })
+          : stat;
       const getuidSpy = vi.spyOn(process, "getuid").mockReturnValue(0);
+      vi.mocked(fs.lstatSync).mockImplementation(((
+        target: fs.PathLike,
+        options?: fs.StatOptions
+      ) => {
+        const stat = actualFs.lstatSync(target, options as fs.StatOptions);
+        return stat ? remapUid(stat as fs.Stats) : stat;
+      }) as typeof fs.lstatSync);
+      vi.mocked(fs.fstatSync).mockImplementation(((fd: number, options?: fs.StatOptions) =>
+        remapUid(
+          actualFs.fstatSync(fd, options as fs.StatOptions) as fs.Stats
+        )) as typeof fs.fstatSync);
       try {
         const linux = { activeConfig: config, osRelease: "ID=ubuntu\n", envPath: fakePath() };
         const inspected = inspectTrust(tmpDir, { linux });
@@ -2216,13 +2312,16 @@ describe("Linux CA trust", () => {
         expect(inspected.hint).toMatch(/as root/);
 
         const ensured = ensureTrust(tmpDir, { linux });
-        expect(ensured.state).toBe("unavailable");
+        expect(ensured.stores).toEqual({ system: "trusted", browser: "unavailable" });
+        expect(ensured.hint).toMatch(/as root/);
 
         const removed = untrustCA(tmpDir);
         expect(removed.removed).toBe(false);
         expect(removed.error).toMatch(/as root/);
         expect(fs.existsSync(sentinel)).toBe(false);
       } finally {
+        vi.mocked(fs.lstatSync).mockImplementation(actualFs.lstatSync);
+        vi.mocked(fs.fstatSync).mockImplementation(actualFs.fstatSync);
         getuidSpy.mockRestore();
       }
     }
