@@ -32,13 +32,7 @@ import {
   syncHostsFile,
   type HostsResult,
 } from "./hosts.js";
-import {
-  createLoopbackConnection,
-  findStateDirProblem,
-  isProcessAlive,
-  parsePort,
-  resolveUserHome,
-} from "./utils.js";
+import { createLoopbackConnection, isProcessAlive, parsePort, resolveUserHome } from "./utils.js";
 import {
   HOSTS_SYNC_AUTH_CHALLENGE_HEADER,
   HOSTS_SYNC_AUTH_HEADER,
@@ -847,10 +841,9 @@ export async function inspectProxy(options?: {
     };
   }
 
-  const legacySettings =
-    findStateDirProblem(LEGACY_SYSTEM_STATE_DIR) === null
-      ? new ProxyState(LEGACY_SYSTEM_STATE_DIR).read()
-      : null;
+  const legacySettings = new ProxyState(LEGACY_SYSTEM_STATE_DIR, {
+    followSymlinks: false,
+  }).read();
 
   const matchAttributedRunning = async (probePort: number): Promise<ProxyInspection> => {
     const occupantPid = findPidOnPort(probePort);
@@ -871,9 +864,8 @@ export async function inspectProxy(options?: {
       };
     }
     if (
-      legacySettings &&
-      (legacySettings.port === probePort ||
-        (occupantPid !== null && legacySettings.pid === occupantPid))
+      legacySettings.port === probePort ||
+      (occupantPid !== null && legacySettings.pid === occupantPid)
     ) {
       const pid = livePidOf(legacySettings, probePort);
       return {
@@ -942,11 +934,7 @@ export async function inspectProxy(options?: {
     };
   }
 
-  if (
-    legacySettings &&
-    legacySettings.port !== null &&
-    (await isProxyRunning(legacySettings.port))
-  ) {
+  if (legacySettings.port !== null && (await isProxyRunning(legacySettings.port))) {
     const pid = livePidOf(legacySettings, legacySettings.port);
     return {
       running: true,
