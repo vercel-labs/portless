@@ -593,6 +593,8 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(stdout).toContain("PORTLESS_PREFIX");
       expect(stdout).toContain("--ngrok");
       expect(stdout).toContain("--cloudflare");
+      expect(stdout).toContain("--localtunnel");
+      expect(stdout).toContain("--datum");
       expect(stdout).toContain("portless clean");
     });
 
@@ -7224,6 +7226,8 @@ describe("CLI", { timeout: 15_000 }, () => {
       { args: ["--netbird-password", "secret"], key: "PORTLESS_NETBIRD_PASSWORD", value: "secret" },
       { args: ["--netbird-pin", "1234"], key: "PORTLESS_NETBIRD_PIN", value: "1234" },
       { args: ["--netbird-groups", "dev,ops"], key: "PORTLESS_NETBIRD_GROUPS", value: "dev,ops" },
+      { args: ["--localtunnel"], key: "PORTLESS_LOCALTUNNEL", value: "1" },
+      { args: ["--datum"], key: "PORTLESS_DATUM", value: "1" },
     ])("passes $args to the child in each flag position", ({ args, key, value }) => {
       const child = [process.execPath, "-e", `console.log(process.env.${key})`];
       for (const command of [
@@ -7333,6 +7337,8 @@ describe("CLI", { timeout: 15_000 }, () => {
             PORTLESS_NGROK: "0",
             PORTLESS_NETBIRD: "0",
             PORTLESS_CLOUDFLARE: "0",
+            PORTLESS_LOCALTUNNEL: "0",
+            PORTLESS_DATUM: "0",
             PATH: [tmpDir, process.env.PATH].filter(Boolean).join(path.delimiter),
             ...sharingEnv,
           },
@@ -7344,6 +7350,135 @@ describe("CLI", { timeout: 15_000 }, () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
+
+    it.skipIf(process.platform === "win32")(
+      "starts localtunnel and datum together and hands only their URLs to the child",
+      async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-lt-datum-"));
+        const binDir = path.join(tmpDir, "bin");
+        fs.mkdirSync(binDir);
+        const capturePath = path.join(tmpDir, "child-env.json");
+        const routesPath = path.join(tmpDir, "routes.json");
+        const proxy = await startMockProxy(tmpDir);
+        let cli: ReturnType<typeof spawn> | undefined;
+        try {
+          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString());
+          fs.writeFileSync(
+            path.join(binDir, "lt"),
+            [
+              "#!/usr/bin/env node",
+              'if (process.argv.includes("--version")) { console.log("1.9.0"); process.exit(0); }',
+              'console.log("your url is: https://stub-lt.loca.lt/");',
+              "setInterval(() => {}, 1000);",
+              "",
+            ].join("\n"),
+            { mode: 0o755 }
+          );
+          fs.writeFileSync(
+            path.join(binDir, "datum-connect"),
+            [
+              "#!/bin/sh",
+              'if [ "$1" = "--version" ]; then echo 0.1.0; exit 0; fi',
+              'echo "Verifying connectivity..."',
+              'echo "[https://not-ready.datumproxy.net]"',
+              'echo "Tunnel ready after 8 sec: https://stub-datum.datumproxy.net"',
+              "while true; do sleep 1; done",
+              "",
+            ].join("\n"),
+            { mode: 0o755 }
+          );
+
+          const cliEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+            PORTLESS_STATE_DIR: tmpDir,
+            PORTLESS_PORT: String(proxy.port),
+            PORTLESS_HTTPS: "0",
+            PORTLESS_SYNC_HOSTS: "0",
+            PORTLESS_PREFIX: "",
+            NO_COLOR: "1",
+          };
+          delete cliEnv.PORTLESS;
+          delete cliEnv.PNPM_SCRIPT_SRC_DIR;
+          if (cliEnv.npm_command === "exec") delete cliEnv.npm_command;
+          let output = "";
+          cli = spawn(
+            process.execPath,
+            [
+              CLI_PATH,
+              "myapp",
+              "--localtunnel",
+              "--datum",
+              process.execPath,
+              "-e",
+              `require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ localtunnelUrl: process.env.PORTLESS_LOCALTUNNEL_URL, datumUrl: process.env.PORTLESS_DATUM_URL, localtunnelFlag: process.env.PORTLESS_LOCALTUNNEL, datumFlag: process.env.PORTLESS_DATUM }));setInterval(() => {}, 1000);`,
+            ],
+            {
+              env: cliEnv,
+              stdio: ["ignore", "pipe", "pipe"],
+            }
+          );
+          cli.stdout?.on("data", (chunk) => (output += chunk.toString()));
+          cli.stderr?.on("data", (chunk) => (output += chunk.toString()));
+
+          let captured: Record<string, string | undefined> = {};
+          for (let i = 0; i < 40; i++) {
+            try {
+              captured = JSON.parse(fs.readFileSync(capturePath, "utf-8"));
+            } catch {
+              captured = {};
+            }
+            if (captured.localtunnelUrl) break;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+
+          for (let i = 0; i < 40; i++) {
+            if (
+              output.includes("localtunnel -> https://stub-lt.loca.lt") &&
+              output.includes("Datum -> https://stub-datum.datumproxy.net")
+            ) {
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+
+          expect(output).toContain("localtunnel -> https://stub-lt.loca.lt");
+          expect(output).toContain("Datum -> https://stub-datum.datumproxy.net");
+          expect(output).not.toContain("not-ready.datumproxy.net");
+          expect(captured.localtunnelUrl, output).toBe("https://stub-lt.loca.lt");
+          expect(captured.datumUrl, output).toBe("https://stub-datum.datumproxy.net");
+          expect(captured.localtunnelFlag).toBeUndefined();
+          expect(captured.datumFlag).toBeUndefined();
+
+          let route: { tunnels?: Record<string, { url?: string; pid?: number }> } | undefined;
+          for (let i = 0; i < 40; i++) {
+            let routes: Array<{
+              hostname: string;
+              tunnels?: Record<string, { url?: string; pid?: number }>;
+            }> = [];
+            try {
+              routes = JSON.parse(fs.readFileSync(routesPath, "utf-8"));
+            } catch {
+              routes = [];
+            }
+            route = routes.find((entry) => entry.hostname.startsWith("myapp"));
+            if (route?.tunnels?.localtunnel && route.tunnels.datum) break;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+          expect(route?.tunnels).toEqual({
+            localtunnel: { url: "https://stub-lt.loca.lt", pid: expect.any(Number) },
+            datum: { url: "https://stub-datum.datumproxy.net", pid: expect.any(Number) },
+          });
+          expect(route).not.toHaveProperty("localtunnelUrl");
+          expect(route).not.toHaveProperty("datumUrl");
+        } finally {
+          if (cli) await stopChild(cli);
+          await stopChild(proxy.child);
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      },
+      20_000
+    );
 
     it.skipIf(process.platform === "win32")(
       "infers a Tailscale Service from a dotted app name",

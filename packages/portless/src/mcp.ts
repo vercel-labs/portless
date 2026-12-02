@@ -5,8 +5,9 @@
  * Intentionally omitted: run, <name> <cmd>, --name, and zero-arg mode
  * (foreground dev servers with no detached form), sharing flags (--tailscale,
  * --tailscale-port, --tailscale-service, --funnel, --ngrok, --ngrok-url,
- * --cloudflare, --netbird, --netbird-password, --netbird-pin, and
- * --netbird-groups) because shares only apply to long-lived apps,
+ * --cloudflare, --netbird, --netbird-password, --netbird-pin,
+ * --netbird-groups, --localtunnel, and --datum) because shares only apply to
+ * long-lived apps,
  * compose (runs Docker Compose, often in the foreground), proxy start --foreground
  * (blocks), trust --device (serves the CA in the foreground), trust, clean,
  * hosts sync, hosts clean, and service (may prompt for sudo or need a TTY),

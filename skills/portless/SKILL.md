@@ -264,6 +264,10 @@ Portless stores its state (routes, PID file, port file) in `~/.portless`. When t
 | `PORTLESS_NETBIRD_GROUPS`    | Set comma-separated NetBird user groups; implies `--netbird`                           |
 | `PORTLESS_NETBIRD_URL`       | NetBird URL passed to the child process                                                |
 | `PORTLESS_CLOUDFLARE`        | Set to `1` to share apps publicly via Cloudflare (same as `--cloudflare`)              |
+| `PORTLESS_LOCALTUNNEL`       | Set to `1` to share apps publicly via localtunnel (same as `--localtunnel`)            |
+| `PORTLESS_LOCALTUNNEL_URL`   | localtunnel URL passed to the child process                                            |
+| `PORTLESS_DATUM`             | Set to `1` to share apps publicly via Datum (same as `--datum`)                        |
+| `PORTLESS_DATUM_URL`         | Datum URL passed to the child process                                                  |
 | `PORTLESS_STATE_DIR`         | Override the state directory                                                           |
 | `PORTLESS=0`                 | Bypass the proxy, run the command directly                                             |
 
@@ -385,6 +389,26 @@ portless myapp --cloudflare next dev
 
 `--cloudflare` opens a Cloudflare quick tunnel; no Cloudflare account is needed. Set `PORTLESS_CLOUDFLARE=1` to enable it by default. The app gets `PORTLESS_CLOUDFLARE_URL`, `portless list` shows a `cloudflare:` line, and the tunnel stops when the app exits. It combines with `--ngrok`, `--tailscale` and `--funnel`. Quick tunnels do not support Server-Sent Events, allow at most 200 in-flight requests, and get a new URL every run. Requires the `cloudflared` CLI on PATH (https://developers.cloudflare.com/tunnel/downloads/).
 
+### localtunnel sharing
+
+```bash
+portless myapp --localtunnel next dev
+# -> https://myapp.localhost (local)
+# -> https://<random>.loca.lt (public internet)
+```
+
+`--localtunnel` runs `lt --port <port>` from the `lt` CLI, and no account is needed. Set `PORTLESS_LOCALTUNNEL=1` to enable it by default. The app gets `PORTLESS_LOCALTUNNEL_URL`, `portless list` shows a `localtunnel:` line, and the tunnel stops when the app exits. It combines with other sharing flags such as `--ngrok`, `--cloudflare`, `--netbird`, `--tailscale`, and `--funnel`. Requires the `lt` CLI on PATH, installed with `npm install -g localtunnel` (https://github.com/localtunnel/localtunnel).
+
+### Datum sharing
+
+```bash
+portless myapp --datum next dev
+# -> https://myapp.localhost (local)
+# -> https://feast-large-ytc91.datumproxy.net (public internet)
+```
+
+`--datum` runs `datum-connect tunnel listen --endpoint 127.0.0.1:<port>`. Set `PORTLESS_DATUM=1` to enable it by default. The app gets `PORTLESS_DATUM_URL`, `portless list` shows a `datum:` line, and the tunnel stops when the app exits. It combines with other sharing flags. Requires the `datum-connect` CLI on PATH (https://github.com/datum-cloud/app), authenticated with `datum-connect auth login`.
+
 ## OS startup service
 
 Use the service command when users want the proxy to start automatically after reboot:
@@ -473,6 +497,8 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 | `portless <name> --ngrok <cmd>`                   | Share the app publicly via ngrok                                                    |
 | `portless <name> --netbird <cmd>`                 | Share the app via NetBird                                                           |
 | `portless <name> --cloudflare <cmd>`              | Share the app publicly via a Cloudflare quick tunnel                                |
+| `portless <name> --localtunnel <cmd>`             | Share the app publicly via localtunnel                                              |
+| `portless <name> --datum <cmd>`                   | Share the app publicly via Datum                                                    |
 | `portless <name> --force <cmd>`                   | Kill the existing process and take over its route                                   |
 | `portless --name <name> <cmd>`                    | Force `<name>` as app name (bypasses subcommand dispatch)                           |
 | `portless <name> -- <cmd> [args...]`              | Stop flag parsing; everything after `--` is passed to child                         |
@@ -484,7 +510,7 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 
 `--port-var` and `--host-var` also work in zero-arg and multi-app mode. They win over `PORTLESS_PORT_VAR`, `PORTLESS_HOST_VAR`, and the config fields `portVar` and `hostVar`.
 
-`portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. Prune and clean stop recorded ngrok, cloudflared, and NetBird tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
+`portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. Prune and clean stop recorded ngrok, cloudflared, NetBird, localtunnel, and Datum tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
 
 App ports referenced by stale Tailscale Serve or Funnel records stay reserved, even after the dev server stops. Automatic assignment skips them, and fixed-port registration refuses them even with `--force`. Run `portless prune` to clean up stale shares before reusing their ports.
 
@@ -690,3 +716,5 @@ Requires the ngrok CLI to be installed (https://ngrok.com/download) and on PATH.
 - `tailscale` CLI (optional, for `--tailscale` and `--funnel`)
 - `ngrok` CLI (optional, for `--ngrok`)
 - `cloudflared` CLI (optional, for `--cloudflare`)
+- `lt` CLI (optional, for `--localtunnel`)
+- `datum-connect` CLI (optional, for `--datum`)

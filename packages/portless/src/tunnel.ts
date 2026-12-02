@@ -34,7 +34,13 @@ export interface StartedTunnel {
 }
 
 /** Process tunnel backends, each with a `--<id>` flag and a `PORTLESS_<ID>` env var. */
-export const PROCESS_TUNNEL_IDS = ["ngrok", "cloudflare", "netbird"] as const;
+export const PROCESS_TUNNEL_IDS = [
+  "ngrok",
+  "cloudflare",
+  "netbird",
+  "localtunnel",
+  "datum",
+] as const;
 
 export type ProcessTunnelId = (typeof PROCESS_TUNNEL_IDS)[number];
 
@@ -397,6 +403,37 @@ function extractNetbirdUrl(output: string): string | null {
   }
 }
 
+/** Parse a public http(s) URL, rejecting loopback hosts. */
+function parsePublicHttpUrl(raw: string): string | null {
+  const candidate = raw.replace(/[),.]+$/g, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  if (!parsed.hostname) return null;
+  if (["127.0.0.1", "localhost", "::1", "[::1]"].includes(parsed.hostname)) return null;
+  return parsed.toString().replace(/\/$/, "");
+}
+
+function extractLocaltunnelUrl(output: string): string | null {
+  const match = output.match(/your url is:\s*(https?:\/\/[^\s"'<>]+)/i);
+  return match ? parsePublicHttpUrl(match[1]) : null;
+}
+
+const DATUM_TUNNEL_READY_PATTERN = /tunnel ready[^:\n]*:\s*(https?:\/\/[^\s"'<>]+)/i;
+const DATUM_URL_LINE_PATTERN =
+  /^\s*(?:(?:public\s+)?url:\s*)?(https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:datumproxy\.net|tunnels\.datum\.net)(?:\/\S*)?)\s*$/im;
+
+function extractDatumUrl(output: string): string | null {
+  const ready = output.match(DATUM_TUNNEL_READY_PATTERN);
+  if (ready) return parsePublicHttpUrl(ready[1]);
+  const line = output.match(DATUM_URL_LINE_PATTERN);
+  return line ? parsePublicHttpUrl(line[1]) : null;
+}
+
 const ngrokUrlFlag: ProcessTunnelExtraFlag = {
   flag: "--ngrok-url",
   arg: "<url>",
@@ -550,7 +587,63 @@ const netbird = defineProcessTunnel({
   },
 });
 
-export const PROCESS_TUNNELS: readonly ProcessTunnelSpec[] = [ngrok, cloudflare, netbird];
+const localtunnel = defineProcessTunnel({
+  id: "localtunnel",
+  label: "localtunnel",
+  binary: "lt",
+  via: "localtunnel",
+  install: "npm install -g localtunnel",
+  help: "Share the app publicly via localtunnel",
+  runHelp: "Share the app publicly via localtunnel (requires lt)",
+  versionArgs: ["--version"],
+  buildArgs: (localPort) => ["--port", String(localPort)],
+  extractUrl: extractLocaltunnelUrl,
+  formatOutputError: (output) => {
+    const details = normalizeSpace(output);
+    return new Error(
+      `Failed to start localtunnel tunnel: ${details || "lt exited before printing a public URL"}`
+    );
+  },
+  notFound:
+    "localtunnel CLI not found. Install localtunnel with `npm install -g localtunnel` (https://github.com/localtunnel/localtunnel) and ensure `lt` is on PATH.",
+  timeout:
+    "Timed out waiting for localtunnel to print a public URL. Check your network connection and try again.",
+});
+
+const datum = defineProcessTunnel({
+  id: "datum",
+  label: "Datum",
+  binary: "datum-connect",
+  via: "Datum",
+  install: "https://github.com/datum-cloud/app",
+  help: "Share the app publicly via Datum",
+  runHelp: "Share the app publicly via Datum (requires datum-connect)",
+  versionArgs: ["--version"],
+  buildArgs: (localPort) => ["tunnel", "listen", "--endpoint", `127.0.0.1:${localPort}`],
+  extractUrl: extractDatumUrl,
+  formatOutputError: (output) => {
+    const details = normalizeSpace(output);
+    return new Error(
+      `Failed to start Datum tunnel: ${details || "datum-connect exited before printing a public URL"}`
+    );
+  },
+  notFound:
+    "Datum CLI not found. Install datum-connect (https://github.com/datum-cloud/app) and ensure `datum-connect` is on PATH.",
+  timeout:
+    "Timed out waiting for Datum to print a public URL. Check that datum-connect is authenticated and can connect.",
+  formatHint: (message) =>
+    /not logged in|not authenticated|auth login|unauthorized/i.test(message)
+      ? ["Authenticate Datum:", "  datum-connect auth login"]
+      : null,
+});
+
+export const PROCESS_TUNNELS: readonly ProcessTunnelSpec[] = [
+  ngrok,
+  cloudflare,
+  netbird,
+  localtunnel,
+  datum,
+];
 
 export function getProcessTunnel(id: ProcessTunnelId): ProcessTunnelSpec {
   const spec = PROCESS_TUNNELS.find((tunnel) => tunnel.id === id);
@@ -660,8 +753,7 @@ export function resolveRequestedTunnels(
     if (!enabled && extraOptions === undefined) continue;
     requests.push({
       spec,
-      start: (localPort, context) =>
-        startTunnel(spec, localPort, { ...extraOptions, ...context }),
+      start: (localPort, context) => startTunnel(spec, localPort, { ...extraOptions, ...context }),
     });
   }
   return requests;
@@ -729,9 +821,7 @@ export const LEGACY_ROUTE_TUNNEL_KEYS = {
 type LegacyRouteTunnelId = keyof typeof LEGACY_ROUTE_TUNNEL_KEYS;
 type LegacyRouteTunnelKey = (typeof LEGACY_ROUTE_TUNNEL_KEYS)[LegacyRouteTunnelId];
 
-export type LegacyRouteTunnelFieldName =
-  | LegacyRouteTunnelKey["url"]
-  | LegacyRouteTunnelKey["pid"];
+export type LegacyRouteTunnelFieldName = LegacyRouteTunnelKey["url"] | LegacyRouteTunnelKey["pid"];
 
 const LEGACY_ROUTE_TUNNEL_FIELD_NAMES: ReadonlySet<string> = new Set(
   Object.values(LEGACY_ROUTE_TUNNEL_KEYS).flatMap((keys) => [keys.url, keys.pid])
