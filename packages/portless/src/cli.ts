@@ -43,8 +43,8 @@ import {
   CertIssuer,
   ensureCerts,
   ensureTrust,
+  hasRemainingCATrust,
   inspectTrust,
-  isCATrustRefreshPending,
   untrustCA,
 } from "./certs.js";
 import { getPlatformCapabilities, SUPPORTED_PLATFORMS } from "./capabilities.js";
@@ -2970,8 +2970,15 @@ Generates the local CA first if it does not exist yet. Browsers and other
 clients then accept portless HTTPS certificates. The OS may ask for
 authorization or sudo.
 
-When the CA is already trusted, the command exits without prompting, so setup
-scripts can run it safely on every start.
+Newly generated local CAs carry critical X.509 Name Constraints that limit
+certificates to localhost, local, and configured TLDs in browsers and TLS
+clients that enforce trust-anchor constraints. These clients reject certificates
+for IP addresses or public domains outside those suffixes. Portless replaces a
+constrained CA when you add a TLD it does not cover.
+
+On macOS, portless trust removes earlier portless Local CA certificates from
+the login and System keychains. When the CA is already trusted and no keychain
+cleanup needs authorization, the command exits without prompting.
 
 On Linux, Chrome and Chromium also read a per-user NSS database at
 ~/.pki/nssdb or ~/.local/share/pki/nssdb, which needs certutil to update. On
@@ -3009,27 +3016,37 @@ async function trustProxyCaIfAllowed(dir: string, tls: boolean): Promise<void> {
 
 async function handleTrust(args: string[] = []): Promise<void> {
   const parsed = parseCommandArgs("trust", args.slice(1), TRUST_FLAG_SPEC, 0);
-  const { dir, port, tls } = await discoverState();
+  const { dir, port, tls, tlds } = await discoverState();
   if (!fs.existsSync(dir)) ensureStateDir(dir);
   const unsafe = explainUnsafeStateDir(dir);
   if (unsafe) {
     console.error(colors.red(`Cannot trust the CA in ${dir}: ${unsafe}`));
     process.exit(1);
   }
-  const { caGenerated } = ensureCerts(dir);
+  const proxyRunning = await isProxyRunning(port, tls);
+  let trustTlds = tlds;
+  if (!proxyRunning) {
+    try {
+      trustTlds = [...tlds, ...getDefaultTlds()];
+    } catch (err) {
+      console.error(colors.red(`Error: ${(err as Error).message}`));
+      process.exit(1);
+    }
+  }
+  const { caGenerated } = ensureCerts(dir, { tlds: trustTlds });
   if (caGenerated) {
     console.error(colors.gray("Generated local CA certificate."));
+  }
+  if (caGenerated && proxyRunning) {
     // A running proxy keeps the previous CA and the TLS contexts it already
     // built in memory, so it presents the old chain until it restarts.
-    if (await isProxyRunning(port, tls)) {
-      const portFlag = port !== getDefaultPort(tls) ? ` -p ${port}` : "";
-      console.error(
-        colors.yellow("The running proxy still serves certificates from the previous CA.")
-      );
-      console.error(
-        colors.blue(`Restart it: portless proxy stop${portFlag} && portless proxy start${portFlag}`)
-      );
-    }
+    const portFlag = port !== getDefaultPort(tls) ? ` -p ${port}` : "";
+    console.error(
+      colors.yellow("The running proxy still serves certificates from the previous CA.")
+    );
+    console.error(
+      colors.blue(`Restart it: portless proxy stop${portFlag} && portless proxy start${portFlag}`)
+    );
   }
   if (parsed.has("--device")) {
     if (!(await serveDeviceTrust(dir))) process.exit(1);
@@ -3148,24 +3165,9 @@ function cleanupStepLabel(step: CleanupStep): string {
   return "hosts file";
 }
 
-/** Whether CA trust remains installed or cannot be verified removed in any store. */
-function hasRemainingCATrust(stateDir: string): boolean {
-  const { stores } = inspectTrust(stateDir);
-  return (
-    stores.system === "trusted" ||
-    stores.system === "unavailable" ||
-    stores.browser === "trusted" ||
-    stores.browser === "unavailable"
-  );
-}
-
 /** Whether CA identity must survive because removal or trust refresh is unfinished. */
 function shouldPreserveCAIdentity(stateDir: string, failedCAStateDirs: Set<string>): boolean {
-  return (
-    failedCAStateDirs.has(stateDir) ||
-    isCATrustRefreshPending(stateDir) ||
-    hasRemainingCATrust(stateDir)
-  );
+  return failedCAStateDirs.has(stateDir) || hasRemainingCATrust(stateDir);
 }
 
 /** Whether the unprivileged process can inspect a state directory. */
@@ -3268,6 +3270,9 @@ deletes known files under state directories (~/.portless, the system state
 directory, and PORTLESS_STATE_DIR when set), and removes the portless block
 from ${HOSTS_DISPLAY}. Hosts writes are atomic. Malformed # portless-start or
 # portless-end blocks fail with a nonzero exit and must be removed manually.
+
+On macOS, portless clean removes every matching portless Local CA certificate
+from the login and System keychains by fingerprint and clears its trust settings.
 
 Only allowlisted filenames under each state directory are deleted. Custom
 certificate paths from --cert and --key are never removed. If trust removal
@@ -3450,11 +3455,7 @@ async function handleClean(args: string[]): Promise<void> {
       }
     } else {
       for (const stateDir of [...failedCAStateDirs]) {
-        if (
-          canInspectStateDir(stateDir) &&
-          !isCATrustRefreshPending(stateDir) &&
-          !hasRemainingCATrust(stateDir)
-        ) {
+        if (canInspectStateDir(stateDir) && !hasRemainingCATrust(stateDir)) {
           failedCAStateDirs.delete(stateDir);
         }
       }
@@ -5069,7 +5070,7 @@ async function handleProxy(args: string[]): Promise<void> {
       }
     } else {
       console.error(colors.gray("Ensuring TLS certificates..."));
-      const certs = ensureCerts(stateDir);
+      const certs = ensureCerts(stateDir, { tlds });
       if (certs.caGenerated) {
         console.error(colors.green("Generated local CA certificate."));
       }

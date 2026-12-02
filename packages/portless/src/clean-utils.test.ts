@@ -201,8 +201,11 @@ describe("removePortlessStateFiles", () => {
     expect(fs.existsSync(path.join(tmpDir, "cloudflared.yml"))).toBe(false);
   });
 
-  it("removes allowlisted files and host-certs directory", () => {
+  it("removes allowlisted files and directories", () => {
     fs.writeFileSync(path.join(tmpDir, "routes.json"), "[]");
+    fs.mkdirSync(path.join(tmpDir, "routes.lock"));
+    fs.mkdirSync(path.join(tmpDir, "ca.lock"));
+    fs.writeFileSync(path.join(tmpDir, "ca.lock", "owner"), "1234\n");
     fs.writeFileSync(path.join(tmpDir, "ca.pem"), "pem");
     fs.writeFileSync(path.join(tmpDir, "ca.trusted"), "fingerprint");
     fs.writeFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "1");
@@ -222,6 +225,8 @@ describe("removePortlessStateFiles", () => {
     removePortlessStateFiles(tmpDir);
 
     expect(fs.existsSync(path.join(tmpDir, "routes.json"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "routes.lock"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "ca.lock"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, "ca.trusted"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, "ca.trust-refresh-pending"))).toBe(false);
@@ -334,6 +339,9 @@ describe("removePortlessStateFiles", () => {
   );
 
   it("retains the CA identity when trust removal must be retried", () => {
+    const lockDir = path.join(tmpDir, "ca.lock");
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(path.join(lockDir, "leftover"), "keep");
     fs.writeFileSync(path.join(tmpDir, "routes.json"), "[]");
     fs.writeFileSync(path.join(tmpDir, "ca.pem"), "certificate");
     fs.writeFileSync(path.join(tmpDir, "ca-key.pem"), "private key");
@@ -341,14 +349,37 @@ describe("removePortlessStateFiles", () => {
     fs.writeFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "1");
     fs.writeFileSync(path.join(tmpDir, "server.pem"), "server certificate");
 
-    removePortlessStateFiles(tmpDir, { preserveCAIdentity: true });
+    expect(removePortlessStateFiles(tmpDir, { preserveCAIdentity: true })).toEqual([]);
 
+    expect(fs.readFileSync(path.join(lockDir, "leftover"), "utf-8")).toBe("keep");
     expect(fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8")).toBe("certificate");
     expect(fs.readFileSync(path.join(tmpDir, "ca-key.pem"), "utf-8")).toBe("private key");
     expect(fs.existsSync(path.join(tmpDir, "ca.trusted"))).toBe(false);
     expect(fs.readFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "utf-8")).toBe("1");
     expect(fs.existsSync(path.join(tmpDir, "routes.json"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, "server.pem"))).toBe(false);
+  });
+
+  it("reports a live CA lock, preserves CA identity, and removes it once the owner file is gone", () => {
+    const lockDir = path.join(tmpDir, "ca.lock");
+    const ownerPath = path.join(lockDir, "owner");
+    const owner = `${process.pid}:test-token`;
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(ownerPath, owner);
+    fs.writeFileSync(path.join(tmpDir, "ca.pem"), "certificate");
+    fs.writeFileSync(path.join(tmpDir, "ca-key.pem"), "private key");
+
+    expect(removePortlessStateFiles(tmpDir)).toEqual([lockDir]);
+    expect(fs.readFileSync(ownerPath, "utf-8")).toBe(owner);
+    expect(fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8")).toBe("certificate");
+    expect(fs.readFileSync(path.join(tmpDir, "ca-key.pem"), "utf-8")).toBe("private key");
+
+    fs.unlinkSync(ownerPath);
+
+    expect(removePortlessStateFiles(tmpDir)).toEqual([]);
+    expect(fs.existsSync(lockDir)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "ca-key.pem"))).toBe(false);
   });
 });
 

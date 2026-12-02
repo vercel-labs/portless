@@ -61,6 +61,7 @@ vi.mock("./cli-utils.js", async (importOriginal) => {
 
 const { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } =
   await import("node:fs");
+const { ensureCerts } = await import("./certs.js");
 const { isMdnsSupported } = await import("./mdns.js");
 const { ensureStateDir } = await import("./utils.js");
 const { discoverState, isProxyRunning } = await import("./cli-utils.js");
@@ -134,6 +135,7 @@ afterEach(() => {
   });
   vi.mocked(existsSync).mockRestore();
   vi.mocked(mkdirSync).mockRestore();
+  vi.mocked(ensureCerts).mockClear();
   vi.mocked(ensureStateDir).mockClear();
   vi.mocked(readFileSync).mockRestore();
   vi.mocked(realpathSync).mockRestore();
@@ -1061,6 +1063,28 @@ describe("handleService", () => {
     expect(runner).not.toHaveBeenCalled();
     expect(ensureStateDir).not.toHaveBeenCalled();
     expect(writeFileSync).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { flags: ["--tld", "test"], tld: "test" },
+    { flags: [], tld: "localhost" },
+  ])("passes the $tld TLD to CA setup on install", async ({ flags, tld }) => {
+    setPlatform("win32");
+    const stateDir = "C:\\Users\\Alice\\.portless";
+    vi.stubEnv("USERPROFILE", "C:\\Users\\Alice");
+    vi.stubEnv("ProgramData", "C:\\ProgramData");
+    vi.stubEnv("PORTLESS_STATE_DIR", undefined);
+    vi.stubEnv("PORTLESS_TLD", undefined);
+    vi.stubEnv("PORTLESS_LAN", "0");
+    vi.mocked(discoverState).mockRejectedValue(new Error("No active proxy"));
+    const runner = vi.fn(() => ({ status: 0, stdout: "", stderr: "" }));
+
+    await handleService(["service", "install", "--https", ...flags], {
+      entryScript: "C:\\cli.js",
+      runner,
+    });
+
+    expect(ensureCerts).toHaveBeenCalledExactlyOnceWith(stateDir, { tlds: [tld] });
   });
 
   it("registers the Windows task with no execution time limit before starting it", async () => {
