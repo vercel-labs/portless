@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  BIND_FILE,
   DEFAULT_HTTP_REDIRECT_PORT,
   DEFAULT_TLD,
   PID_FILE,
@@ -80,6 +81,7 @@ describe("ProxyState", () => {
       customCert: false,
       unprivileged: false,
       bindAll: false,
+      bind: "loopback",
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: null,
@@ -112,6 +114,7 @@ describe("ProxyState", () => {
       customCert: true,
       unprivileged: true,
       bindAll: true,
+      bind: "wildcard",
       lanIp: "192.168.1.42",
       tlds: ["localhost", "test"],
       httpRedirectPort: 8080,
@@ -201,6 +204,7 @@ describe("ProxyState", () => {
       "proxy.pid",
       "proxy.start",
       "proxy.bind-all",
+      "proxy.bind",
       "proxy.redirect-port",
     ]) {
       fs.symlinkSync(target, path.join(dir, name));
@@ -213,6 +217,7 @@ describe("ProxyState", () => {
       customCert: false,
       unprivileged: false,
       bindAll: false,
+      bind: "loopback",
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: null,
@@ -239,6 +244,7 @@ describe("ProxyState", () => {
         "proxy.custom-cert",
         "proxy.unprivileged",
         "proxy.bind-all",
+        "proxy.bind",
         "proxy.redirect-port",
         "proxy.lan",
         "proxy.tld",
@@ -265,6 +271,7 @@ describe("ProxyState", () => {
         customCert: true,
         unprivileged: true,
         bindAll: true,
+        bind: "wildcard",
         lanIp: "192.168.1.42",
         tlds: ["localhost", "test"],
         httpRedirectPort: 8080,
@@ -313,6 +320,7 @@ describe("ProxyState", () => {
       customCert: false,
       unprivileged: true,
       bindAll: true,
+      bind: "wildcard",
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: 80,
@@ -321,6 +329,7 @@ describe("ProxyState", () => {
     expect(fs.existsSync(path.join(dir, "proxy.tlds"))).toBe(false);
     expect(fs.existsSync(path.join(dir, "proxy.redirect-port"))).toBe(false);
     expect(fs.existsSync(path.join(dir, "proxy.bind-all"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, "proxy.bind"))).toBe(false);
     expect(fs.existsSync(path.join(dir, "proxy.unprivileged"))).toBe(true);
 
     state.publish({
@@ -372,6 +381,40 @@ describe("ProxyState", () => {
     expect(state.hasPidFile()).toBe(false);
     expect(state.hasPortFile()).toBe(false);
     expect(state.readStartTime()).toBeNull();
+  });
+
+  it("round-trips an explicit bind mode over the inferred one", () => {
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: true,
+      bind: "loopback",
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+    });
+    expect(fs.readFileSync(path.join(dir, BIND_FILE), "utf-8")).toBe("loopback");
+    expect(state.read().bind).toBe("loopback");
+    expect(state.readBind()).toBe("loopback");
+
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: true,
+      bind: "wildcard",
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+    });
+    expect(fs.readFileSync(path.join(dir, BIND_FILE), "utf-8")).toBe("wildcard");
+    expect(state.read().bind).toBe("wildcard");
+    expect(state.readBind()).toBe("wildcard");
+  });
+
+  it("infers the wildcard bind for state written before proxy.bind existed", () => {
+    expect(state.read().bind).toBe("loopback");
+    fs.writeFileSync(path.join(dir, "proxy.unprivileged"), "1");
+    expect(fs.existsSync(path.join(dir, BIND_FILE))).toBe(false);
+    expect(state.read().bind).toBe("wildcard");
+    expect(state.readBind()).toBe("wildcard");
   });
 
   it("removes the pid and port files only while their values match", () => {

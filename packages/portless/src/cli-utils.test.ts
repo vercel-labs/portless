@@ -903,6 +903,7 @@ describe("inspectProxy", () => {
       lan: null,
       unprivileged: null,
       bindAll: null,
+      bind: null,
       httpRedirectPort: null,
       stateDir: tmpDir,
       occupantPid: null,
@@ -960,6 +961,7 @@ describe("inspectProxy", () => {
       lan: true,
       unprivileged: true,
       bindAll: true,
+      bind: "wildcard",
       httpRedirectPort: 8080,
       stateDir: tmpDir,
       occupantPid: process.pid,
@@ -967,21 +969,39 @@ describe("inspectProxy", () => {
     });
   });
 
-  it.each(["missing", "stale", "unreadable"])("reports a %s pid marker as no pid", async (kind) => {
+  it.each(["missing", "unreadable"])(
+    "treats a %s pid marker as this state directory's proxy",
+    async (kind) => {
+      const port = await listen(portlessHandler);
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
+      if (kind === "unreadable") {
+        fs.mkdirSync(path.join(tmpDir, "proxy.pid"));
+      }
+
+      const inspection = await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } });
+
+      expect(inspection).toMatchObject({
+        running: true,
+        pid: null,
+        port,
+        occupantIsPortless: true,
+      });
+    }
+  );
+
+  it("reads a dead recorded pid as another proxy's occupant", async () => {
     const port = await listen(portlessHandler);
     fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
-    if (kind === "stale") {
-      fs.writeFileSync(path.join(tmpDir, "proxy.pid"), "2147483646");
-    } else if (kind === "unreadable") {
-      fs.mkdirSync(path.join(tmpDir, "proxy.pid"));
-    }
+    fs.writeFileSync(path.join(tmpDir, "proxy.pid"), "2147483646");
 
     const inspection = await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } });
 
     expect(inspection).toMatchObject({
-      running: true,
+      running: false,
       pid: null,
       port,
+      intendedPort: port,
+      stateDir: tmpDir,
       occupantIsPortless: true,
     });
   });
@@ -996,9 +1016,16 @@ describe("inspectProxy", () => {
       const inspection = await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } });
 
       expect(inspection).toMatchObject({
-        running: true,
+        running: false,
         pid: null,
         port,
+        intendedPort: port,
+        occupantIsPortless: true,
+      });
+      expect(toProxyStatus(inspection)).toMatchObject({
+        running: false,
+        tls: null,
+        bind: null,
         occupantIsPortless: true,
       });
     }
@@ -1019,6 +1046,100 @@ describe("inspectProxy", () => {
     });
     expect(inspection.settings.tls).toBe(false);
     expect(inspection.settings.tlds).toEqual([DEFAULT_TLD]);
+  });
+
+  it("does not attribute a proxy on the intended port to an empty state directory", async () => {
+    const port = await listen(portlessHandler);
+
+    const inspection = await inspectProxy({ port, env: { PORTLESS_STATE_DIR: tmpDir } });
+
+    expect(toProxyStatus(inspection)).toMatchObject({
+      running: false,
+      pid: null,
+      port,
+      intendedPort: port,
+      tls: null,
+      bind: null,
+      stateDir: tmpDir,
+      occupantIsPortless: true,
+    });
+  });
+
+  it("does not attribute another proxy to a stopped unprivileged state directory", async () => {
+    const port = await listen((_req, res) => {
+      res.writeHead(302, { Location: "https://example.test/", "X-Portless": "1" });
+      res.end();
+    });
+    fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1");
+
+    const inspection = await inspectProxy({
+      port,
+      env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_UNPRIVILEGED: "1" },
+    });
+
+    expect(toProxyStatus(inspection)).toMatchObject({
+      running: false,
+      pid: null,
+      port,
+      intendedPort: port,
+      tls: null,
+      bind: null,
+      stateDir: tmpDir,
+      occupantIsPortless: true,
+    });
+  });
+
+  it("reports the bind mode a running unprivileged proxy recorded", async () => {
+    const port = await listen(portlessHandler);
+    const state = new ProxyState(tmpDir);
+    state.publishListener(process.pid, port, null);
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: true,
+      bind: "loopback",
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+    });
+
+    const status = toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } }));
+
+    expect(status.running).toBe(true);
+    expect(status.bind).toBe("loopback");
+  });
+
+  it("reports a wildcard bind when the unprivileged proxy fell back to it", async () => {
+    const port = await listen(portlessHandler);
+    const state = new ProxyState(tmpDir);
+    state.publishListener(process.pid, port, null);
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: true,
+      bind: "wildcard",
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+    });
+
+    expect(toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } })).bind).toBe(
+      "wildcard"
+    );
+  });
+
+  it("infers the bind mode for a proxy that recorded no bind file", async () => {
+    const port = await listen(portlessHandler);
+    fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
+    fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1");
+
+    expect(toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } })).bind).toBe(
+      "wildcard"
+    );
+
+    fs.rmSync(path.join(tmpDir, "proxy.unprivileged"));
+
+    expect(toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } })).bind).toBe(
+      "loopback"
+    );
   });
 });
 

@@ -235,6 +235,8 @@ If a wrapped command self-daemonizes (exits while its server keeps listening on 
 
 Portless stores its state (routes, PID file, port file) in `~/.portless`. When the proxy runs under sudo, this remains the invoking user's home directory so unprivileged apps and the proxy share route registrations. Override with the `PORTLESS_STATE_DIR` environment variable.
 
+With `PORTLESS_STATE_DIR` set, commands see only the proxy that directory started. A portless proxy from a different state directory still answers on the port, so `portless proxy status` reports `running: false` with `occupantIsPortless: true` and `occupantPid` naming that proxy, and `proxy start` or `portless run` exits at once with `Port <port> is already in use by another portless proxy (PID <pid>) from a different state directory.` instead of attaching to it.
+
 ### Environment variables
 
 | Variable                     | Description                                                                            |
@@ -494,6 +496,8 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 | `portless --version` / `-v`                       | Show version                                                                        |
 
 `--port-var` and `--host-var` also work in zero-arg and multi-app mode. They win over `PORTLESS_PORT_VAR`, `PORTLESS_HOST_VAR`, and the config fields `portVar` and `hostVar`.
+
+`portless proxy status --json` always prints every field. `bind` is `loopback` or `wildcard` and names where the running listener binds: `127.0.0.1` and `::1` for loopback, or `0.0.0.0` and `::` for wildcard, which LAN mode, `--bind-all`, and unprivileged mode on macOS use. It is `null` while the proxy is stopped, and while a running proxy matches no state directory record. The human-readable report prints the same value as `Bind: loopback` or `Bind: wildcard`.
 
 `portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. Prune and clean stop recorded ngrok, cloudflared, and NetBird tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
 

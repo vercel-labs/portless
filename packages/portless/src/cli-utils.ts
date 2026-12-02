@@ -16,6 +16,7 @@ import {
   normalizeTlds,
   parseTldList,
   primaryTld,
+  type ProxyBindMode,
   type ProxySettings,
 } from "./proxy-state.js";
 import {
@@ -736,6 +737,7 @@ export interface ProxyStatus {
   lan: boolean | null;
   unprivileged: boolean | null;
   bindAll: boolean | null;
+  bind: ProxyBindMode | null;
   httpRedirectPort: number | null;
   stateDir: string | null;
   occupantPid: number | null;
@@ -789,21 +791,30 @@ async function inspectProxyInternal(
     recoverCrashedState: defaultSettings.port !== null,
   });
   const intendedPort = options?.port ?? intendedMode.port;
+  const verifyRecordedPid = (settings: ProxySettings): number | null => {
+    if (settings.pid === null || !isProcessAlive(settings.pid)) return null;
+    const liveStart = settings.startTime !== null ? getProcessStartTime(settings.pid) : null;
+    const startMatches =
+      settings.startTime === null || liveStart === null || liveStart === settings.startTime;
+    return startMatches ? settings.pid : null;
+  };
+  const isOwnedByStateDir = (
+    settings: ProxySettings,
+    port: number,
+    verifiedPid: number | null
+  ): boolean => {
+    if (settings.port !== port) return false;
+    if (settings.pid !== null && verifiedPid === null) return false;
+    return true;
+  };
   const resolveRunningPids = (
     settings: ProxySettings,
     port: number,
     existingHolders?: number[]
   ): { pid: number | null; occupantPid: number | null } => {
-    if (!includeOccupant) return { pid: null, occupantPid: null };
+    const pid = verifyRecordedPid(settings);
+    if (!includeOccupant) return { pid, occupantPid: pid };
     const holders = existingHolders ?? findPidsOnPort(port);
-    let pid: number | null = null;
-    if (settings.pid !== null && isProcessAlive(settings.pid)) {
-      const liveStart = settings.startTime !== null ? getProcessStartTime(settings.pid) : null;
-      const startMatches =
-        settings.startTime === null || liveStart === null || liveStart === settings.startTime;
-      const holderMatches = holders.length === 0 || holders.includes(settings.pid);
-      if (startMatches && holderMatches) pid = settings.pid;
-    }
     return { pid, occupantPid: holders[0] ?? pid };
   };
   const stoppedResult = async (
@@ -811,70 +822,75 @@ async function inspectProxyInternal(
     stateDir: string,
     targetIntendedPort: number
   ): Promise<ProxyInspection> => {
-    const listening = includeOccupant ? await isPortListening(port) : false;
-    return {
+    const stopped = (occupantPid: number | null, occupantIsPortless: boolean | null) => ({
       running: false,
       pid: null,
       port,
       settings: defaultSettings,
       stateDir,
       intendedPort: targetIntendedPort,
-      occupantPid: listening ? findPidOnPort(port) : null,
-      occupantIsPortless: listening ? false : null,
-    };
+      occupantPid,
+      occupantIsPortless,
+    });
+    if (!includeOccupant) return stopped(null, null);
+    if (await isProxyRunning(port)) return stopped(findPidOnPort(port), true);
+    if (await isPortListening(port)) return stopped(findPidOnPort(port), false);
+    return stopped(null, null);
   };
 
   if (env.PORTLESS_STATE_DIR) {
+    const stateDir = env.PORTLESS_STATE_DIR;
+    const recordedPort = defaultSettings.port;
     if (
       !includeOccupant &&
       options?.port === undefined &&
       defaultSettings.lanIp === null &&
-      (defaultSettings.port === null || defaultSettings.port === intendedPort)
+      (recordedPort === null || recordedPort === intendedPort)
     ) {
       return {
         running: false,
         pid: null,
         port: intendedPort,
         settings: defaultSettings,
-        stateDir: env.PORTLESS_STATE_DIR,
+        stateDir,
         intendedPort,
         occupantPid: null,
         occupantIsPortless: null,
       };
     }
-    const checkPort = options?.port ?? defaultSettings.port ?? intendedPort;
-    if (await isProxyRunning(checkPort)) {
-      const { pid, occupantPid } = resolveRunningPids(defaultSettings, checkPort);
-      return {
-        running: true,
-        pid,
-        port: checkPort,
-        settings: defaultSettings,
-        stateDir: env.PORTLESS_STATE_DIR,
-        intendedPort,
-        occupantPid,
-        occupantIsPortless: true,
-      };
-    }
     if (
-      options?.port === undefined &&
-      defaultSettings.port !== null &&
-      defaultSettings.port !== intendedPort &&
-      (await isProxyRunning(intendedPort))
+      recordedPort !== null &&
+      (options?.port === undefined || options.port === recordedPort) &&
+      (await isProxyRunning(recordedPort))
     ) {
-      const { pid, occupantPid } = resolveRunningPids(defaultSettings, intendedPort);
-      return {
-        running: true,
-        pid,
-        port: intendedPort,
-        settings: defaultSettings,
-        stateDir: env.PORTLESS_STATE_DIR,
-        intendedPort,
-        occupantPid,
-        occupantIsPortless: true,
-      };
+      const { pid, occupantPid } = resolveRunningPids(defaultSettings, recordedPort);
+      if (isOwnedByStateDir(defaultSettings, recordedPort, pid)) {
+        return {
+          running: true,
+          pid,
+          port: recordedPort,
+          settings: defaultSettings,
+          stateDir,
+          intendedPort,
+          occupantPid,
+          occupantIsPortless: true,
+        };
+      }
+      if (recordedPort === intendedPort) {
+        return {
+          running: false,
+          pid: null,
+          port: intendedPort,
+          settings: defaultSettings,
+          stateDir,
+          intendedPort,
+          occupantPid: includeOccupant ? (occupantPid ?? findPidOnPort(intendedPort)) : null,
+          occupantIsPortless: true,
+        };
+      }
     }
-    return stoppedResult(intendedPort, env.PORTLESS_STATE_DIR, intendedPort);
+    const targetPort = options?.port ?? intendedPort;
+    return stoppedResult(targetPort, stateDir, targetPort);
   }
 
   const legacySettings = new ProxyState(LEGACY_SYSTEM_STATE_DIR, {
@@ -884,33 +900,21 @@ async function inspectProxyInternal(
   const matchAttributedRunning = async (probePort: number): Promise<ProxyInspection> => {
     const holders = findPidsOnPort(probePort);
     const holderPid = holders[0] ?? null;
-    if (
-      defaultSettings.port === probePort ||
-      (holderPid !== null && defaultSettings.pid === holderPid)
-    ) {
-      const { pid, occupantPid } = resolveRunningPids(defaultSettings, probePort, holders);
+    const claimsProbePort = (settings: ProxySettings, verifiedPid: number | null): boolean =>
+      isOwnedByStateDir(settings, probePort, verifiedPid) ||
+      (holderPid !== null && settings.pid === holderPid && verifiedPid !== null);
+    for (const [settings, dir] of [
+      [defaultSettings, USER_STATE_DIR],
+      [legacySettings, LEGACY_SYSTEM_STATE_DIR],
+    ] as const) {
+      const { pid, occupantPid } = resolveRunningPids(settings, probePort, holders);
+      if (!claimsProbePort(settings, pid)) continue;
       return {
         running: true,
         pid,
         port: probePort,
-        settings: defaultSettings,
-        stateDir: USER_STATE_DIR,
-        intendedPort,
-        occupantPid: occupantPid ?? holderPid,
-        occupantIsPortless: true,
-      };
-    }
-    if (
-      legacySettings.port === probePort ||
-      (holderPid !== null && legacySettings.pid === holderPid)
-    ) {
-      const { pid, occupantPid } = resolveRunningPids(legacySettings, probePort, holders);
-      return {
-        running: true,
-        pid,
-        port: probePort,
-        settings: legacySettings,
-        stateDir: LEGACY_SYSTEM_STATE_DIR,
+        settings,
+        stateDir: dir,
         intendedPort,
         occupantPid: occupantPid ?? holderPid,
         occupantIsPortless: true,
@@ -925,6 +929,7 @@ async function inspectProxyInternal(
       customCert: false,
       unprivileged: false,
       bindAll: false,
+      bind: "loopback",
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort:
@@ -949,30 +954,34 @@ async function inspectProxyInternal(
 
   if (defaultSettings.port !== null && (await isProxyRunning(defaultSettings.port))) {
     const { pid, occupantPid } = resolveRunningPids(defaultSettings, defaultSettings.port);
-    return {
-      running: true,
-      pid,
-      port: defaultSettings.port,
-      settings: defaultSettings,
-      stateDir: USER_STATE_DIR,
-      intendedPort,
-      occupantPid,
-      occupantIsPortless: true,
-    };
+    if (isOwnedByStateDir(defaultSettings, defaultSettings.port, pid)) {
+      return {
+        running: true,
+        pid,
+        port: defaultSettings.port,
+        settings: defaultSettings,
+        stateDir: USER_STATE_DIR,
+        intendedPort,
+        occupantPid,
+        occupantIsPortless: true,
+      };
+    }
   }
 
   if (legacySettings.port !== null && (await isProxyRunning(legacySettings.port))) {
     const { pid, occupantPid } = resolveRunningPids(legacySettings, legacySettings.port);
-    return {
-      running: true,
-      pid,
-      port: legacySettings.port,
-      settings: legacySettings,
-      stateDir: LEGACY_SYSTEM_STATE_DIR,
-      intendedPort,
-      occupantPid,
-      occupantIsPortless: true,
-    };
+    if (isOwnedByStateDir(legacySettings, legacySettings.port, pid)) {
+      return {
+        running: true,
+        pid,
+        port: legacySettings.port,
+        settings: legacySettings,
+        stateDir: LEGACY_SYSTEM_STATE_DIR,
+        intendedPort,
+        occupantPid,
+        occupantIsPortless: true,
+      };
+    }
   }
 
   const probePorts = new Set([
@@ -1014,6 +1023,7 @@ export function toProxyStatus(inspection: ProxyInspection): ProxyStatus {
       lan: inspection.settings.lanIp !== null,
       unprivileged: inspection.settings.unprivileged,
       bindAll: inspection.settings.bindAll,
+      bind: inspection.stateDir === null ? null : inspection.settings.bind,
       httpRedirectPort: inspection.settings.httpRedirectPort,
       stateDir: inspection.stateDir,
       occupantPid: inspection.occupantPid,
@@ -1030,6 +1040,7 @@ export function toProxyStatus(inspection: ProxyInspection): ProxyStatus {
     lan: null,
     unprivileged: null,
     bindAll: null,
+    bind: null,
     httpRedirectPort: null,
     stateDir: inspection.stateDir,
     occupantPid: inspection.occupantPid,

@@ -20,6 +20,12 @@ export const START_FILE = "proxy.start";
 /** Marker for a proxy that listens on the wildcard address without LAN mode. */
 export const BIND_ALL_FILE = "proxy.bind-all";
 
+/** State file that holds the address family the running proxy listens on. */
+export const BIND_FILE = "proxy.bind";
+
+/** Where the proxy listens: this machine only, or every interface. */
+export type ProxyBindMode = "loopback" | "wildcard";
+
 /** State file that holds the HTTP port that redirects to HTTPS, or 0 when redirecting is off. */
 export const REDIRECT_PORT_FILE = "proxy.redirect-port";
 
@@ -45,6 +51,7 @@ export const PROXY_FILES: readonly string[] = [
   CUSTOM_CERT_FILE,
   UNPRIVILEGED_FILE,
   BIND_ALL_FILE,
+  BIND_FILE,
   REDIRECT_PORT_FILE,
   TLD_FILE,
   TLDS_FILE,
@@ -62,6 +69,7 @@ export type ProxySettings = {
   customCert: boolean;
   unprivileged: boolean;
   bindAll: boolean;
+  bind: ProxyBindMode;
   lanIp: string | null;
   tlds: string[];
   httpRedirectPort: number | null;
@@ -115,6 +123,18 @@ function parsePid(raw: string | null): number | null {
   if (raw === null || !/^\d+$/.test(raw)) return null;
   const pid = Number(raw);
   return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+/**
+ * Resolve the bind mode a proxy without a recorded bind file used, matching
+ * proxies that always bound the wildcard address for LAN, bind-all, and unprivileged runs.
+ */
+function inferBind(lanIp: string | null, bindAll: boolean, unprivileged: boolean): ProxyBindMode {
+  return lanIp !== null || bindAll || unprivileged ? "wildcard" : "loopback";
+}
+
+function parseBind(raw: string | null, fallback: ProxyBindMode): ProxyBindMode {
+  return raw === "loopback" || raw === "wildcard" ? raw : fallback;
 }
 
 /**
@@ -255,6 +275,7 @@ export class ProxyState {
       customCert: false,
       unprivileged: false,
       bindAll: false,
+      bind: "loopback",
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: null,
@@ -262,15 +283,19 @@ export class ProxyState {
     return this.withOpen(defaults, (handle) => {
       const port = parsePort(readText(handle, PORT_FILE));
       const tls = handle.hasRegularFile(TLS_FILE);
+      const unprivileged = handle.hasRegularFile(UNPRIVILEGED_FILE);
+      const bindAll = handle.hasRegularFile(BIND_ALL_FILE);
+      const lanIp = readText(handle, LAN_FILE);
       return {
         pid: parsePid(readText(handle, PID_FILE)),
         startTime: readText(handle, START_FILE),
         port,
         tls,
         customCert: handle.hasRegularFile(CUSTOM_CERT_FILE),
-        unprivileged: handle.hasRegularFile(UNPRIVILEGED_FILE),
-        bindAll: handle.hasRegularFile(BIND_ALL_FILE),
-        lanIp: readText(handle, LAN_FILE),
+        unprivileged,
+        bindAll,
+        bind: parseBind(readText(handle, BIND_FILE), inferBind(lanIp, bindAll, unprivileged)),
+        lanIp,
         tlds: readTldsFrom(handle),
         httpRedirectPort: parseHttpRedirectPort(readText(handle, REDIRECT_PORT_FILE), tls, port),
       };
@@ -297,6 +322,7 @@ export class ProxyState {
     customCert: boolean;
     unprivileged: boolean;
     bindAll?: boolean;
+    bind?: ProxyBindMode;
     lanIp: string | null;
     tlds: readonly string[];
     httpRedirectPort?: number | null;
@@ -309,6 +335,10 @@ export class ProxyState {
       else removeBestEffort(handle, LAN_FILE);
       setMarker(handle, UNPRIVILEGED_FILE, settings.unprivileged);
       setMarker(handle, BIND_ALL_FILE, settings.bindAll ?? false);
+      handle.writeAtomicFile(
+        BIND_FILE,
+        settings.bind ?? inferBind(settings.lanIp, settings.bindAll ?? false, settings.unprivileged)
+      );
       setHttpRedirectPortOn(
         handle,
         settings.tls,
@@ -340,6 +370,7 @@ export class ProxyState {
       if (!handle.hasRegularFile(UNPRIVILEGED_FILE)) removeBestEffort(handle, TLS_FILE);
       removeBestEffort(handle, CUSTOM_CERT_FILE);
       removeBestEffort(handle, REDIRECT_PORT_FILE);
+      removeBestEffort(handle, BIND_FILE);
       writeTldsTo(handle, [DEFAULT_TLD]);
       removeBestEffort(handle, LAN_FILE);
     });
@@ -378,6 +409,20 @@ export class ProxyState {
   /** Read the sticky marker for a proxy that listens on the wildcard address. */
   readBindAll(): boolean {
     return this.withOpen(false, (handle) => handle.hasRegularFile(BIND_ALL_FILE));
+  }
+
+  /** Read the recorded bind mode, inferring it from the persisted flags when the file is absent. */
+  readBind(): ProxyBindMode {
+    return this.withOpen<ProxyBindMode>("loopback", (handle) =>
+      parseBind(
+        readText(handle, BIND_FILE),
+        inferBind(
+          readText(handle, LAN_FILE),
+          handle.hasRegularFile(BIND_ALL_FILE),
+          handle.hasRegularFile(UNPRIVILEGED_FILE)
+        )
+      )
+    );
   }
 
   /**

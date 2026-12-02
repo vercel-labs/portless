@@ -187,7 +187,6 @@ import {
   parseProxyEnvRequest,
   resolveProxyMode,
   selectAppTlds,
-  type ProxyBindMode,
   type ProxyStartRequest,
   type ResolvedProxyMode,
 } from "./proxy-mode.js";
@@ -472,19 +471,38 @@ function requestedTldsFromEnv(): string[] | undefined {
   }
 }
 
-/** Stop without touching anything when another program owns the proxy port. */
-function printPortOccupiedByForeignProcess(port: number, occupantPid: number | null): never {
-  console.error(
-    colors.red(
-      `Error: Port ${port} is already in use by another process${occupantPid !== null ? ` (PID ${occupantPid})` : ""}, not a portless proxy.`
-    )
-  );
-  console.error(colors.blue("Stop that process, or start portless on another port:"));
-  console.error(colors.cyan(`  portless proxy start -p ${FALLBACK_PROXY_PORT}`));
-  console.error(colors.blue("Check what is using the port:"));
-  console.error(
-    colors.cyan(isWindows ? `  netstat -ano | findstr :${port}` : `  lsof -ti tcp:${port}`)
-  );
+/**
+ * Stop without touching anything when another program or another state
+ * directory's portless proxy owns the proxy port.
+ */
+function printPortOccupied(
+  port: number,
+  occupantPid: number | null,
+  occupantIsPortless: boolean
+): never {
+  if (occupantIsPortless) {
+    console.error(
+      colors.red(
+        `Error: Port ${port} is already in use by another portless proxy${occupantPid !== null ? ` (PID ${occupantPid})` : ""} from a different state directory.`
+      )
+    );
+    console.error(colors.blue("Stop that proxy, or start this one on another port:"));
+    console.error(colors.cyan(`  portless proxy start -p ${FALLBACK_PROXY_PORT}`));
+  } else {
+    console.error(
+      colors.red(
+        `Error: Port ${port} is already in use by another process${occupantPid !== null ? ` (PID ${occupantPid})` : ""}, not a portless proxy.`
+      )
+    );
+    console.error(colors.blue("Stop that process, or start portless on another port:"));
+    console.error(colors.cyan(`  portless proxy start -p ${FALLBACK_PROXY_PORT}`));
+  }
+  if (!occupantIsPortless || occupantPid === null) {
+    console.error(colors.blue("Check what is using the port:"));
+    console.error(
+      colors.cyan(isWindows ? `  netstat -ano | findstr :${port}` : `  lsof -ti tcp:${port}`)
+    );
+  }
   process.exit(1);
 }
 
@@ -869,15 +887,8 @@ async function startProxyServer(options: {
   let activeLanIp = mode.lanMode && lanIp && mdnsSupport.supported ? lanIp : null;
   const lanModeActive = activeLanIp !== null;
 
-  let effectiveBind: ProxyBindMode;
-  if (mode.unprivileged && mode.peers === "loopback") {
-    const canBindLoopback = await canBindProxyPort(mode.port, LOOPBACK_BIND_TARGETS);
-    effectiveBind = canBindLoopback ? "loopback" : "wildcard";
-  } else {
-    effectiveBind = mode.bind;
-  }
-  const loopbackGuard = needsLoopbackPeerGuard({ bind: effectiveBind, peers: mode.peers });
-  const bindTargets = getProxyBindTargets(effectiveBind);
+  const loopbackGuard = needsLoopbackPeerGuard(mode);
+  const bindTargets = getProxyBindTargets(mode.bind);
   const primaryBindTarget = bindTargets[0]!;
   const lanIpPinned = !!process.env.PORTLESS_LAN_IP;
   let lanMonitor: ReturnType<typeof startLanIpMonitor> | null = null;
@@ -1174,6 +1185,7 @@ async function startProxyServer(options: {
       customCert,
       unprivileged: mode.unprivileged,
       bindAll: mode.bindAll,
+      bind: mode.bind,
       lanIp: activeLanIp,
       tlds,
       httpRedirectPort: redirectUnavailable ? null : mode.httpRedirectPort,
@@ -1682,8 +1694,8 @@ async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsurePro
       ? inspection
       : await inspectProxy({ port: startMode.port, request: desired.request });
   if (targetCheck.running) return { started: true, state: await discoverState() };
-  if (targetCheck.occupantIsPortless === false) {
-    printPortOccupiedByForeignProcess(startMode.port, targetCheck.occupantPid);
+  if (targetCheck.occupantIsPortless !== null) {
+    printPortOccupied(startMode.port, targetCheck.occupantPid, targetCheck.occupantIsPortless);
   }
 
   const needsSudo = await proxyPortNeedsElevation(startMode);
@@ -4251,16 +4263,19 @@ async function handleDoctor(args: string[]): Promise<void> {
 
   const store = new RouteStore(state.dir, { onWarning: (msg) => add("warn", msg) });
   const proxyState = new ProxyState(state.dir);
+  const inspection = await inspectProxy();
+  const foreignPortlessOccupant = !inspection.running && inspection.occupantIsPortless === true;
   const hasPortFile = proxyState.hasPortFile();
   const configuredTls = hasPortFile ? state.tls : !isHttpsEnvDisabled();
   const configuredPort = hasPortFile ? state.port : getDefaultPort(configuredTls);
   const initialProxyRunning = await isProxyRunning(state.port, state.tls);
   const probePort = initialProxyRunning || hasPortFile ? state.port : configuredPort;
   const probeTls = initialProxyRunning || hasPortFile ? state.tls : configuredTls;
-  const proxyRunning =
+  const responding =
     initialProxyRunning && probePort === state.port
       ? true
       : await isProxyRunning(probePort, probeTls);
+  const proxyRunning = responding && !foreignPortlessOccupant;
   const portListening = proxyRunning ? true : await isPortListening(probePort);
   const proxyPort = proxyRunning || portListening || hasPortFile ? probePort : configuredPort;
   const proxyTls = proxyRunning || portListening || hasPortFile ? probeTls : configuredTls;
@@ -4335,7 +4350,13 @@ async function handleDoctor(args: string[]): Promise<void> {
     }
   }
 
-  if (proxyRunning) {
+  if (foreignPortlessOccupant) {
+    add(
+      "fail",
+      `Port ${proxyPort} is in use by another portless proxy from a different state directory.`,
+      "Stop that proxy, or start this one on another port."
+    );
+  } else if (proxyRunning) {
     add("ok", `Proxy is responding on port ${proxyPort}.`);
   } else if (portListening) {
     const pid = findPidOnPort(proxyPort);
@@ -4724,6 +4745,14 @@ async function handleProxyStatus(args: string[]): Promise<void> {
             : `PID ${status.occupantPid} (not a portless proxy)`
         }`
       );
+    } else if (status.occupantIsPortless === true) {
+      console.log(
+        `  Port occupant: ${
+          status.occupantPid === null
+            ? "another portless proxy (different state directory)"
+            : `PID ${status.occupantPid} (another portless proxy)`
+        }`
+      );
     }
   }
   if (status.running) {
@@ -4732,6 +4761,7 @@ async function handleProxyStatus(args: string[]): Promise<void> {
     console.log(`  LAN mode: ${status.lan ? "yes" : "no"}`);
     console.log(`  Unprivileged: ${status.unprivileged ? "yes" : "no"}`);
     console.log(`  Bind all interfaces: ${status.bindAll ? "yes" : "no"}`);
+    console.log(`  Bind: ${status.bind ?? "unknown"}`);
     if (status.tls) {
       console.log(
         `  HTTP redirect port: ${status.httpRedirectPort === null ? "disabled" : status.httpRedirectPort}`
@@ -4881,7 +4911,11 @@ async function handleProxy(args: string[]): Promise<void> {
   let lanIp: string | null = desiredMode.lanIpExplicit ? desiredMode.lanIp : null;
 
   const savedPort = persisted.port;
-  if (savedPort !== null && savedPort !== desiredMode.port && (await isProxyRunning(savedPort))) {
+  if (
+    savedPort !== null &&
+    savedPort !== desiredMode.port &&
+    (await inspectProxy({ port: savedPort })).running
+  ) {
     console.error(
       colors.red(`Error: A proxy is already running on port ${savedPort} for this state directory.`)
     );
@@ -4946,11 +4980,14 @@ async function handleProxy(args: string[]): Promise<void> {
   });
   store.recoverCorruptRoutesFile();
 
-  const proxyRunning =
-    (inspection.running && (!hasExplicitPort || inspection.port === desiredMode.port)) ||
-    (await isProxyRunning(desiredMode.port));
-  if (proxyRunning) {
-    const runningPort = inspection.running ? inspection.port : desiredMode.port;
+  const targetInspect =
+    inspection.running && (!hasExplicitPort || inspection.port === desiredMode.port)
+      ? inspection
+      : desiredMode.port === inspection.intendedPort && !inspection.running
+        ? inspection
+        : await inspectProxy({ port: desiredMode.port, request });
+  if (targetInspect.running) {
+    const runningPort = targetInspect.port;
     const runningMode = readCurrentProxyMode(stateDir);
     const mismatchMessages = getProxyConfigMismatchMessages(desiredMode, runningMode, request);
     if (mismatchMessages.length > 0) {
@@ -4966,13 +5003,12 @@ async function handleProxy(args: string[]): Promise<void> {
     );
     return;
   }
-
-  const targetInspect =
-    desiredMode.port === inspection.intendedPort && !inspection.running
-      ? inspection
-      : await inspectProxy({ port: desiredMode.port, request });
-  if (!targetInspect.running && targetInspect.occupantIsPortless === false) {
-    printPortOccupiedByForeignProcess(desiredMode.port, targetInspect.occupantPid);
+  if (targetInspect.occupantIsPortless !== null) {
+    printPortOccupied(
+      desiredMode.port,
+      targetInspect.occupantPid,
+      targetInspect.occupantIsPortless
+    );
   }
 
   if (desiredMode.lanMode) {
@@ -5210,9 +5246,18 @@ async function handleProxy(args: string[]): Promise<void> {
   // Foreground mode: run the proxy directly in this process
   if (isForeground) {
     console.log(chalk.blue.bold("\nportless proxy\n"));
+    const canBindLoopback =
+      desiredMode.unprivileged && desiredMode.peers === "loopback"
+        ? await canBindProxyPort(desiredMode.port, LOOPBACK_BIND_TARGETS)
+        : true;
+    const runtimeMode = resolveProxyMode(effectiveRequest, persisted, {
+      recoverCrashedState: !hasExplicitPort && !inspection.running && persisted.port !== null,
+      canBindLoopback,
+      mdnsSupported: isMdnsSupported().supported,
+    });
     await startProxyServer({
       store,
-      mode: desiredMode,
+      mode: runtimeMode,
       tlsMode,
       lanIp,
       strict: desiredMode.useWildcard ? false : undefined,

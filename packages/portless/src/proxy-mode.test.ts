@@ -25,6 +25,7 @@ const persistedDefaults: ProxySettings = {
   customCert: false,
   unprivileged: false,
   bindAll: false,
+  bind: "loopback",
   lanIp: null,
   tlds: [DEFAULT_TLD],
   httpRedirectPort: null,

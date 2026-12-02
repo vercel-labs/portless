@@ -560,6 +560,7 @@ Reports the proxy without writing, stopping, or starting anything. It exits `0` 
   "lan": false,
   "unprivileged": false,
   "bindAll": false,
+  "bind": "loopback",
   "httpRedirectPort": 80,
   "stateDir": "/Users/you/.portless",
   "occupantPid": 48123,
@@ -578,12 +579,17 @@ Reports the proxy without writing, stopping, or starting anything. It exits `0` 
 | `lan`                | `true` in LAN mode                                                                                           |
 | `unprivileged`       | `true` when the proxy takes its port without sudo                                                            |
 | `bindAll`            | `true` when the proxy accepts non-loopback peers without LAN mode                                            |
+| `bind`               | Where the running proxy's listener binds, `loopback` or `wildcard`                                           |
 | `httpRedirectPort`   | Port that redirects HTTP to HTTPS, or `null` when that listener is off                                       |
 | `stateDir`           | State directory that holds `ca.pem` and the route files                                                      |
 | `occupantPid`        | Process holding the port when it is not a portless proxy; the proxy's own PID while it runs                  |
 | `occupantIsPortless` | `true` when the holder is a portless proxy, `false` when it is another program, `null` when the port is free |
 
 While the proxy is stopped, `port` repeats `intendedPort` and the settings fields are `null`. When another program holds the intended port, `occupantIsPortless` is `false` and `occupantPid` names that process, which is how `proxy start` and `portless run` detect a foreign listener. Both fail at once with `Port <port> is already in use by another process (PID <pid>), not a portless proxy.` instead of attaching to it or waiting for a timeout.
+
+`bind` reports where the running proxy's listener binds: `loopback` for `127.0.0.1` and `::1`, or `wildcard` for `0.0.0.0` and `::`, which LAN mode, `--bind-all`, and unprivileged mode on macOS use. The human-readable report shows it as `Bind: loopback` or `Bind: wildcard`. It is `null` while the proxy is stopped, and while a running proxy answers without matching a state directory's record.
+
+With `PORTLESS_STATE_DIR` set, the report covers only the proxy that this state directory started. A portless proxy from a different state directory still answers on the port, so `running` is `false` while `occupantIsPortless` is `true` and `occupantPid` names that proxy. `proxy start` and `portless run` then stop at once with `Port <port> is already in use by another portless proxy (PID <pid>) from a different state directory.` rather than attaching to it.
 
 ## OS startup service
 

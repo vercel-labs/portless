@@ -5,18 +5,18 @@ import {
   normalizeTlds,
   parseTldList,
   primaryTld,
+  type ProxyBindMode,
   type ProxySettings,
 } from "./proxy-state.js";
 import { parsePort } from "./utils.js";
+
+export type { ProxyBindMode } from "./proxy-state.js";
 
 /** Standard HTTP port used when the proxy runs without TLS. */
 export const DEFAULT_HTTP_PORT = 80;
 
 /** Standard HTTPS port used when the proxy runs with TLS. */
 export const DEFAULT_HTTPS_PORT = 443;
-
-/** Where the proxy listens: this machine only, or every interface. */
-export type ProxyBindMode = "loopback" | "wildcard";
 
 /** Which peers the proxy serves: loopback only, or any peer. */
 export type ProxyPeerPolicy = "loopback" | "any";

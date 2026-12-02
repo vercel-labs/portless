@@ -331,7 +331,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "proxy_status",
     "Proxy status",
-    "Report whether the shared portless proxy is running, its pid, port, intendedPort, TLS mode, TLDs, LAN mode, unprivileged mode, bind-all mode, HTTP redirect port, state directory, and any non-portless port occupant. Read-only; exits 0 whether running or stopped.",
+    "Report whether the shared portless proxy is running, its pid, port, intendedPort, TLS mode, TLDs, LAN mode, unprivileged mode, bind-all mode, bind mode (loopback or wildcard), HTTP redirect port, state directory, and any port occupant: a non-portless process, or another portless proxy from a different state directory. Read-only; exits 0 whether running or stopped.",
     {
       json: {
         type: "boolean",
