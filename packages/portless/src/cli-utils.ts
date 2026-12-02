@@ -769,11 +769,16 @@ function parseEnvRequestForInspect(env: NodeJS.ProcessEnv): ProxyStartRequest {
  * Report what the proxy is doing without writing or deleting anything. The CLI,
  * the MCP server, and doctor all read this so they agree on one answer.
  */
-export async function inspectProxy(options?: {
-  port?: number;
-  env?: NodeJS.ProcessEnv;
-  request?: ProxyStartRequest;
-}): Promise<ProxyInspection> {
+async function inspectProxyInternal(
+  options:
+    | {
+        port?: number;
+        env?: NodeJS.ProcessEnv;
+        request?: ProxyStartRequest;
+      }
+    | undefined,
+  includeOccupant: boolean
+): Promise<ProxyInspection> {
   const env = options?.env ?? process.env;
   const baseRequest = options?.request ?? parseEnvRequestForInspect(env);
   const request =
@@ -784,21 +789,62 @@ export async function inspectProxy(options?: {
     recoverCrashedState: defaultSettings.port !== null,
   });
   const intendedPort = options?.port ?? intendedMode.port;
-  const livePidOf = (settings: ProxySettings, port: number): number | null => {
-    if (settings.pid === null || !isProcessAlive(settings.pid)) return null;
-    if (settings.startTime !== null) {
-      const liveStart = getProcessStartTime(settings.pid);
-      if (liveStart !== null && liveStart !== settings.startTime) return null;
+  const resolveRunningPids = (
+    settings: ProxySettings,
+    port: number,
+    existingHolders?: number[]
+  ): { pid: number | null; occupantPid: number | null } => {
+    if (!includeOccupant) return { pid: null, occupantPid: null };
+    const holders = existingHolders ?? findPidsOnPort(port);
+    let pid: number | null = null;
+    if (settings.pid !== null && isProcessAlive(settings.pid)) {
+      const liveStart = settings.startTime !== null ? getProcessStartTime(settings.pid) : null;
+      const startMatches =
+        settings.startTime === null || liveStart === null || liveStart === settings.startTime;
+      const holderMatches = holders.length === 0 || holders.includes(settings.pid);
+      if (startMatches && holderMatches) pid = settings.pid;
     }
-    const holders = findPidsOnPort(port);
-    if (holders.length > 0 && !holders.includes(settings.pid)) return null;
-    return settings.pid;
+    return { pid, occupantPid: holders[0] ?? pid };
+  };
+  const stoppedResult = async (
+    port: number,
+    stateDir: string,
+    targetIntendedPort: number
+  ): Promise<ProxyInspection> => {
+    const listening = includeOccupant ? await isPortListening(port) : false;
+    return {
+      running: false,
+      pid: null,
+      port,
+      settings: defaultSettings,
+      stateDir,
+      intendedPort: targetIntendedPort,
+      occupantPid: listening ? findPidOnPort(port) : null,
+      occupantIsPortless: listening ? false : null,
+    };
   };
 
   if (env.PORTLESS_STATE_DIR) {
+    if (
+      !includeOccupant &&
+      options?.port === undefined &&
+      defaultSettings.lanIp === null &&
+      (defaultSettings.port === null || defaultSettings.port === intendedPort)
+    ) {
+      return {
+        running: false,
+        pid: null,
+        port: intendedPort,
+        settings: defaultSettings,
+        stateDir: env.PORTLESS_STATE_DIR,
+        intendedPort,
+        occupantPid: null,
+        occupantIsPortless: null,
+      };
+    }
     const checkPort = options?.port ?? defaultSettings.port ?? intendedPort;
     if (await isProxyRunning(checkPort)) {
-      const pid = livePidOf(defaultSettings, checkPort);
+      const { pid, occupantPid } = resolveRunningPids(defaultSettings, checkPort);
       return {
         running: true,
         pid,
@@ -806,7 +852,7 @@ export async function inspectProxy(options?: {
         settings: defaultSettings,
         stateDir: env.PORTLESS_STATE_DIR,
         intendedPort,
-        occupantPid: findPidOnPort(checkPort) ?? pid,
+        occupantPid,
         occupantIsPortless: true,
       };
     }
@@ -816,7 +862,7 @@ export async function inspectProxy(options?: {
       defaultSettings.port !== intendedPort &&
       (await isProxyRunning(intendedPort))
     ) {
-      const pid = livePidOf(defaultSettings, intendedPort);
+      const { pid, occupantPid } = resolveRunningPids(defaultSettings, intendedPort);
       return {
         running: true,
         pid,
@@ -824,21 +870,11 @@ export async function inspectProxy(options?: {
         settings: defaultSettings,
         stateDir: env.PORTLESS_STATE_DIR,
         intendedPort,
-        occupantPid: findPidOnPort(intendedPort) ?? pid,
+        occupantPid,
         occupantIsPortless: true,
       };
     }
-    const listening = await isPortListening(intendedPort);
-    return {
-      running: false,
-      pid: null,
-      port: intendedPort,
-      settings: defaultSettings,
-      stateDir: env.PORTLESS_STATE_DIR,
-      intendedPort,
-      occupantPid: listening ? findPidOnPort(intendedPort) : null,
-      occupantIsPortless: listening ? false : null,
-    };
+    return stoppedResult(intendedPort, env.PORTLESS_STATE_DIR, intendedPort);
   }
 
   const legacySettings = new ProxyState(LEGACY_SYSTEM_STATE_DIR, {
@@ -846,12 +882,13 @@ export async function inspectProxy(options?: {
   }).read();
 
   const matchAttributedRunning = async (probePort: number): Promise<ProxyInspection> => {
-    const occupantPid = findPidOnPort(probePort);
+    const holders = findPidsOnPort(probePort);
+    const holderPid = holders[0] ?? null;
     if (
       defaultSettings.port === probePort ||
-      (occupantPid !== null && defaultSettings.pid === occupantPid)
+      (holderPid !== null && defaultSettings.pid === holderPid)
     ) {
-      const pid = livePidOf(defaultSettings, probePort);
+      const { pid, occupantPid } = resolveRunningPids(defaultSettings, probePort, holders);
       return {
         running: true,
         pid,
@@ -859,15 +896,15 @@ export async function inspectProxy(options?: {
         settings: defaultSettings,
         stateDir: USER_STATE_DIR,
         intendedPort,
-        occupantPid: occupantPid ?? pid,
+        occupantPid: occupantPid ?? holderPid,
         occupantIsPortless: true,
       };
     }
     if (
       legacySettings.port === probePort ||
-      (occupantPid !== null && legacySettings.pid === occupantPid)
+      (holderPid !== null && legacySettings.pid === holderPid)
     ) {
-      const pid = livePidOf(legacySettings, probePort);
+      const { pid, occupantPid } = resolveRunningPids(legacySettings, probePort, holders);
       return {
         running: true,
         pid,
@@ -875,13 +912,13 @@ export async function inspectProxy(options?: {
         settings: legacySettings,
         stateDir: LEGACY_SYSTEM_STATE_DIR,
         intendedPort,
-        occupantPid: occupantPid ?? pid,
+        occupantPid: occupantPid ?? holderPid,
         occupantIsPortless: true,
       };
     }
     const tls = probePort === DEFAULT_HTTPS_PORT || (await isProxyRunning(probePort, true));
     const inferred: ProxySettings = {
-      pid: occupantPid,
+      pid: holderPid,
       startTime: null,
       port: probePort,
       tls,
@@ -895,33 +932,23 @@ export async function inspectProxy(options?: {
     };
     return {
       running: true,
-      pid: occupantPid,
+      pid: holderPid,
       port: probePort,
       settings: inferred,
       stateDir: null,
       intendedPort,
-      occupantPid,
+      occupantPid: holderPid,
       occupantIsPortless: true,
     };
   };
 
   if (options?.port !== undefined) {
     if (await isProxyRunning(options.port)) return matchAttributedRunning(options.port);
-    const listening = await isPortListening(options.port);
-    return {
-      running: false,
-      pid: null,
-      port: options.port,
-      settings: defaultSettings,
-      stateDir: USER_STATE_DIR,
-      intendedPort: options.port,
-      occupantPid: listening ? findPidOnPort(options.port) : null,
-      occupantIsPortless: listening ? false : null,
-    };
+    return stoppedResult(options.port, USER_STATE_DIR, options.port);
   }
 
   if (defaultSettings.port !== null && (await isProxyRunning(defaultSettings.port))) {
-    const pid = livePidOf(defaultSettings, defaultSettings.port);
+    const { pid, occupantPid } = resolveRunningPids(defaultSettings, defaultSettings.port);
     return {
       running: true,
       pid,
@@ -929,13 +956,13 @@ export async function inspectProxy(options?: {
       settings: defaultSettings,
       stateDir: USER_STATE_DIR,
       intendedPort,
-      occupantPid: findPidOnPort(defaultSettings.port) ?? pid,
+      occupantPid,
       occupantIsPortless: true,
     };
   }
 
   if (legacySettings.port !== null && (await isProxyRunning(legacySettings.port))) {
-    const pid = livePidOf(legacySettings, legacySettings.port);
+    const { pid, occupantPid } = resolveRunningPids(legacySettings, legacySettings.port);
     return {
       running: true,
       pid,
@@ -943,7 +970,7 @@ export async function inspectProxy(options?: {
       settings: legacySettings,
       stateDir: LEGACY_SYSTEM_STATE_DIR,
       intendedPort,
-      occupantPid: findPidOnPort(legacySettings.port) ?? pid,
+      occupantPid,
       occupantIsPortless: true,
     };
   }
@@ -958,17 +985,20 @@ export async function inspectProxy(options?: {
     if (await isProxyRunning(probePort)) return matchAttributedRunning(probePort);
   }
 
-  const listening = await isPortListening(intendedPort);
-  return {
-    running: false,
-    pid: null,
-    port: intendedPort,
-    settings: defaultSettings,
-    stateDir: USER_STATE_DIR,
-    intendedPort,
-    occupantPid: listening ? findPidOnPort(intendedPort) : null,
-    occupantIsPortless: listening ? false : null,
-  };
+  return stoppedResult(intendedPort, USER_STATE_DIR, intendedPort);
+}
+
+/**
+ * Inspect the shared proxy read-only: report whether a portless proxy is
+ * responding, its persisted settings, the port `proxy start` would target,
+ * and any non-portless process holding that port.
+ */
+export function inspectProxy(options?: {
+  port?: number;
+  env?: NodeJS.ProcessEnv;
+  request?: ProxyStartRequest;
+}): Promise<ProxyInspection> {
+  return inspectProxyInternal(options, true);
 }
 
 /** Project an inspection to the flat status shape that `proxy status --json` prints. */
@@ -1021,7 +1051,7 @@ export async function discoverState(): Promise<{
   lanMode: boolean;
   lanIp: string | null;
 }> {
-  const info = await inspectProxy();
+  const info = await inspectProxyInternal(undefined, false);
   return {
     dir: info.stateDir ?? resolveStateDir(),
     port: info.port,
