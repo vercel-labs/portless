@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -12,9 +12,15 @@ import {
   detectDevicePlatform,
   readDeviceCA,
   renderTerminalQr,
+  serveDeviceTrust,
   startDeviceTrustServer,
   type DeviceCA,
 } from "./lan.js";
+
+vi.mock("./lan-ip.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./lan-ip.js")>();
+  return { ...actual, getLocalNetworkIp: vi.fn(async () => "127.0.0.1") };
+});
 
 const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15";
 const ANDROID = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/131.0 Mobile";
@@ -204,6 +210,90 @@ describe("createDeviceTrustHandler", () => {
       ["", IPHONE],
       ["portless-ca.crt", ANDROID],
     ]);
+  });
+});
+
+function stepsText(page: string): string {
+  const match = /<ol class="steps">[\s\S]*?<\/ol>/.exec(page);
+  if (!match) throw new Error("device trust page has no steps list");
+  return match[0]
+    .replace(/<[^>]+>/g, " ")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&")
+    .replace(/\s+/g, " ");
+}
+
+async function stepsFor(userAgent: string): Promise<string> {
+  const page = await (
+    await fetch(`${origin}/${TOKEN}/`, { headers: { "user-agent": userAgent } })
+  ).text();
+  return stepsText(page);
+}
+
+describe("device trust verification guidance", () => {
+  it("tells iPhone users to confirm one certificate, verify the fingerprint, and stop on mismatch", async () => {
+    const steps = await stepsFor(IPHONE);
+    expect(steps).toMatch(/only one certificate/);
+    expect(steps).toMatch(/no VPN or other payloads/);
+    expect(steps).toContain("More Details");
+    expect(steps).toMatch(/SHA-256 fingerprint with the terminal/);
+    expect(steps).toMatch(/stop without installing/i);
+    expect(steps).toMatch(/cannot be verified/);
+    expect(steps.indexOf("SHA-256 fingerprint")).toBeLessThan(steps.indexOf("tap Install"));
+  });
+
+  it("tells Android users to verify before installing and remove the certificate on failure", async () => {
+    const steps = await stepsFor(ANDROID);
+    const verifyIndex = steps.indexOf("openssl x509 -inform DER");
+    const installIndex = steps.indexOf("Install anyway");
+    expect(verifyIndex).toBeGreaterThanOrEqual(0);
+    expect(installIndex).toBeGreaterThan(verifyIndex);
+    expect(steps).toMatch(/stop without installing/i);
+    expect(steps).toMatch(/does not match or cannot be verified/);
+    expect(steps).toMatch(/post-install/);
+    expect(steps).toContain("Trusted credentials > User");
+    expect(steps).toMatch(/remove it immediately/);
+  });
+
+  it("tells Mac users to check the fingerprint before Always Trust and delete the file on failure", async () => {
+    const steps = await stepsFor(MAC);
+    expect(steps).toContain("openssl x509");
+    expect(steps).toContain("Keychain Access");
+    expect(steps).toContain("Certificates");
+    expect(steps).toContain("Details");
+    const shaIndex = steps.indexOf("SHA-256");
+    const trustIndex = steps.indexOf("Always Trust");
+    expect(shaIndex).toBeGreaterThanOrEqual(0);
+    expect(trustIndex).toBeGreaterThan(shaIndex);
+    expect(steps).toContain("the terminal");
+    expect(steps).toMatch(/stop and delete the file/);
+  });
+
+  it("prints the fingerprint and warns before trusting when serving the device page", async () => {
+    const logs: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    });
+    const controller = new AbortController();
+    const done = serveDeviceTrust(stateDir, { signal: controller.signal });
+    try {
+      await vi.waitFor(() => {
+        expect(logs.some((line) => line.startsWith("Serving for ten minutes"))).toBe(true);
+      });
+    } finally {
+      controller.abort();
+      try {
+        await expect(done).resolves.toBe(true);
+      } finally {
+        log.mockRestore();
+      }
+    }
+    const output = logs.join("\n");
+    expect(output).toContain(`SHA-256 ${ca.fingerprint}`);
+    expect(output).toContain("installs only this one certificate");
+    expect(output).toContain("no VPN or other configuration payloads on iOS");
+    expect(output).toContain("without relying on the webpage alone");
+    expect(output).toContain("stop and remove the certificate from the device");
   });
 });
 

@@ -61,8 +61,8 @@
       "title": "Commands | portless",
       "markdownTitle": "Commands",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "d8de9c95ad1e552f7bcc9f0a00c1ffa54f78f9c23dc24a56eeaa22dbc074af0e",
-      "markdownBodySha256": "d8de9c95ad1e552f7bcc9f0a00c1ffa54f78f9c23dc24a56eeaa22dbc074af0e",
+      "mdxSha256": "01378c6942c68ab77046e8d99f7d18bc58f0394a734d91888b5a63e19e2e943a",
+      "markdownBodySha256": "01378c6942c68ab77046e8d99f7d18bc58f0394a734d91888b5a63e19e2e943a",
       "ssr": ["portless", "portless doctor", "portless hosts sync"],
       "headings": [
         [1, "Commands", "commands"],
