@@ -1215,6 +1215,8 @@ export function getProcessCommand(pid: number): string | null {
 
 const SCRIPT_EXTENSIONS: readonly string[] = [".js", ".cjs", ".mjs"];
 
+const WINDOWS_SHIM_EXTENSIONS: readonly string[] = [".cmd", ".bat", ".exe", ".com"];
+
 function isScriptInterpreter(name: string): boolean {
   return ["node", "sh", "bash", "dash", "zsh", "bun", "deno"].includes(name);
 }
@@ -1250,8 +1252,100 @@ function findScriptArgument(tokens: readonly string[]): string | undefined {
   return undefined;
 }
 
-/** Outcome of checking what a pid runs: a confirmed match, a mismatch, or an unreadable command. */
-export type ProcessCommandVerdict = "match" | "mismatch" | "unreadable";
+/**
+ * Outcome of checking what a pid runs: a confirmed match, a match on a Windows
+ * shim wrapper whose tree should be killed, a mismatch, or an unreadable command.
+ */
+export type ProcessCommandVerdict = "match" | "match-tree" | "mismatch" | "unreadable";
+
+/** Split a Windows command line into tokens, keeping each double-quoted span as one token. */
+function tokenizeWindowsCommandLine(commandLine: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quoted = false;
+  for (const char of commandLine) {
+    if (char === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (!quoted && /\s/.test(char)) {
+      if (current) tokens.push(current);
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+/** The executable a cmd.exe `/c` command line runs, with any outer quoting removed. */
+function cmdExecutableToken(commandLine: string): string {
+  const match = commandLine.match(/\/c\s+([\s\S]+)$/i);
+  if (!match) return "";
+  let cmdPart = (match[1] ?? "").trim();
+  if (cmdPart.startsWith('""') && cmdPart.endsWith('"')) {
+    cmdPart = cmdPart.slice(1, -1).trim();
+  } else if (cmdPart.startsWith('"') && cmdPart.endsWith('"')) {
+    const quotes = cmdPart.split('"').length - 1;
+    if (quotes > 2) cmdPart = cmdPart.slice(1, -1).trim();
+  }
+  if (cmdPart.startsWith('"')) {
+    const close = cmdPart.indexOf('"', 1);
+    return close === -1 ? "" : cmdPart.slice(1, close);
+  }
+  return cmdPart.match(/^(\S+)/)?.[1] ?? "";
+}
+
+/**
+ * Match a Windows process against a tunnel binary. A cmd.exe wrapper counts as
+ * the shim's whole process tree, and a JS interpreter matches by script basename.
+ */
+export function matchWindowsCommandLine(
+  command: string,
+  commandLine: string,
+  binary: string
+): ProcessCommandVerdict {
+  const lowerBinary = binary.toLowerCase();
+  if (command === "cmd") {
+    const token = cmdExecutableToken(commandLine);
+    if (!token) return "mismatch";
+    const base = path.win32.basename(token).toLowerCase();
+    const matches =
+      base === lowerBinary ||
+      WINDOWS_SHIM_EXTENSIONS.some((ext) => base === `${lowerBinary}${ext}`);
+    return matches ? "match-tree" : "mismatch";
+  }
+  if (isJsInterpreter(command)) {
+    const tokens = tokenizeWindowsCommandLine(commandLine);
+    const script = findScriptArgument(tokens.slice(1));
+    if (script === undefined) return "mismatch";
+    const base = path.win32.basename(script).toLowerCase();
+    const matches =
+      base === lowerBinary || SCRIPT_EXTENSIONS.some((ext) => base === `${lowerBinary}${ext}`);
+    return matches ? "match" : "mismatch";
+  }
+  return "mismatch";
+}
+
+/** Read the full command line of a Windows process, or null when it cannot be read. */
+function readWindowsCommandLine(pid: number): string | null {
+  try {
+    const output = execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop).CommandLine`,
+      ],
+      { encoding: "utf-8", windowsHide: true, timeout: PID_LOOKUP_TIMEOUT_MS }
+    );
+    return output.trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 function isRegularFile(filePath: string): boolean {
   try {
@@ -1356,8 +1450,15 @@ function inspectPosixProcessCommand(pid: number, binary: string): ProcessCommand
 export function inspectProcessCommand(pid: number, binary: string): ProcessCommandVerdict {
   const command = getProcessCommand(pid);
   if (!command) return "unreadable";
-  if (command === binary) return "match";
-  if (isWindows) return "mismatch";
+  if (command === binary || (process.platform === "win32" && command === binary.toLowerCase())) {
+    return "match";
+  }
+  if (process.platform === "win32") {
+    if (command !== "cmd" && !isJsInterpreter(command)) return "mismatch";
+    const commandLine = readWindowsCommandLine(pid);
+    if (!commandLine) return "unreadable";
+    return matchWindowsCommandLine(command, commandLine, binary);
+  }
   return process.platform === "linux"
     ? inspectLinuxProcessCommand(pid, binary)
     : inspectPosixProcessCommand(pid, binary);

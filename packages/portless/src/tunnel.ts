@@ -136,6 +136,16 @@ function defaultSpawner(
     ...(mergedEnv ? { env: mergedEnv } : {}),
   });
   guardWindowsOrphans(child, spawnedAt);
+  if (process.platform === "win32") {
+    const nativeKill = child.kill.bind(child);
+    child.kill = ((signal?: NodeJS.Signals | number) => {
+      if (child.pid) {
+        killWindowsTree(child.pid);
+        return true;
+      }
+      return nativeKill(signal);
+    }) as typeof child.kill;
+  }
   return child as TunnelChildProcess;
 }
 
@@ -291,10 +301,6 @@ export async function startTunnel(
 
 export function stopTunnelProcess(child: TunnelChildProcess | undefined): void {
   if (!child) return;
-  if (process.platform === "win32" && child.pid) {
-    killWindowsTree(child.pid);
-    return;
-  }
   try {
     child.kill("SIGTERM");
   } catch {
@@ -302,8 +308,13 @@ export function stopTunnelProcess(child: TunnelChildProcess | undefined): void {
   }
 }
 
-export function stopTunnelPid(pid: number | undefined): void {
+/** Stop a recorded tunnel pid, killing its whole tree on Windows when the pid is a cmd.exe shim. */
+export function stopTunnelPid(pid: number | undefined, options?: { tree?: boolean }): void {
   if (!pid) return;
+  if (options?.tree && process.platform === "win32") {
+    killWindowsTree(pid);
+    return;
+  }
   try {
     process.kill(pid, "SIGTERM");
   } catch {

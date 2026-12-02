@@ -811,8 +811,8 @@ async function stopOrphanedProcessGroups(store: RouteStore): Promise<void> {
       );
     }
     const inspected = inspectRecordedTunnels(route);
-    for (const { spec, pid } of inspected.matched) {
-      stopTunnelPid(pid);
+    for (const { spec, pid, tree } of inspected.matched) {
+      stopTunnelPid(pid, { tree });
       console.error(
         colors.yellow(`Stopped orphaned ${spec.label} tunnel from a previous session (pid ${pid})`)
       );
@@ -833,6 +833,7 @@ async function stopOrphanedProcessGroups(store: RouteStore): Promise<void> {
 interface RecordedTunnelTarget {
   spec: ProcessTunnelSpec;
   pid: number;
+  tree: boolean;
 }
 
 interface InspectedRecordedTunnels {
@@ -851,10 +852,10 @@ function inspectRecordedTunnels(route: RouteMapping): InspectedRecordedTunnels {
     const pid = route.tunnels?.[spec.id]?.pid;
     if (!pid) continue;
     const verdict = inspectProcessCommand(pid, spec.binary);
-    if (verdict === "match") {
-      matched.push({ spec, pid });
+    if (verdict === "match" || verdict === "match-tree") {
+      matched.push({ spec, pid, tree: verdict === "match-tree" });
     } else if (verdict === "unreadable" && isPidAlive(pid)) {
-      unverified.push({ spec, pid });
+      unverified.push({ spec, pid, tree: false });
     }
   }
   return { matched, unverified };
@@ -3395,8 +3396,8 @@ async function handleClean(args: string[]): Promise<void> {
       }
     }
     const inspected = inspectRecordedTunnels(route);
-    for (const { spec, pid } of inspected.matched) {
-      stopTunnelPid(pid);
+    for (const { spec, pid, tree } of inspected.matched) {
+      stopTunnelPid(pid, { tree });
       console.log(colors.green(`Stopped ${spec.label} tunnel for ${route.hostname}.`));
     }
     for (const { spec, pid } of inspected.unverified) {
@@ -3651,8 +3652,8 @@ async function handlePrune(args: string[]): Promise<void> {
     );
     if (removal.unshared)
       console.log(`  ${route.hostname} - removed ${describeTailscaleShare(removal.unshared)}`);
-    for (const { spec, pid } of inspected.matched) {
-      stopTunnelPid(pid);
+    for (const { spec, pid, tree } of inspected.matched) {
+      stopTunnelPid(pid, { tree });
       console.log(`  ${route.hostname} - stopped ${spec.label} tunnel`);
     }
   }

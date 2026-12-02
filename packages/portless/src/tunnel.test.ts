@@ -886,6 +886,18 @@ describe("stopTunnelProcess", () => {
     stopTunnelProcess(child as unknown as TunnelChildProcess);
     expect(child.killedWith).toBe("SIGTERM");
   });
+
+  it("terminates through the child handle on Windows so the spawner's tree kill runs", () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    try {
+      const child = new MockChild(12345);
+      stopTunnelProcess(child as unknown as TunnelChildProcess);
+      expect(child.killedWith).toBe("SIGTERM");
+    } finally {
+      Object.defineProperty(process, "platform", descriptor);
+    }
+  });
 });
 
 describe("normalizeRouteTunnels", () => {

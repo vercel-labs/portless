@@ -34,6 +34,7 @@ import {
   syncHostsWithWarning,
   listenOnProxyInterface,
   inspectProcessCommand,
+  matchWindowsCommandLine,
   resolveWindowsSpawn,
   parsePidFromNetstat,
   resolveStateDir,
@@ -1173,6 +1174,41 @@ describe.skipIf(process.platform === "win32")("inspectProcessCommand", () => {
 
   it("reports a pid whose command line cannot be read as unreadable", () => {
     expect(inspectProcessCommand(999999, "lt")).toBe("unreadable");
+  });
+});
+
+describe("matchWindowsCommandLine", () => {
+  const cmdWrapper = String.raw`cmd.exe /d /v:off /s /c ""C:\Users\Jane Doe\AppData\Roaming\npm\lt.cmd" --port 4123"`;
+  const quotedShim = String.raw`cmd.exe /c "C:\Users\Jane Doe\lt.cmd"`;
+  const unquotedShim = String.raw`cmd.exe /c C:\npm\lt.cmd --port 4123`;
+  const unrelatedCmd = String.raw`cmd.exe /d /s /c "echo lt"`;
+  const nodeScript = String.raw`"C:\Program Files\nodejs\node.exe" "C:\Users\Jane Doe\AppData\Roaming\npm\node_modules\localtunnel\bin\lt.js" --port 4123`;
+  const nodeInline = String.raw`"C:\Program Files\nodejs\node.exe" -e "console.log('lt')"`;
+
+  it("treats the cmd.exe wrapper from resolveWindowsSpawn as the shim's process tree", () => {
+    expect(matchWindowsCommandLine("cmd", cmdWrapper, "lt")).toBe("match-tree");
+    expect(matchWindowsCommandLine("cmd", cmdWrapper, "ngrok")).toBe("mismatch");
+  });
+
+  it("treats a quoted cmd.exe shim as a process tree", () => {
+    expect(matchWindowsCommandLine("cmd", quotedShim, "lt")).toBe("match-tree");
+  });
+
+  it("treats an unquoted cmd.exe shim as a process tree", () => {
+    expect(matchWindowsCommandLine("cmd", unquotedShim, "lt")).toBe("match-tree");
+  });
+
+  it("does not match an unrelated cmd.exe command that mentions the binary", () => {
+    expect(matchWindowsCommandLine("cmd", unrelatedCmd, "lt")).toBe("mismatch");
+  });
+
+  it("matches a node process running a script named after the binary", () => {
+    expect(matchWindowsCommandLine("node", nodeScript, "lt")).toBe("match");
+    expect(matchWindowsCommandLine("node", nodeScript, "ngrok")).toBe("mismatch");
+  });
+
+  it("does not match inline node code that mentions the binary", () => {
+    expect(matchWindowsCommandLine("node", nodeInline, "lt")).toBe("mismatch");
   });
 });
 
