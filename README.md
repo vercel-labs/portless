@@ -45,7 +45,7 @@ portless myapp next dev
 
 - The proxy starts on the first run. It serves HTTPS with HTTP/2 on port 443, so the first run creates a local certificate authority, adds it to the system trust store, and may ask for `sudo`. Use `--no-tls` for plain HTTP, or `--unprivileged` to skip `sudo` ([Unprivileged mode](https://portless.sh/commands#unprivileged-mode)).
 
-  Newly generated local CAs carry critical X.509 Name Constraints that limit certificates to `localhost`, `local`, and configured TLDs. Adding a TLD outside a constrained CA's scope replaces that CA but does not affect existing unconstrained CAs.
+  Newly generated local CAs carry critical X.509 Name Constraints that limit certificates to `localhost`, `local`, and configured TLDs in browsers and TLS clients that enforce trust-anchor constraints. Adding a TLD outside a constrained CA's scope replaces that CA but does not affect existing unconstrained CAs.
 
   `portless trust` exits without prompting when the CA is already trusted and no keychain cleanup needs authorization. On macOS, it removes earlier `portless Local CA` certificates from the login and System keychains. On Linux, it also updates existing Chrome/Chromium NSS databases when `certutil` is installed. Child processes get the CA through `NODE_EXTRA_CA_CERTS`; when that variable is already set, portless merges the existing bundle with the portless CA instead of replacing it, so a corporate CA bundle stays trusted alongside local HTTPS routes.
 

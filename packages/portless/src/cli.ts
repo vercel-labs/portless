@@ -2951,8 +2951,9 @@ clients then accept portless HTTPS certificates. The OS may ask for
 authorization or sudo.
 
 Newly generated local CAs carry critical X.509 Name Constraints that limit
-certificates to localhost, local, and configured TLDs. These constraints block
-IP addresses and public domains outside those suffixes. Portless replaces a
+certificates to localhost, local, and configured TLDs in browsers and TLS
+clients that enforce trust-anchor constraints. These clients reject certificates
+for IP addresses or public domains outside those suffixes. Portless replaces a
 constrained CA when you add a TLD it does not cover.
 
 On macOS, portless trust removes earlier portless Local CA certificates from
@@ -3009,20 +3010,23 @@ async function handleTrust(args: string[] = []): Promise<void> {
     console.error(colors.red(`Cannot trust the CA in ${dir}: ${unsafe}`));
     process.exit(1);
   }
-  const { caGenerated } = ensureCerts(dir, { tlds: [...tlds, ...defaultTlds] });
+  const proxyRunning = await isProxyRunning(port, tls);
+  const { caGenerated } = proxyRunning
+    ? ensureCerts(dir, { tlds })
+    : ensureCerts(dir, { tlds: [...tlds, ...defaultTlds] });
   if (caGenerated) {
     console.error(colors.gray("Generated local CA certificate."));
+  }
+  if (caGenerated && proxyRunning) {
     // A running proxy keeps the previous CA and the TLS contexts it already
     // built in memory, so it presents the old chain until it restarts.
-    if (await isProxyRunning(port, tls)) {
-      const portFlag = port !== getDefaultPort(tls) ? ` -p ${port}` : "";
-      console.error(
-        colors.yellow("The running proxy still serves certificates from the previous CA.")
-      );
-      console.error(
-        colors.blue(`Restart it: portless proxy stop${portFlag} && portless proxy start${portFlag}`)
-      );
-    }
+    const portFlag = port !== getDefaultPort(tls) ? ` -p ${port}` : "";
+    console.error(
+      colors.yellow("The running proxy still serves certificates from the previous CA.")
+    );
+    console.error(
+      colors.blue(`Restart it: portless proxy stop${portFlag} && portless proxy start${portFlag}`)
+    );
   }
   if (parsed.has("--device")) {
     if (!(await serveDeviceTrust(dir))) process.exit(1);

@@ -9,6 +9,7 @@ const PORTLESS_STATE_FILES = [
   "routes.json",
   "routes.json.tmp",
   "routes.lock",
+  "ca.lock",
   "ca.trusted",
   "ca.trust-refresh-pending",
   "ca-key.pem",
@@ -153,7 +154,7 @@ export function removePortlessStateFiles(
     if (options.preserveRoutes && ROUTE_FILES.has(f)) continue;
     const file = path.join(dir, f);
     try {
-      if (f === "routes.lock") fs.rmSync(file, { recursive: true, force: true });
+      if (f === "routes.lock" || f === "ca.lock") fs.rmSync(file, { recursive: true, force: true });
       else fs.unlinkSync(file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(file);

@@ -201,8 +201,11 @@ describe("removePortlessStateFiles", () => {
     expect(fs.existsSync(path.join(tmpDir, "cloudflared.yml"))).toBe(false);
   });
 
-  it("removes allowlisted files and host-certs directory", () => {
+  it("removes allowlisted files and directories", () => {
     fs.writeFileSync(path.join(tmpDir, "routes.json"), "[]");
+    fs.mkdirSync(path.join(tmpDir, "routes.lock"));
+    fs.mkdirSync(path.join(tmpDir, "ca.lock"));
+    fs.writeFileSync(path.join(tmpDir, "ca.lock", "owner"), "1234\n");
     fs.writeFileSync(path.join(tmpDir, "ca.pem"), "pem");
     fs.writeFileSync(path.join(tmpDir, "ca.trusted"), "fingerprint");
     fs.writeFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "1");
@@ -222,6 +225,8 @@ describe("removePortlessStateFiles", () => {
     removePortlessStateFiles(tmpDir);
 
     expect(fs.existsSync(path.join(tmpDir, "routes.json"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "routes.lock"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "ca.lock"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, "ca.trusted"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, "ca.trust-refresh-pending"))).toBe(false);
