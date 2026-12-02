@@ -153,6 +153,12 @@ describe("augmentedPath (issue #241)", () => {
     expect(entries.at(-1)).toBe(nodeDir);
     expect(entries).not.toContain("");
   });
+
+  it("falls back to a Path entry when PATH is absent", () => {
+    const userBin = path.join(tmpDir, "windows-style");
+    const entries = augmentedPath({ Path: userBin }, tmpDir).split(path.delimiter);
+    expect(entries).toContain(userBin);
+  });
 });
 
 describe("isProxyRunning", () => {
