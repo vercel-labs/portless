@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import * as path from "node:path";
 import { guardWindowsOrphans } from "./cli-utils.js";
 
 const START_TIMEOUT_MS = 30_000;
@@ -26,49 +27,91 @@ export interface TunnelCommandResult {
 
 export type TunnelCommandRunner = (args: string[]) => TunnelCommandResult;
 
-export interface TunnelStartOptions {
-  hostHeader?: string;
-  url?: string;
-  appName?: string;
-  configPath?: string;
-  password?: string;
-  pin?: string;
-  groups?: string[];
-  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
-  spawner?: TunnelSpawner;
-  timeoutMs?: number;
-}
-
 export interface StartedTunnel {
   url: string;
   pid?: number;
   child: TunnelChildProcess;
 }
 
-export interface TunnelProvider {
-  binary: string;
-  versionArgs: string[];
-  validateReady?(result: TunnelCommandResult): void;
-  buildArgs(localPort: number, options: TunnelStartOptions): string[];
-  buildEnv?(options: TunnelStartOptions): Record<string, string> | undefined;
-  extractUrl(output: string): string | null;
-  formatOutputError(output: string): Error;
-  notFound: string;
-  timeout: string;
+/** Process tunnel backends, each with a `--<id>` flag and a `PORTLESS_<ID>` env var. */
+export const PROCESS_TUNNEL_IDS = ["ngrok", "cloudflare", "netbird"] as const;
+
+export type ProcessTunnelId = (typeof PROCESS_TUNNEL_IDS)[number];
+
+/** Public URL and process id recorded for one tunnel on a route. */
+export interface RouteTunnelRecord {
+  url?: string;
+  pid?: number;
+}
+
+export type RouteTunnels = Partial<Record<ProcessTunnelId, RouteTunnelRecord>>;
+
+/** What every tunnel run needs, whatever the backend. */
+export interface TunnelRunContext {
+  hostHeader?: string;
+  appName?: string;
+  stateDir?: string;
+  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+  spawner?: TunnelSpawner;
+  timeoutMs?: number;
+}
+
+/** Backend settings a run may add to the shared context. */
+export interface TunnelStartOptions extends TunnelRunContext {
+  url?: string;
+  configPath?: string;
+  password?: string;
+  pin?: string;
+  groups?: string[];
+}
+
+/** A backend-specific flag, the env var that mirrors it, and how to parse either value. */
+export interface ProcessTunnelExtraFlag {
+  readonly flag: string;
+  readonly arg: string;
+  readonly env: string;
+  readonly help: string;
+  readonly rejectBlankEnv?: boolean;
+  readonly parse: (raw: string, source: string) => string;
 }
 
 export interface ProcessTunnelSpec {
-  readonly id: "ngrok" | "cloudflare" | "netbird";
+  readonly id: ProcessTunnelId;
   readonly label: string;
   readonly binary: string;
+  readonly flag: `--${ProcessTunnelId}`;
   readonly env: string;
+  readonly urlEnv: string;
   readonly via: string;
   readonly install: string;
-  readonly urlField: "ngrokUrl" | "cloudflareUrl" | "netbirdUrl";
-  readonly pidField: "ngrokPid" | "cloudflarePid" | "netbirdPid";
-  readonly ensure: (runner?: TunnelCommandRunner) => void;
-  readonly start: (localPort: number, options: TunnelStartOptions) => Promise<StartedTunnel>;
+  readonly help: string;
+  readonly runHelp?: string;
+  readonly extraFlags?: readonly ProcessTunnelExtraFlag[];
+  readonly versionArgs: readonly string[];
+  readonly validateReady?: (result: TunnelCommandResult) => void;
+  readonly prepare?: (options: TunnelStartOptions) => void;
+  readonly buildArgs: (localPort: number, options: TunnelStartOptions) => string[];
+  readonly buildEnv?: (options: TunnelStartOptions) => Record<string, string> | undefined;
+  readonly extractUrl: (output: string) => string | null;
+  readonly formatOutputError: (output: string) => Error;
+  readonly notFound: string;
+  readonly timeout: string;
   readonly formatHint?: (message: string) => string[] | null;
+  readonly resolveEnvOptions?: (env: NodeJS.ProcessEnv) => Partial<TunnelStartOptions> | undefined;
+}
+
+type ProcessTunnelDefinition = Omit<ProcessTunnelSpec, "flag" | "env" | "urlEnv">;
+
+/** Fill in the flag and env var names every process tunnel derives from its id. */
+function defineProcessTunnel(definition: ProcessTunnelDefinition): ProcessTunnelSpec {
+  const prefix = `PORTLESS_${definition.id.toUpperCase()}`;
+  const flag: `--${ProcessTunnelId}` = `--${definition.id}`;
+  return {
+    ...definition,
+    flag,
+    env: prefix,
+    urlEnv: `${prefix}_URL`,
+  };
 }
 
 function defaultSpawner(
@@ -107,48 +150,49 @@ function normalizeSpace(value: string): string {
   return value.trim().replace(/\s+/g, " ");
 }
 
-function formatSpawnError(provider: TunnelProvider, error: Error): Error {
+function formatSpawnError(spec: ProcessTunnelSpec, error: Error): Error {
   const errno = error as NodeJS.ErrnoException;
   if (errno.code === "ENOENT") {
-    return new Error(provider.notFound);
+    return new Error(spec.notFound);
   }
-  return new Error(`Failed to start ${provider.binary}: ${error.message}`);
+  return new Error(`Failed to start ${spec.binary}: ${error.message}`);
 }
 
 export function ensureTunnelAvailable(
-  provider: TunnelProvider,
-  runner: TunnelCommandRunner = (args) => defaultRunner(provider.binary, args)
+  spec: ProcessTunnelSpec,
+  runner: TunnelCommandRunner = (args) => defaultRunner(spec.binary, args)
 ): void {
-  const result = runner(provider.versionArgs);
+  const result = runner([...spec.versionArgs]);
   if (result.error) {
-    throw formatSpawnError(provider, result.error);
+    throw formatSpawnError(spec, result.error);
   }
   if (result.status !== 0) {
     const details = normalizeSpace(result.stderr || result.stdout);
     throw new Error(
-      `Failed to check ${provider.binary} version: ${details || `unknown ${provider.binary} error`}`
+      `Failed to check ${spec.binary} version: ${details || `unknown ${spec.binary} error`}`
     );
   }
-  provider.validateReady?.(result);
+  spec.validateReady?.(result);
 }
 
-export function startTunnel(
-  provider: TunnelProvider,
+export async function startTunnel(
+  spec: ProcessTunnelSpec,
   localPort: number,
-  options: TunnelStartOptions
+  options: TunnelStartOptions = {}
 ): Promise<StartedTunnel> {
   const spawner =
-    options.spawner ?? ((args, extraEnv) => defaultSpawner(provider.binary, args, extraEnv));
+    options.spawner ?? ((args, extraEnv) => defaultSpawner(spec.binary, args, extraEnv));
   const timeoutMs = options.timeoutMs ?? START_TIMEOUT_MS;
-  const args = provider.buildArgs(localPort, options);
-  const env = provider.buildEnv?.(options);
+  spec.prepare?.(options);
+  const args = spec.buildArgs(localPort, options);
+  const env = spec.buildEnv?.(options);
 
   let child: TunnelChildProcess;
   try {
     child = spawner(args, env);
   } catch (err: unknown) {
     const error = err instanceof Error ? err : new Error(String(err));
-    return Promise.reject(formatSpawnError(provider, error));
+    throw formatSpawnError(spec, error);
   }
 
   return new Promise((resolve, reject) => {
@@ -169,7 +213,7 @@ export function startTunnel(
       if (output.length > OUTPUT_BUFFER_LIMIT) {
         output = output.slice(-OUTPUT_BUFFER_LIMIT);
       }
-      const url = provider.extractUrl(output);
+      const url = spec.extractUrl(output);
       if (url) {
         settle(() => {
           started = true;
@@ -179,14 +223,14 @@ export function startTunnel(
     };
 
     const timer = setTimeout(() => {
-      settle(() => reject(new Error(provider.timeout)));
+      settle(() => reject(new Error(spec.timeout)));
       stopTunnelProcess(child);
     }, timeoutMs);
 
     child.stdout?.on("data", appendOutput);
     child.stderr?.on("data", appendOutput);
     child.on("error", (err) => {
-      settle(() => reject(formatSpawnError(provider, err)));
+      settle(() => reject(formatSpawnError(spec, err)));
     });
     child.on("exit", (code, signal) => {
       if (settled) {
@@ -195,7 +239,7 @@ export function startTunnel(
       }
       settle(() => {
         const suffix = signal ? ` (signal ${signal})` : code !== null ? ` (exit ${code})` : "";
-        const error = provider.formatOutputError(output);
+        const error = spec.formatOutputError(output);
         reject(new Error(`${error.message}${suffix}`));
       });
     });
@@ -220,7 +264,22 @@ export function stopTunnelPid(pid: number | undefined): void {
   }
 }
 
-export function normalizeNgrokUrl(raw: string): string {
+function parseNonEmptyCredential(raw: string, source: string): string {
+  const value = raw.trim();
+  if (!value) throw new Error(`${source} cannot be blank.`);
+  return value;
+}
+
+function parseNetbirdGroups(raw: string, source: string): string[] {
+  const groups = raw
+    .split(",")
+    .map((group) => group.trim())
+    .filter(Boolean);
+  if (groups.length === 0) throw new Error(`${source} requires at least one group name.`);
+  return groups;
+}
+
+function normalizeNgrokUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("ngrok URL cannot be empty.");
   const value = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
@@ -240,7 +299,7 @@ export function normalizeNgrokUrl(raw: string): string {
   return parsed.toString().replace(/\/$/, "");
 }
 
-export function buildNgrokArgs(localPort: number, hostHeader = "rewrite", url?: string): string[] {
+function buildNgrokArgs(localPort: number, hostHeader = "rewrite", url?: string): string[] {
   return [
     "http",
     "--log=stdout",
@@ -251,7 +310,7 @@ export function buildNgrokArgs(localPort: number, hostHeader = "rewrite", url?: 
   ];
 }
 
-export function extractNgrokUrl(output: string): string | null {
+function extractNgrokUrl(output: string): string | null {
   const urlMatches = output.matchAll(/https?:\/\/[^\s"'<>]+/g);
   for (const match of urlMatches) {
     const matchIndex = match.index ?? 0;
@@ -286,8 +345,74 @@ export function extractNgrokUrl(output: string): string | null {
   return null;
 }
 
-const ngrok: TunnelProvider = {
+function buildCloudflareArgs(port: number, host = "", config = ""): string[] {
+  const flags = ["--no-autoupdate", "--grace-period", "1s", "--config", config];
+  return ["tunnel", ...flags, "--url", `http://127.0.0.1:${port}`, "--http-host-header", host];
+}
+
+function extractCloudflareUrl(output: string): string | null {
+  const url = output.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/)?.[0];
+  return url && /Registered tunnel connection|Connection \S+ registered/.test(output) ? url : null;
+}
+
+function resolveCloudflareConfigPath(options: TunnelStartOptions): string {
+  return (
+    options.configPath ?? (options.stateDir ? path.join(options.stateDir, "cloudflared.yml") : "")
+  );
+}
+
+function buildNetbirdArgs(localPort: number, options: TunnelStartOptions = {}): string[] {
+  const args = ["expose", "--protocol", "http"];
+  if (options.appName) {
+    const prefix = options.appName
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32);
+    if (prefix) args.push("--with-name-prefix", prefix);
+  }
+  if (options.groups?.length) {
+    const cleaned = options.groups.map((group) => group.trim()).filter(Boolean);
+    if (cleaned.length) args.push("--with-user-groups", cleaned.join(","));
+  }
+  args.push(String(localPort));
+  return args;
+}
+
+/** Build NetBird env vars so access secrets stay out of child process argv. */
+function buildNetbirdEnv(options: TunnelStartOptions = {}): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (options.password) env.NB_WITH_PASSWORD = options.password;
+  if (options.pin) env.NB_WITH_PIN = options.pin;
+  return env;
+}
+
+function extractNetbirdUrl(output: string): string | null {
+  const match = output.match(/^\s*URL:\s*(https?:\/\/\S+)/im);
+  if (!match) return null;
+  try {
+    return new URL(match[1]).toString().replace(/\/$/, "");
+  } catch {
+    return null;
+  }
+}
+
+const ngrokUrlFlag: ProcessTunnelExtraFlag = {
+  flag: "--ngrok-url",
+  arg: "<url>",
+  env: "PORTLESS_NGROK_CUSTOM_URL",
+  help: "Use a custom ngrok URL",
+  parse: (raw) => normalizeNgrokUrl(raw),
+};
+
+const ngrok = defineProcessTunnel({
+  id: "ngrok",
+  label: "ngrok",
   binary: "ngrok",
+  via: "ngrok",
+  install: "https://ngrok.com/download",
+  help: "Share the app publicly via ngrok",
+  extraFlags: [ngrokUrlFlag],
   versionArgs: ["version"],
   buildArgs: (localPort, options) => buildNgrokArgs(localPort, options.hostHeader, options.url),
   extractUrl: extractNgrokUrl,
@@ -307,33 +432,31 @@ const ngrok: TunnelProvider = {
     "ngrok CLI not found. Install ngrok (https://ngrok.com/download) and ensure `ngrok` is on PATH.",
   timeout:
     "Timed out waiting for ngrok to print a public URL. Check that ngrok is authenticated and can connect.",
-};
+  formatHint: (message) =>
+    message.includes("authentication is not configured")
+      ? ["Configure ngrok authentication:", "  ngrok config add-authtoken <token>"]
+      : null,
+  resolveEnvOptions: (env) => {
+    const url = readExtraFlagEnv(ngrokUrlFlag, env);
+    return url === undefined ? undefined : { url };
+  },
+});
 
-export function ensureNgrokAvailable(runner?: TunnelCommandRunner): void {
-  ensureTunnelAvailable(ngrok, runner);
-}
-
-export function startNgrok(
-  localPort: number,
-  options: TunnelStartOptions = {}
-): Promise<StartedTunnel> {
-  return startTunnel(ngrok, localPort, options);
-}
-
-export function buildCloudflareArgs(port: number, host = "", config = ""): string[] {
-  const flags = ["--no-autoupdate", "--grace-period", "1s", "--config", config];
-  return ["tunnel", ...flags, "--url", `http://127.0.0.1:${port}`, "--http-host-header", host];
-}
-
-export function extractCloudflareUrl(output: string): string | null {
-  const url = output.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/)?.[0];
-  return url && /Registered tunnel connection|Connection \S+ registered/.test(output) ? url : null;
-}
-
-const cloudflare: TunnelProvider = {
+const cloudflare = defineProcessTunnel({
+  id: "cloudflare",
+  label: "Cloudflare",
   binary: "cloudflared",
+  via: "Cloudflare Tunnel",
+  install: "https://developers.cloudflare.com/tunnel/downloads/",
+  help: "Share the app publicly via a Cloudflare quick tunnel",
+  runHelp: "Share the app publicly via a Cloudflare quick tunnel (requires cloudflared)",
   versionArgs: ["--version"],
-  buildArgs: (port, options) => buildCloudflareArgs(port, options.hostHeader, options.configPath),
+  prepare: (options) => {
+    const configPath = resolveCloudflareConfigPath(options);
+    if (configPath) writeFileSync(configPath, "{}");
+  },
+  buildArgs: (localPort, options) =>
+    buildCloudflareArgs(localPort, options.hostHeader, resolveCloudflareConfigPath(options)),
   extractUrl: extractCloudflareUrl,
   formatOutputError: (output) => {
     const errors = output.match(/.* ERR .*/g) ?? [];
@@ -344,58 +467,43 @@ const cloudflare: TunnelProvider = {
     "cloudflared CLI not found. Install cloudflared (https://developers.cloudflare.com/tunnel/downloads/) and ensure `cloudflared` is on PATH.",
   timeout:
     "Timed out waiting for cloudflared to connect. Check that outbound UDP port 7844 is open, or set TUNNEL_TRANSPORT_PROTOCOL=http2 and try again.",
+});
+
+const netbirdPasswordFlag: ProcessTunnelExtraFlag = {
+  flag: "--netbird-password",
+  arg: "<pw>",
+  env: "PORTLESS_NETBIRD_PASSWORD",
+  help: "Protect the NetBird share with a password",
+  rejectBlankEnv: true,
+  parse: parseNonEmptyCredential,
 };
 
-export function ensureCloudflaredAvailable(runner?: TunnelCommandRunner): void {
-  ensureTunnelAvailable(cloudflare, runner);
-}
+const netbirdPinFlag: ProcessTunnelExtraFlag = {
+  flag: "--netbird-pin",
+  arg: "<code>",
+  env: "PORTLESS_NETBIRD_PIN",
+  help: "Protect the NetBird share with a PIN",
+  rejectBlankEnv: true,
+  parse: parseNonEmptyCredential,
+};
 
-export async function startCloudflare(
-  port: number,
-  options: TunnelStartOptions
-): Promise<StartedTunnel> {
-  if (options.configPath) writeFileSync(options.configPath, "{}");
-  return startTunnel(cloudflare, port, options);
-}
+const netbirdGroupsFlag: ProcessTunnelExtraFlag = {
+  flag: "--netbird-groups",
+  arg: "<csv>",
+  env: "PORTLESS_NETBIRD_GROUPS",
+  help: "Restrict the NetBird share to user groups",
+  rejectBlankEnv: true,
+  parse: (raw, source) => parseNetbirdGroups(raw, source).join(","),
+};
 
-export function buildNetbirdArgs(localPort: number, options: TunnelStartOptions = {}): string[] {
-  const args = ["expose", "--protocol", "http"];
-  if (options.appName) {
-    const prefix = options.appName
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 32);
-    if (prefix) args.push("--with-name-prefix", prefix);
-  }
-  if (options.groups?.length) {
-    const cleaned = options.groups.map((group) => group.trim()).filter(Boolean);
-    if (cleaned.length) args.push("--with-user-groups", cleaned.join(","));
-  }
-  args.push(String(localPort));
-  return args;
-}
-
-/** Build NetBird env vars so access secrets stay out of child process argv. */
-export function buildNetbirdEnv(options: TunnelStartOptions = {}): Record<string, string> {
-  const env: Record<string, string> = {};
-  if (options.password) env.NB_WITH_PASSWORD = options.password;
-  if (options.pin) env.NB_WITH_PIN = options.pin;
-  return env;
-}
-
-export function extractNetbirdUrl(output: string): string | null {
-  const match = output.match(/^\s*URL:\s*(https?:\/\/\S+)/im);
-  if (!match) return null;
-  try {
-    return new URL(match[1]).toString().replace(/\/$/, "");
-  } catch {
-    return null;
-  }
-}
-
-const netbird: TunnelProvider = {
+const netbird = defineProcessTunnel({
+  id: "netbird",
+  label: "NetBird",
   binary: "netbird",
+  via: "NetBird",
+  install: "https://netbird.io/download",
+  help: "Share the app via NetBird",
+  extraFlags: [netbirdPasswordFlag, netbirdPinFlag, netbirdGroupsFlag],
   versionArgs: ["status", "--json"],
   validateReady: (result) => {
     let status: string | undefined;
@@ -427,62 +535,267 @@ const netbird: TunnelProvider = {
     "NetBird CLI not found. Install NetBird (https://netbird.io/download) and ensure `netbird` is on PATH.",
   timeout:
     "Timed out waiting for NetBird to print a public URL. Check that NetBird is connected and try again.",
+  formatHint: (message) =>
+    message.includes("not connected") ? ["Make sure NetBird is connected:", "  netbird up"] : null,
+  resolveEnvOptions: (env) => {
+    const password = readExtraFlagEnv(netbirdPasswordFlag, env);
+    const pin = readExtraFlagEnv(netbirdPinFlag, env);
+    const groups = readExtraFlagEnv(netbirdGroupsFlag, env);
+    if (password === undefined && pin === undefined && groups === undefined) return undefined;
+    return {
+      ...(password === undefined ? {} : { password }),
+      ...(pin === undefined ? {} : { pin }),
+      ...(groups === undefined ? {} : { groups: groups.split(",") }),
+    };
+  },
+});
+
+export const PROCESS_TUNNELS: readonly ProcessTunnelSpec[] = [ngrok, cloudflare, netbird];
+
+export function getProcessTunnel(id: ProcessTunnelId): ProcessTunnelSpec {
+  const spec = PROCESS_TUNNELS.find((tunnel) => tunnel.id === id);
+  if (!spec) throw new Error(`Unknown tunnel: ${id}`);
+  return spec;
+}
+
+/** Parse the env var behind an extra flag, ignoring a blank one unless the flag rejects blanks. */
+function readExtraFlagEnv(
+  extra: ProcessTunnelExtraFlag,
+  env: NodeJS.ProcessEnv
+): string | undefined {
+  const raw = env[extra.env];
+  if (raw === undefined) return undefined;
+  if (!raw.trim() && extra.rejectBlankEnv !== true) return undefined;
+  return extra.parse(raw, extra.env);
+}
+
+function buildTunnelFlagSpec(): Readonly<Record<string, "boolean" | "value">> {
+  const specs: Record<string, "boolean" | "value"> = {};
+  for (const tunnel of PROCESS_TUNNELS) {
+    specs[tunnel.flag] = "boolean";
+    for (const extra of tunnel.extraFlags ?? []) specs[extra.flag] = "value";
+  }
+  return specs;
+}
+
+/** How every tunnel flag is parsed: a bare switch or one that takes a value. */
+export const PROCESS_TUNNEL_FLAG_SPEC: Readonly<Record<string, "boolean" | "value">> =
+  buildTunnelFlagSpec();
+
+function buildTunnelValueFlags(): readonly string[] {
+  const flags: string[] = [];
+  for (const [flag, kind] of Object.entries(PROCESS_TUNNEL_FLAG_SPEC)) {
+    if (kind === "value") flags.push(flag);
+  }
+  return flags;
+}
+
+/** Tunnel flags that take a value, in registry order. */
+export const PROCESS_TUNNEL_VALUE_FLAGS: readonly string[] = buildTunnelValueFlags();
+
+function buildTunnelEnvVars(): readonly string[] {
+  const names: string[] = [];
+  for (const tunnel of PROCESS_TUNNELS) {
+    names.push(tunnel.env, tunnel.urlEnv);
+    for (const extra of tunnel.extraFlags ?? []) names.push(extra.env);
+  }
+  return names;
+}
+
+function buildTunnelOutputEnvVars(): readonly string[] {
+  return PROCESS_TUNNELS.map((tunnel) => tunnel.urlEnv);
+}
+
+/** Every env var that selects or configures a tunnel, so a child process does not inherit it. */
+export const PROCESS_TUNNEL_ENV_VARS: readonly string[] = buildTunnelEnvVars();
+
+/** Env vars portless sets for a shared app, which a child process must not inherit. */
+export const PROCESS_TUNNEL_OUTPUT_ENV_VARS: readonly string[] = buildTunnelOutputEnvVars();
+
+/**
+ * Record a tunnel flag in `env` the same way the CLI does. Returns false when
+ * no process tunnel owns the flag, and throws when its value is invalid.
+ */
+export function applyProcessTunnelFlag(
+  flag: string,
+  value?: string,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  for (const spec of PROCESS_TUNNELS) {
+    if (flag === spec.flag) {
+      env[spec.env] = "1";
+      return true;
+    }
+    for (const extra of spec.extraFlags ?? []) {
+      if (flag !== extra.flag) continue;
+      env[extra.env] = extra.parse(value ?? "", flag);
+      env[spec.env] = "1";
+      return true;
+    }
+  }
+  return false;
+}
+
+/** A tunnel the environment asked for, bound to its spec and settings. */
+export interface ResolvedTunnelRequest {
+  readonly spec: ProcessTunnelSpec;
+  start(localPort: number, context: TunnelRunContext): Promise<StartedTunnel>;
+}
+
+function isDisabledTunnelEnv(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === "0" || normalized === "false";
+}
+
+/** Tunnels the environment enables, with their env settings already parsed. */
+export function resolveRequestedTunnels(
+  env: NodeJS.ProcessEnv = process.env
+): ResolvedTunnelRequest[] {
+  const requests: ResolvedTunnelRequest[] = [];
+  for (const spec of PROCESS_TUNNELS) {
+    const raw = env[spec.env];
+    if (isDisabledTunnelEnv(raw)) continue;
+    const enabled = raw === "1" || raw === "true";
+    const extraOptions = spec.resolveEnvOptions?.(env);
+    if (!enabled && extraOptions === undefined) continue;
+    requests.push({
+      spec,
+      start: (localPort, context) =>
+        startTunnel(spec, localPort, { ...extraOptions, ...context }),
+    });
+  }
+  return requests;
+}
+
+/** The install or setup lines that match a tunnel failure message. */
+export function formatTunnelHint(spec: ProcessTunnelSpec, message: string): string[] | null {
+  if (
+    message.includes(`${spec.binary} CLI not found`) ||
+    message.includes(`${spec.label} CLI not found`)
+  ) {
+    return [`Install ${spec.binary}: ${spec.install}`];
+  }
+  return spec.formatHint?.(message) ?? null;
+}
+
+const HELP_FLAG_COLUMN_WIDTH: Readonly<Record<"root" | "run", number>> = {
+  root: 30,
+  run: 23,
 };
 
-export function ensureNetbirdAvailable(runner?: TunnelCommandRunner): void {
-  ensureTunnelAvailable(netbird, runner);
+function formatHelpLine(flagText: string, help: string, width: number): string {
+  const padded = flagText.length < width ? flagText.padEnd(width) : `${flagText}  `;
+  return `  ${padded}${help}`;
 }
 
-export function startNetbird(
-  localPort: number,
-  options: TunnelStartOptions = {}
-): Promise<StartedTunnel> {
-  return startTunnel(netbird, localPort, options);
+function tunnelHelpText(spec: ProcessTunnelSpec, variant: "root" | "run"): string {
+  if (variant === "run" && spec.runHelp) return spec.runHelp;
+  return spec.help;
 }
 
-export const PROCESS_TUNNELS: readonly ProcessTunnelSpec[] = [
-  {
-    id: "ngrok",
-    label: "ngrok",
-    binary: "ngrok",
-    env: "PORTLESS_NGROK",
-    via: "ngrok",
-    install: "https://ngrok.com/download",
-    urlField: "ngrokUrl",
-    pidField: "ngrokPid",
-    ensure: ensureNgrokAvailable,
-    start: startNgrok,
-    formatHint: (message) =>
-      message.includes("authentication is not configured")
-        ? ["Configure ngrok authentication:", "  ngrok config add-authtoken <token>"]
-        : null,
-  },
-  {
-    id: "cloudflare",
-    label: "Cloudflare",
-    binary: "cloudflared",
-    env: "PORTLESS_CLOUDFLARE",
-    via: "Cloudflare Tunnel",
-    install: "https://developers.cloudflare.com/tunnel/downloads/",
-    urlField: "cloudflareUrl",
-    pidField: "cloudflarePid",
-    ensure: ensureCloudflaredAvailable,
-    start: startCloudflare,
-  },
-  {
-    id: "netbird",
-    label: "NetBird",
-    binary: "netbird",
-    env: "PORTLESS_NETBIRD",
-    via: "NetBird",
-    install: "https://netbird.io/download",
-    urlField: "netbirdUrl",
-    pidField: "netbirdPid",
-    ensure: ensureNetbirdAvailable,
-    start: startNetbird,
-    formatHint: (message) =>
-      message.includes("not connected")
-        ? ["Make sure NetBird is connected:", "  netbird up"]
-        : null,
-  },
-];
+/** Help lines for every tunnel flag, aligned with the option list they join. */
+export function formatProcessTunnelHelpLines(variant: "root" | "run"): string[] {
+  const width = HELP_FLAG_COLUMN_WIDTH[variant];
+  const lines: string[] = [];
+  for (const spec of PROCESS_TUNNELS) {
+    lines.push(formatHelpLine(spec.flag, tunnelHelpText(spec, variant), width));
+    for (const extra of spec.extraFlags ?? []) {
+      lines.push(formatHelpLine(`${extra.flag} ${extra.arg}`, extra.help, width));
+    }
+  }
+  return lines;
+}
+
+/** Tunnel CLI names as a sentence list, such as "ngrok, cloudflared, and netbird". */
+export function formatProcessTunnelBinaries(): string {
+  const names = PROCESS_TUNNELS.map((tunnel) => tunnel.binary);
+  if (names.length <= 1) return names.join("");
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
+}
+
+/** The `list --json` field each tunnel writes, such as "ngrokUrl". */
+export function formatProcessTunnelUrlFields(): string[] {
+  return PROCESS_TUNNELS.map((tunnel) => `${tunnel.id}Url`);
+}
+
+/** Flat route fields written by releases that stored one tunnel per provider. */
+export const LEGACY_ROUTE_TUNNEL_KEYS = {
+  ngrok: { url: "ngrokUrl", pid: "ngrokPid" },
+  cloudflare: { url: "cloudflareUrl", pid: "cloudflarePid" },
+  netbird: { url: "netbirdUrl", pid: "netbirdPid" },
+} as const;
+
+type LegacyRouteTunnelId = keyof typeof LEGACY_ROUTE_TUNNEL_KEYS;
+type LegacyRouteTunnelKey = (typeof LEGACY_ROUTE_TUNNEL_KEYS)[LegacyRouteTunnelId];
+
+export type LegacyRouteTunnelFieldName =
+  | LegacyRouteTunnelKey["url"]
+  | LegacyRouteTunnelKey["pid"];
+
+const LEGACY_ROUTE_TUNNEL_FIELD_NAMES: ReadonlySet<string> = new Set(
+  Object.values(LEGACY_ROUTE_TUNNEL_KEYS).flatMap((keys) => [keys.url, keys.pid])
+);
+
+export function isProcessTunnelId(value: string): value is ProcessTunnelId {
+  return (PROCESS_TUNNEL_IDS as readonly string[]).includes(value);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readTunnelRecord(entry: Record<string, unknown>): RouteTunnelRecord | undefined {
+  const record: RouteTunnelRecord = {};
+  const url = entry.url;
+  if (typeof url === "string" && url.length > 0) record.url = url;
+  const pid = entry.pid;
+  if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) record.pid = pid;
+  return record.url === undefined && record.pid === undefined ? undefined : record;
+}
+
+/** Read `tunnels` from a stored route, lifting the legacy flat fields into it. */
+export function normalizeRouteTunnels(raw: Record<string, unknown>): RouteTunnels | undefined {
+  const tunnels: RouteTunnels = {};
+  const stored = raw.tunnels;
+  if (isPlainObject(stored)) {
+    for (const id of PROCESS_TUNNEL_IDS) {
+      const entry = stored[id];
+      if (!isPlainObject(entry)) continue;
+      const record = readTunnelRecord(entry);
+      if (record) tunnels[id] = record;
+    }
+  }
+  for (const [id, { url: urlKey, pid: pidKey }] of Object.entries(LEGACY_ROUTE_TUNNEL_KEYS) as [
+    LegacyRouteTunnelId,
+    LegacyRouteTunnelKey,
+  ][]) {
+    const legacyUrl = raw[urlKey];
+    const legacyPid = raw[pidKey];
+    const url = typeof legacyUrl === "string" && legacyUrl.length > 0 ? legacyUrl : undefined;
+    const pid =
+      typeof legacyPid === "number" && Number.isInteger(legacyPid) && legacyPid > 0
+        ? legacyPid
+        : undefined;
+    if (url === undefined && pid === undefined) continue;
+    const record: RouteTunnelRecord = { ...tunnels[id] };
+    if (record.url === undefined && url !== undefined) record.url = url;
+    if (record.pid === undefined && pid !== undefined) record.pid = pid;
+    tunnels[id] = record;
+  }
+  return Object.keys(tunnels).length > 0 ? tunnels : undefined;
+}
+
+/** Copy a route without the flat tunnel fields older releases wrote. */
+export function stripLegacyRouteTunnelFields<T extends Record<string, unknown>>(
+  route: T
+): Omit<T, LegacyRouteTunnelFieldName> {
+  const clean: Record<string, unknown> = { ...route };
+  for (const field of LEGACY_ROUTE_TUNNEL_FIELD_NAMES) delete clean[field];
+  return clean as unknown as Omit<T, LegacyRouteTunnelFieldName>;
+}
+
+export function hasRecordedTunnelPid(tunnels: RouteTunnels | undefined): boolean {
+  if (!tunnels) return false;
+  return Object.values(tunnels).some((record) => record?.pid !== undefined);
+}

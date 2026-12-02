@@ -5,7 +5,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as utils from "./utils.js";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   augmentedPath,
   buildProxyStartConfig,
@@ -33,6 +33,7 @@ import {
   triggerHostsSync,
   syncHostsWithWarning,
   listenOnProxyInterface,
+  matchesProcessCommand,
   parsePidFromNetstat,
   resolveStateDir,
   ownedProcessIds,
@@ -1103,6 +1104,61 @@ describe.skipIf(process.platform === "win32")("stopProcessGroup", () => {
       process.kill(-orphanPid, "SIGKILL");
       fs.rmSync(path.dirname(ready), { recursive: true, force: true });
     }
+  });
+});
+
+describe.skipIf(process.platform === "win32")("matchesProcessCommand", () => {
+  const children: ChildProcess[] = [];
+  let dir: string | undefined;
+
+  afterEach(() => {
+    for (const child of children.splice(0)) child.kill("SIGKILL");
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+
+  async function startScript(name: string): Promise<number> {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-command-"));
+    const script = path.join(dir, name);
+    fs.writeFileSync(
+      script,
+      '#!/usr/bin/env node\nconsole.log("ready");\nsetInterval(() => {}, 1000);\n'
+    );
+    fs.chmodSync(script, 0o755);
+    const child = spawn(script, [], { stdio: ["ignore", "pipe", "ignore"] });
+    children.push(child);
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.stdout!.once("data", () => resolve());
+    });
+    return child.pid!;
+  }
+
+  it("matches a CLI that runs through its script interpreter", async () => {
+    const pid = await startScript("lt");
+
+    expect(matchesProcessCommand(pid, "lt")).toBe(true);
+    expect(matchesProcessCommand(pid, "ngrok")).toBe(false);
+  });
+
+  it("matches a JS script by its binary name and extension", async () => {
+    const pid = await startScript("lt.js");
+
+    expect(matchesProcessCommand(pid, "lt")).toBe(true);
+  });
+
+  it("does not match inline code run by the interpreter", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    children.push(child);
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("spawn", () => resolve());
+    });
+
+    expect(matchesProcessCommand(child.pid!, "lt")).toBe(false);
+    expect(matchesProcessCommand(child.pid!, "ngrok")).toBe(false);
   });
 });
 

@@ -1221,6 +1221,73 @@ export function getProcessCommand(pid: number): string | null {
   }
 }
 
+const SCRIPT_EXTENSIONS: readonly string[] = [".js", ".cjs", ".mjs"];
+
+function isScriptInterpreter(name: string): boolean {
+  return ["node", "sh", "bash", "dash", "zsh", "bun", "deno"].includes(name);
+}
+
+function isJsInterpreter(name: string): boolean {
+  return ["node", "bun", "deno"].includes(name);
+}
+
+function isInlineCodeOption(token: string): boolean {
+  return (
+    ["-e", "--eval", "-p", "--print", "-c"].includes(token) ||
+    token.startsWith("--eval=") ||
+    token.startsWith("--print=")
+  );
+}
+
+function isInterpreterOptionWithArgument(token: string): boolean {
+  return ["-r", "--require", "--import", "--loader", "--conditions"].includes(token);
+}
+
+/** The script a command line runs, or undefined for a non-script or inline code. */
+function findScriptArgument(tokens: readonly string[]): string | undefined {
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (isInlineCodeOption(token)) return undefined;
+    if (isInterpreterOptionWithArgument(token)) {
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    return token;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a process runs `binary`. A CLI installed as a script shows up as its
+ * interpreter, so the script argument is matched by basename as well.
+ */
+export function matchesProcessCommand(pid: number, binary: string): boolean {
+  const command = getProcessCommand(pid);
+  if (!command) return false;
+  if (command === binary) return true;
+  if (isWindows) return false;
+  try {
+    const output = execFileSync("ps", ["-o", "args=", "-p", String(pid)], {
+      encoding: "utf-8",
+      timeout: PID_LOOKUP_TIMEOUT_MS,
+    });
+    const tokens = output.trim().split(/\s+/);
+    const [argv0 = ""] = tokens;
+    const interpreter = path.basename(argv0);
+    if (!isScriptInterpreter(interpreter)) return false;
+    const script = findScriptArgument(tokens.slice(1));
+    if (script === undefined) return false;
+    const base = path.basename(script);
+    if (base === binary) return true;
+    return (
+      isJsInterpreter(interpreter) && SCRIPT_EXTENSIONS.some((ext) => base === `${binary}${ext}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Read the process group a live pid belongs to. Groups outlive their leader, so
  * a match here is evidence about a process, never proof it belongs to us.

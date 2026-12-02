@@ -108,10 +108,19 @@ import {
 } from "./tailscale.js";
 import {
   PROCESS_TUNNELS,
-  normalizeNgrokUrl,
+  PROCESS_TUNNEL_ENV_VARS,
+  PROCESS_TUNNEL_FLAG_SPEC,
+  applyProcessTunnelFlag,
+  ensureTunnelAvailable,
+  formatProcessTunnelBinaries,
+  formatProcessTunnelHelpLines,
+  formatTunnelHint,
+  resolveRequestedTunnels,
   stopTunnelPid,
   stopTunnelProcess,
+  type ProcessTunnelId,
   type ProcessTunnelSpec,
+  type ResolvedTunnelRequest,
   type StartedTunnel,
 } from "./tunnel.js";
 import {
@@ -138,7 +147,7 @@ import {
   type ProcessGroupStop,
   getProcessGroupId,
   getProcessStartTime,
-  getProcessCommand,
+  matchesProcessCommand,
   getDefaultPort,
   getDefaultTlds,
   getProxyBindTargets,
@@ -619,31 +628,6 @@ function isDisabledEnv(value: string | undefined): boolean {
   return v === "0" || v === "false";
 }
 
-function parseNonEmptyCredential(flagOrEnv: string, raw: string, isFlag: boolean): string {
-  const value = raw.trim();
-  if (!value) {
-    const message = `${flagOrEnv} cannot be blank.`;
-    if (isFlag) throw new UsageError(message);
-    console.error(colors.red(`Error: ${message}`));
-    process.exit(1);
-  }
-  return value;
-}
-
-function parseNetbirdGroups(flagOrEnv: string, raw: string, isFlag: boolean): string[] {
-  const groups = raw
-    .split(",")
-    .map((group) => group.trim())
-    .filter(Boolean);
-  if (groups.length === 0) {
-    const message = `${flagOrEnv} requires at least one group name.`;
-    if (isFlag) throw new UsageError(message);
-    console.error(colors.red(`Error: ${message}`));
-    process.exit(1);
-  }
-  return groups;
-}
-
 /**
  * Whether the proxy should be accepted as already running. Shared with the
  * multi-app collision preflight so both agree on which TLDs are in effect.
@@ -820,7 +804,8 @@ async function stopOrphanedProcessGroups(store: RouteStore): Promise<void> {
       );
     }
     for (const t of stopRecordedTunnels(route, true)) {
-      const message = `Stopped orphaned ${t.label} tunnel from a previous session (pid ${route[t.pidField]})`;
+      const pid = route.tunnels?.[t.id]?.pid;
+      const message = `Stopped orphaned ${t.label} tunnel from a previous session (pid ${pid})`;
       console.error(colors.yellow(message));
     }
     if (!keepsStaleRecordAfterRecovery(route)) {
@@ -832,8 +817,8 @@ async function stopOrphanedProcessGroups(store: RouteStore): Promise<void> {
 /** Stop the tunnel processes recorded on a route; `verify` skips pids not running the tunnel binary. */
 function stopRecordedTunnels(route: RouteMapping, verify = false): ProcessTunnelSpec[] {
   return PROCESS_TUNNELS.filter((t) => {
-    const pid = route[t.pidField];
-    if (!pid || (verify && getProcessCommand(pid) !== t.binary)) return false;
+    const pid = route.tunnels?.[t.id]?.pid;
+    if (!pid || (verify && !matchesProcessCommand(pid, t.binary))) return false;
     stopTunnelPid(pid);
     return true;
   });
@@ -841,17 +826,10 @@ function stopRecordedTunnels(route: RouteMapping, verify = false): ProcessTunnel
 
 /** Print the install or auth hint that matches a tunnel error message. */
 function printTunnelHint(t: ProcessTunnelSpec, message: string): void {
-  if (
-    message.includes(`${t.binary} CLI not found`) ||
-    message.includes(`${t.label} CLI not found`)
-  ) {
-    console.error(colors.blue(`Install ${t.binary}: ${t.install}`));
-  } else {
-    const lines = t.formatHint?.(message);
-    if (lines?.length) {
-      console.error(colors.blue(lines[0]));
-      for (const line of lines.slice(1)) console.error(colors.cyan(line));
-    }
+  const lines = formatTunnelHint(t, message);
+  if (lines?.length) {
+    console.error(colors.blue(lines[0]));
+    for (const line of lines.slice(1)) console.error(colors.cyan(line));
   }
 }
 
@@ -1538,22 +1516,16 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
   }
 }
 
-interface RouteView extends Pick<
+type TunnelUrlView = Partial<Record<`${ProcessTunnelId}Url`, string>>;
+
+type RouteView = Pick<
   RouteMapping,
-  | "hostname"
-  | "port"
-  | "pid"
-  | "registeredAt"
-  | "upstream"
-  | "tailscaleUrl"
-  | "tailscaleFunnel"
-  | "ngrokUrl"
-  | "cloudflareUrl"
-  | "netbirdUrl"
-> {
-  url: string;
-  tailscaleService?: string;
-}
+  "hostname" | "port" | "pid" | "registeredAt" | "upstream" | "tailscaleUrl" | "tailscaleFunnel"
+> &
+  TunnelUrlView & {
+    url: string;
+    tailscaleService?: string;
+  };
 
 function toRouteView(route: RouteMapping, proxyPort: number, tls: boolean): RouteView {
   const tsRecord = tailscaleShareFromRoute(route);
@@ -1568,7 +1540,10 @@ function toRouteView(route: RouteMapping, proxyPort: number, tls: boolean): Rout
     ...(tsRecord?.kind === "funnel" || route.tailscaleFunnel ? { tailscaleFunnel: true } : {}),
     ...(tsRecord?.kind === "service" ? { tailscaleService: tsRecord.serviceName } : {}),
     ...Object.fromEntries(
-      PROCESS_TUNNELS.flatMap((t) => (route[t.urlField] ? [[t.urlField, route[t.urlField]]] : []))
+      PROCESS_TUNNELS.flatMap((t) => {
+        const tunnelUrl = route.tunnels?.[t.id]?.url;
+        return tunnelUrl ? [[`${t.id}Url`, tunnelUrl]] : [];
+      })
     ),
   };
 }
@@ -1614,7 +1589,7 @@ function listRoutes(store: RouteStore, proxyPort: number, tls: boolean, json: bo
       console.log(`    ${colors.gray(tsLabel + ":")} ${colors.green(route.tailscaleUrl)}`);
     }
     for (const t of PROCESS_TUNNELS) {
-      const tunnelUrl = route[t.urlField];
+      const tunnelUrl = route.tunnels?.[t.id]?.url;
       if (tunnelUrl)
         console.log(`    ${colors.gray(t.label.toLowerCase() + ":")} ${colors.green(tunnelUrl)}`);
     }
@@ -1932,35 +1907,13 @@ async function runApp(
       : wantsFunnel
         ? { kind: "funnel", preferredPort: preferredTailscalePort }
         : { kind: "serve", preferredPort: preferredTailscalePort };
-  const rawNgrokUrl = process.env.PORTLESS_NGROK_CUSTOM_URL?.trim();
-  let ngrokUrl: string | undefined;
-  if (rawNgrokUrl && !isDisabledEnv(process.env.PORTLESS_NGROK)) {
-    try {
-      ngrokUrl = normalizeNgrokUrl(rawNgrokUrl);
-    } catch (err) {
-      console.error(colors.red(`Error: ${err instanceof Error ? err.message : String(err)}`));
-      process.exit(1);
-    }
+  let requestedTunnels: ResolvedTunnelRequest[];
+  try {
+    requestedTunnels = resolveRequestedTunnels(process.env);
+  } catch (err: unknown) {
+    console.error(colors.red(`Error: ${err instanceof Error ? err.message : String(err)}`));
+    process.exit(1);
   }
-  const netbirdDisabled = isDisabledEnv(process.env.PORTLESS_NETBIRD);
-  const parseNetbirdEnv = <T>(
-    env: string,
-    parse: (name: string, raw: string, isFlag: boolean) => T
-  ): T | undefined => {
-    const raw = process.env[env];
-    return !netbirdDisabled && raw !== undefined ? parse(env, raw, false) : undefined;
-  };
-  const netbirdPassword = parseNetbirdEnv("PORTLESS_NETBIRD_PASSWORD", parseNonEmptyCredential);
-  const netbirdPin = parseNetbirdEnv("PORTLESS_NETBIRD_PIN", parseNonEmptyCredential);
-  const netbirdGroups = parseNetbirdEnv("PORTLESS_NETBIRD_GROUPS", parseNetbirdGroups);
-  const tunnels = PROCESS_TUNNELS.filter(
-    (t) =>
-      isEnabledEnv(process.env[t.env]) ||
-      (t.id === "ngrok" && !isDisabledEnv(process.env[t.env]) && Boolean(ngrokUrl)) ||
-      (t.id === "netbird" &&
-        !netbirdDisabled &&
-        Boolean(netbirdPassword || netbirdPin || netbirdGroups?.length))
-  );
   let tsReady: TailscaleReady | undefined;
   if (tailscaleRequest) {
     try {
@@ -1986,13 +1939,13 @@ async function runApp(
     }
   }
 
-  for (const t of tunnels) {
+  for (const req of requestedTunnels) {
     try {
-      t.ensure();
+      ensureTunnelAvailable(req.spec);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       console.error(colors.red(`Error: ${message}`));
-      printTunnelHint(t, message);
+      printTunnelHint(req.spec, message);
       process.exit(1);
     }
   }
@@ -2114,13 +2067,13 @@ async function runApp(
   let tailscaleRecord: TailscaleShareRecord | undefined;
   let tailscaleUrl: string | undefined;
   type TunnelRun = {
-    t: ProcessTunnelSpec;
+    request: ResolvedTunnelRequest;
     proc?: StartedTunnel;
     ready?: boolean;
     handled?: boolean;
     pending?: () => void;
   };
-  const tunnelRuns = tunnels.map((t): TunnelRun => ({ t }));
+  const tunnelRuns = requestedTunnels.map((request): TunnelRun => ({ request }));
   let stoppingTunnels = false;
 
   const handleTunnelExit = (run: TunnelRun, code: number | null, signal: NodeJS.Signals | null) => {
@@ -2132,17 +2085,14 @@ async function runApp(
     run.handled = true;
     console.warn(
       colors.yellow(
-        `Warning: ${run.t.label} tunnel for ${hostname} stopped${formatProcessExitSuffix(
+        `Warning: ${run.request.spec.label} tunnel for ${hostname} stopped${formatProcessExitSuffix(
           code,
           signal
         )}. Removing its public URL from the route list.`
       )
     );
     try {
-      store.updateRoute(hostname, {
-        [run.t.urlField]: null,
-        [run.t.pidField]: null,
-      });
+      store.updateRoute(hostname, { tunnels: { [run.request.spec.id]: null } });
     } catch {
       // Best-effort cleanup; non-fatal
     }
@@ -2237,26 +2187,26 @@ async function runApp(
 
   for (const run of tunnelRuns) {
     try {
-      run.proc = await run.t.start(port, {
+      run.proc = await run.request.start(port, {
         hostHeader: hostname,
-        url: ngrokUrl,
         appName: name.baseNames[0],
-        configPath: path.join(store.dir, "cloudflared.yml"),
-        password: netbirdPassword,
-        pin: netbirdPin,
-        groups: netbirdGroups,
+        stateDir: store.dir,
         onExit: (code, signal) => handleTunnelExit(run, code, signal),
       });
       reporter.share(
-        run.t.label,
+        run.request.spec.label,
         run.proc.url,
-        `(accessible from the public internet via ${run.t.via})\n`
+        `(accessible from the public internet via ${run.request.spec.via})\n`
       );
 
       try {
         store.updateRoute(hostname, {
-          [run.t.urlField]: run.proc.url,
-          [run.t.pidField]: run.proc.pid,
+          tunnels: {
+            [run.request.spec.id]: {
+              url: run.proc.url,
+              ...(run.proc.pid !== undefined ? { pid: run.proc.pid } : {}),
+            },
+          },
         });
       } catch {
         // Non-fatal: route display metadata only
@@ -2267,7 +2217,7 @@ async function runApp(
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       console.error(colors.red(`Error: ${message}`));
-      printTunnelHint(run.t, message);
+      printTunnelHint(run.request.spec, message);
       stoppingTunnels = true;
       for (const started of tunnelRuns) stopTunnelProcess(started.proc?.child);
       cleanupTailscaleAndRoutes();
@@ -2291,7 +2241,7 @@ async function runApp(
   const shareEnv: Record<string, string> = {};
   if (tailscaleUrl) shareEnv.PORTLESS_TAILSCALE_URL = tailscaleUrl;
   for (const run of tunnelRuns) {
-    if (run.proc && !run.handled) shareEnv[`${run.t.env}_URL`] = run.proc.url;
+    if (run.proc && !run.handled) shareEnv[run.request.spec.urlEnv] = run.proc.url;
   }
   const caPath = tls ? path.join(stateDir, "ca.pem") : undefined;
   const built = childEnv(
@@ -2322,16 +2272,7 @@ async function runApp(
     "PORTLESS_TAILSCALE_SERVICE",
     "PORTLESS_TAILSCALE_URL",
     "PORTLESS_FUNNEL",
-    "PORTLESS_NGROK",
-    "PORTLESS_NGROK_CUSTOM_URL",
-    "PORTLESS_NGROK_URL",
-    "PORTLESS_CLOUDFLARE",
-    "PORTLESS_CLOUDFLARE_URL",
-    "PORTLESS_NETBIRD",
-    "PORTLESS_NETBIRD_PASSWORD",
-    "PORTLESS_NETBIRD_PIN",
-    "PORTLESS_NETBIRD_GROUPS",
-    "PORTLESS_NETBIRD_URL",
+    ...PROCESS_TUNNEL_ENV_VARS,
   ]) {
     delete childBaseEnv[key];
   }
@@ -2409,13 +2350,7 @@ const SHARE_FLAG_SPEC = {
   "--tailscale-port": "value",
   "--tailscale-service": "optional-equals",
   "--funnel": "boolean",
-  "--ngrok": "boolean",
-  "--ngrok-url": "value",
-  "--cloudflare": "boolean",
-  "--netbird": "boolean",
-  "--netbird-password": "value",
-  "--netbird-pin": "value",
-  "--netbird-groups": "value",
+  ...PROCESS_TUNNEL_FLAG_SPEC,
 } as const;
 
 const WORKTREE_FLAG_SPEC = { "--no-worktree": "boolean" } as const;
@@ -2601,41 +2536,22 @@ function applyGlobalFlag(flag: string, value?: string): void {
   } else if (flag === "--funnel") {
     process.env.PORTLESS_FUNNEL = "1";
     process.env.PORTLESS_TAILSCALE = "1";
-  } else if (flag === "--ngrok") process.env.PORTLESS_NGROK = "1";
-  else if (flag === "--ngrok-url") {
+  } else {
     try {
-      process.env.PORTLESS_NGROK_CUSTOM_URL = normalizeNgrokUrl(value ?? "");
+      if (applyProcessTunnelFlag(flag, value)) return;
     } catch (err) {
       throw new UsageError(err instanceof Error ? err.message : String(err));
     }
-    process.env.PORTLESS_NGROK = "1";
-  } else if (flag === "--cloudflare") process.env.PORTLESS_CLOUDFLARE = "1";
-  else if (flag === "--netbird") process.env.PORTLESS_NETBIRD = "1";
-  else if (
-    flag === "--netbird-password" ||
-    flag === "--netbird-pin" ||
-    flag === "--netbird-groups"
-  ) {
-    const env =
-      flag === "--netbird-password"
-        ? "PORTLESS_NETBIRD_PASSWORD"
-        : flag === "--netbird-pin"
-          ? "PORTLESS_NETBIRD_PIN"
-          : "PORTLESS_NETBIRD_GROUPS";
-    process.env[env] =
-      flag === "--netbird-groups"
-        ? parseNetbirdGroups(flag, value ?? "", true).join(",")
-        : parseNonEmptyCredential(flag, value ?? "", true);
-    process.env.PORTLESS_NETBIRD = "1";
-  } else if (flag === "--lan") process.env.PORTLESS_LAN = "1";
-  else if (flag === "--ip" || flag === INTERNAL_LAN_IP_FLAG) {
-    if (isIP(value ?? "") === 0) {
-      throw new UsageError(`${flag} requires an IP address, but got "${value}".`, [
-        "  portless --lan --ip 192.168.1.42 run <command>",
-      ]);
+    if (flag === "--lan") process.env.PORTLESS_LAN = "1";
+    else if (flag === "--ip" || flag === INTERNAL_LAN_IP_FLAG) {
+      if (isIP(value ?? "") === 0) {
+        throw new UsageError(`${flag} requires an IP address, but got "${value}".`, [
+          "  portless --lan --ip 192.168.1.42 run <command>",
+        ]);
+      }
+      process.env[flag === "--ip" ? "PORTLESS_LAN_IP" : INTERNAL_LAN_IP_ENV] = value;
+      process.env.PORTLESS_LAN = "1";
     }
-    process.env[flag === "--ip" ? "PORTLESS_LAN_IP" : INTERNAL_LAN_IP_ENV] = value;
-    process.env.PORTLESS_LAN = "1";
   }
 }
 
@@ -2678,13 +2594,7 @@ ${colors.bold("Options:")}
   --tailscale-port <port>  Set the Tailscale share port
   --tailscale-service[=<name>]  Share as a Tailscale Service (defaults to app name)
   --funnel               Share the app publicly via Tailscale Funnel
-  --ngrok                Share the app publicly via ngrok
-  --ngrok-url <url>      Use a custom ngrok URL
-  --cloudflare           Share the app publicly via a Cloudflare quick tunnel (requires cloudflared)
-  --netbird              Share the app via NetBird
-  --netbird-password <pw>  Protect the NetBird share with a password
-  --netbird-pin <code>   Protect the NetBird share with a PIN
-  --netbird-groups <csv> Restrict the NetBird share to user groups
+${formatProcessTunnelHelpLines("run").join("\n")}
   --help, -h             Show this help
 
 ${colors.bold("Placeholders:")}
@@ -2884,13 +2794,7 @@ ${colors.bold("Options:")}
   --tailscale-port <port>       Set the Tailscale share port
   --tailscale-service[=<name>]  Share as a Tailscale Service (defaults to app name)
   --funnel                      Share the app publicly via Tailscale Funnel
-  --ngrok                       Share the app publicly via ngrok
-  --ngrok-url <url>             Use a custom ngrok URL
-  --cloudflare                  Share the app publicly via a Cloudflare quick tunnel
-  --netbird                     Share the app via NetBird
-  --netbird-password <pw>       Protect the NetBird share with a password
-  --netbird-pin <code>          Protect the NetBird share with a PIN
-  --netbird-groups <csv>        Restrict the NetBird share to user groups
+${formatProcessTunnelHelpLines("root").join("\n")}
   --quiet                       Hide startup status lines (keeps URLs, proxy startup, warnings, and errors)
   --no-stdin                    Detach stdin from the child process
   --                            Stop flag parsing and pass remaining arguments to the app
@@ -3536,7 +3440,7 @@ leader is gone is recorded so --force can retry it. Stale routes and their
 Tailscale and tunnel shares are removed only once the recorded group is gone. A
 port holder that cannot be proven part of the recorded group is reported and
 kept, never killed. On Windows, process groups cannot be verified or signaled.
-Recorded ngrok, cloudflared, and netbird tunnels are stopped only when their
+Recorded ${formatProcessTunnelBinaries()} tunnels are stopped only when their
 executable names match, including on Windows. Stale Tailscale records are kept
 when removal fails so portless prune can retry.
 

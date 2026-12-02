@@ -9,6 +9,14 @@ import {
   type TailscaleShareRecord,
 } from "./tailscale.js";
 import type { RouteInfo } from "./types.js";
+import {
+  hasRecordedTunnelPid,
+  normalizeRouteTunnels,
+  stripLegacyRouteTunnelFields,
+  type ProcessTunnelId,
+  type RouteTunnelRecord,
+  type RouteTunnels,
+} from "./tunnel.js";
 import { withTrustedStateDir } from "./state-dir.js";
 import {
   explainUnsafeStateDir,
@@ -17,6 +25,8 @@ import {
   isProcessAlive as isPidAlive,
   requireStateDir,
 } from "./utils.js";
+
+export type { ProcessTunnelId, RouteTunnelRecord, RouteTunnels };
 
 /** How long (ms) before a lock directory is considered stale and forcibly removed. */
 const STALE_LOCK_THRESHOLD_MS = 10_000;
@@ -74,15 +84,11 @@ export interface RouteMapping extends RouteInfo {
   tailscaleSharePending?: true;
   tailscaleHttpsPort?: number;
   tailscaleFunnel?: boolean;
-  ngrokUrl?: string;
-  ngrokPid?: number;
-  cloudflareUrl?: string;
-  cloudflarePid?: number;
-  netbirdUrl?: string;
-  netbirdPid?: number;
+  /** Public URL and process id of each sharing tunnel, keyed by backend. */
+  tunnels?: RouteTunnels;
 }
 
-type RouteMetadataPatch = {
+export type RouteMetadataPatch = {
   childPgid?: number | null;
   childStartTime?: string | null;
   tailscaleUrl?: string | null;
@@ -90,12 +96,7 @@ type RouteMetadataPatch = {
   tailscaleSharePending?: true | null;
   tailscaleHttpsPort?: number | null;
   tailscaleFunnel?: boolean | null;
-  ngrokUrl?: string | null;
-  ngrokPid?: number | null;
-  cloudflareUrl?: string | null;
-  cloudflarePid?: number | null;
-  netbirdUrl?: string | null;
-  netbirdPid?: number | null;
+  tunnels?: Partial<Record<ProcessTunnelId, RouteTunnelRecord | null>> | null;
 };
 
 /** A routes file that exists but cannot be read or parsed, so it is not an empty table. */
@@ -144,6 +145,16 @@ function isValidRoute(value: unknown): value is RouteMapping {
   );
 }
 
+/** Keep a stored route with its tunnel metadata in the normalized `tunnels` shape. */
+function normalizeRoute(route: RouteMapping): RouteMapping {
+  const raw = route as unknown as Record<string, unknown>;
+  const normalized = stripLegacyRouteTunnelFields(raw) as unknown as RouteMapping;
+  const tunnels = normalizeRouteTunnels(raw);
+  if (tunnels === undefined) delete normalized.tunnels;
+  else normalized.tunnels = tunnels;
+  return normalized;
+}
+
 /** Whether two entries describe the same route and the same recorded process group. */
 function isSameRouteRecord(a: RouteMapping, b: RouteMapping): boolean {
   return (
@@ -175,9 +186,7 @@ function hasRecoveryData(route: RouteMapping): boolean {
     route.orphanPid !== undefined ||
     route.orphanStartTime !== undefined ||
     hasTailscaleShare(route) ||
-    route.ngrokPid !== undefined ||
-    route.cloudflarePid !== undefined ||
-    route.netbirdPid !== undefined
+    hasRecordedTunnelPid(route.tunnels)
   );
 }
 
@@ -472,7 +481,7 @@ export class RouteStore {
         `Corrupted routes file (expected array): ${file}. Move it aside.`
       );
     }
-    const routes = orderActiveFirst(parsed.filter(isValidRoute));
+    const routes = orderActiveFirst(parsed.filter(isValidRoute).map(normalizeRoute));
     if (routes.length !== parsed.length) {
       this.onWarning?.(`Skipped invalid route entries in ${file}`);
     }
@@ -874,29 +883,29 @@ export class RouteStore {
         else if (fields.tailscaleFunnel !== undefined)
           route.tailscaleFunnel = fields.tailscaleFunnel;
       }
-      if ("ngrokUrl" in fields) {
-        if (fields.ngrokUrl === null) delete route.ngrokUrl;
-        else if (fields.ngrokUrl !== undefined) route.ngrokUrl = fields.ngrokUrl;
-      }
-      if ("ngrokPid" in fields) {
-        if (fields.ngrokPid === null) delete route.ngrokPid;
-        else if (fields.ngrokPid !== undefined) route.ngrokPid = fields.ngrokPid;
-      }
-      if ("cloudflareUrl" in fields) {
-        if (fields.cloudflareUrl === null) delete route.cloudflareUrl;
-        else if (fields.cloudflareUrl !== undefined) route.cloudflareUrl = fields.cloudflareUrl;
-      }
-      if ("cloudflarePid" in fields) {
-        if (fields.cloudflarePid === null) delete route.cloudflarePid;
-        else if (fields.cloudflarePid !== undefined) route.cloudflarePid = fields.cloudflarePid;
-      }
-      if ("netbirdUrl" in fields) {
-        if (fields.netbirdUrl === null) delete route.netbirdUrl;
-        else if (fields.netbirdUrl !== undefined) route.netbirdUrl = fields.netbirdUrl;
-      }
-      if ("netbirdPid" in fields) {
-        if (fields.netbirdPid === null) delete route.netbirdPid;
-        else if (fields.netbirdPid !== undefined) route.netbirdPid = fields.netbirdPid;
+      if ("tunnels" in fields) {
+        if (fields.tunnels === null) {
+          delete route.tunnels;
+        } else if (fields.tunnels !== undefined) {
+          const next: RouteTunnels = { ...route.tunnels };
+          for (const [id, value] of Object.entries(fields.tunnels)) {
+            if (value === null) {
+              delete next[id as ProcessTunnelId];
+            } else if (value !== undefined) {
+              const record: RouteTunnelRecord = {
+                ...(value.url ? { url: value.url } : {}),
+                ...(value.pid !== undefined ? { pid: value.pid } : {}),
+              };
+              if (record.url === undefined && record.pid === undefined) {
+                delete next[id as ProcessTunnelId];
+              } else {
+                next[id as ProcessTunnelId] = record;
+              }
+            }
+          }
+          if (Object.keys(next).length > 0) route.tunnels = next;
+          else delete route.tunnels;
+        }
       }
       return { value: undefined, changed: true };
     });
@@ -914,12 +923,7 @@ export class RouteStore {
       if (!route) return { value: false, changed: false };
       route.pid = toPid;
       // Tunnels and Serve config stop with the previous owner.
-      delete route.ngrokUrl;
-      delete route.ngrokPid;
-      delete route.cloudflareUrl;
-      delete route.cloudflarePid;
-      delete route.netbirdUrl;
-      delete route.netbirdPid;
+      delete route.tunnels;
       delete route.tailscaleUrl;
       delete route.tailscaleShare;
       delete route.tailscaleSharePending;
