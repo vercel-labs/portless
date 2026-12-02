@@ -333,20 +333,65 @@ export function parseHostnames(
   return hostnames;
 }
 
+type StateDirOwners = { direct: Set<number>; ancestors: Set<number> };
+
+function readProcFile(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, "utf-8");
+  } catch {
+    return null;
+  }
+}
+
+const MAX_UID = 0xffffffff;
+
+function parseDecimal(value: string, max: number): number | null {
+  if (!/^\d+$/.test(value)) return null;
+  const number = Number(value);
+  return number <= max ? number : null;
+}
+
+/** Return the overflow UID only if no UID mapping covers it. */
+function unmappedUserNsOverflowUid(): number | null {
+  const uidMap = readProcFile("/proc/self/uid_map");
+  if (uidMap === null) return null;
+  const overflowUid =
+    parseDecimal(readProcFile("/proc/sys/kernel/overflowuid")?.trim() ?? "", MAX_UID) ?? 65534;
+  let hasMapping = false;
+  for (const line of uidMap.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const fields = trimmed.split(/\s+/);
+    if (fields.length !== 3) return null;
+    const insideStart = parseDecimal(fields[0]!, MAX_UID);
+    const outsideStart = parseDecimal(fields[1]!, MAX_UID);
+    const length = parseDecimal(fields[2]!, MAX_UID + 1);
+    if (insideStart === null || outsideStart === null || length === null || length === 0) {
+      return null;
+    }
+    hasMapping = true;
+    if (overflowUid >= insideStart && overflowUid < insideStart + length) return null;
+  }
+  return hasMapping ? overflowUid : null;
+}
+
 /**
- * UIDs allowed to own a state directory: root, the current user, and, when
- * running as root under sudo, the invoking sudo user.
+ * State directories and symlinks trust root, the current user, and the invoking sudo user when running as root.
+ * Ancestor directories also trust the Linux user namespace overflow UID when it is unmapped.
  */
-function allowedStateDirOwners(): Set<number> | null {
+function stateDirOwners(): StateDirOwners | null {
   if (process.platform === "win32") return null;
   const uid = process.getuid?.();
   if (uid === undefined) return null;
-  const owners = new Set<number>([0, uid]);
+  const direct = new Set<number>([0, uid]);
   if (uid === 0) {
     const sudoUid = Number.parseInt(process.env.SUDO_UID ?? "", 10);
-    if (Number.isInteger(sudoUid) && sudoUid >= 0) owners.add(sudoUid);
+    if (Number.isInteger(sudoUid) && sudoUid >= 0) direct.add(sudoUid);
   }
-  return owners;
+  const overflowUid = process.platform === "linux" ? unmappedUserNsOverflowUid() : null;
+  const ancestors =
+    overflowUid !== null && !direct.has(overflowUid) ? new Set([...direct, overflowUid]) : direct;
+  return { direct, ancestors };
 }
 
 export type StateDirProblem =
@@ -394,7 +439,7 @@ function splitAbsolutePath(absolute: string): string[] {
  * could create or retarget: one an allowed user does not own, or one held in
  * a directory that fails findUnsafeDirInChain.
  */
-function resolveTrustedPath(target: string, owners: Set<number>): TrustedPath {
+function resolveTrustedPath(target: string, owners: StateDirOwners): TrustedPath {
   const absolute = path.resolve(target);
   const root = path.parse(absolute).root;
   let pending = splitAbsolutePath(absolute);
@@ -414,8 +459,8 @@ function resolveTrustedPath(target: string, owners: Set<number>): TrustedPath {
       continue;
     }
     hops += 1;
-    if (hops > MAX_SYMLINK_HOPS || !owners.has(stat.uid)) return { unsafe: next };
-    const holder = findUnsafeDirInChain(current, owners);
+    if (hops > MAX_SYMLINK_HOPS || !owners.direct.has(stat.uid)) return { unsafe: next };
+    const holder = findUnsafeDirInChain(current, owners.ancestors);
     if (holder) return { unsafe: holder };
     let linked: string;
     try {
@@ -433,11 +478,31 @@ function resolveTrustedPath(target: string, owners: Set<number>): TrustedPath {
  * The first ancestor of a state directory that another user could use to swap
  * or redirect the directory, or null when every ancestor is safe.
  */
-function findUnsafeStateDirAncestor(dir: string, owners: Set<number>): string | null {
+function findUnsafeStateDirAncestor(dir: string, owners: StateDirOwners): string | null {
   const resolved = resolveTrustedPath(dir, owners);
   if ("unsafe" in resolved) return resolved.unsafe;
   if ("missing" in resolved) return path.dirname(dir);
-  return findUnsafeDirInChain(path.dirname(resolved.path), owners);
+  return findUnsafeDirInChain(path.dirname(resolved.path), owners.ancestors);
+}
+
+function checkStateDir(
+  dir: string,
+  resolvedOwners?: StateDirOwners | null
+): StateDirProblem | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(dir);
+  } catch {
+    return { reason: "not-directory", path: dir };
+  }
+  if (!stat.isDirectory()) return { reason: "not-directory", path: dir };
+  const owners = resolvedOwners === undefined ? stateDirOwners() : resolvedOwners;
+  if (!owners) return null;
+  if (!owners.direct.has(stat.uid)) return { reason: "foreign-owner", path: dir };
+  const ancestor = findUnsafeStateDirAncestor(dir, owners);
+  if (ancestor) return { reason: "unsafe-parent", path: ancestor };
+  if ((stat.mode & 0o022) !== 0) return { reason: "writable-by-others", path: dir };
+  return null;
 }
 
 /**
@@ -448,20 +513,7 @@ function findUnsafeStateDirAncestor(dir: string, owners: Set<number>): string | 
  * others. A "writable-by-others" result means the owner and ancestors passed.
  */
 export function findStateDirProblem(dir: string): StateDirProblem | null {
-  let stat: fs.Stats;
-  try {
-    stat = fs.lstatSync(dir);
-  } catch {
-    return { reason: "not-directory", path: dir };
-  }
-  if (!stat.isDirectory()) return { reason: "not-directory", path: dir };
-  const owners = allowedStateDirOwners();
-  if (!owners) return null;
-  if (!owners.has(stat.uid)) return { reason: "foreign-owner", path: dir };
-  const ancestor = findUnsafeStateDirAncestor(dir, owners);
-  if (ancestor) return { reason: "unsafe-parent", path: ancestor };
-  if ((stat.mode & 0o022) !== 0) return { reason: "writable-by-others", path: dir };
-  return null;
+  return checkStateDir(dir);
 }
 
 /** Whether portless may act on a state directory. See findStateDirProblem. */
@@ -477,7 +529,7 @@ function locateStateDir(dir: string): {
   canonical: string | null;
   problem: StateDirProblem | null;
 } {
-  const owners = allowedStateDirOwners();
+  const owners = stateDirOwners();
   let canonical: string;
   if (owners) {
     const resolved = resolveTrustedPath(dir, owners);
@@ -495,7 +547,7 @@ function locateStateDir(dir: string): {
       return { canonical: null, problem: { reason: "unresolvable", path: dir } };
     }
   }
-  return { canonical, problem: findStateDirProblem(canonical) };
+  return { canonical, problem: checkStateDir(canonical, owners) };
 }
 
 function describeStateDirProblem(problem: StateDirProblem | null): string | null {
