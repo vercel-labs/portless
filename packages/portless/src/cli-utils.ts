@@ -1414,7 +1414,7 @@ function buildChildEnv(
 function cmdEscape(arg: string): string {
   if (arg === "") return '""';
   if (!/[\s"&|<>^()%!]/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""').replace(/(\\+)$/, "$1$1")}"`;
+  return `"${arg.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, "$1$1")}"`;
 }
 
 function buildCmdCommandLine(args: readonly string[]): string {

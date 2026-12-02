@@ -150,6 +150,83 @@ describe.skipIf(process.platform === "win32")("spawnChild on POSIX", () => {
   });
 });
 
+describe.runIf(process.platform === "win32")("spawnChild on native Windows", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless spawn native "));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function runWithLongPath(argv: readonly string[], binDir: string) {
+    const system32 = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+    const filler = `${path.join(tmpDir, "missing")}${pathDelimiter}`;
+    const padding = filler.repeat(Math.ceil(8192 / filler.length));
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === "PATH") delete env[key];
+    }
+    env.Path = `${padding}${binDir}${pathDelimiter}${system32}`;
+    env.PATHEXT = ".COM;.EXE;.BAT;.CMD";
+
+    const child = spawnChild(argv, { cwd: tmpDir, env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+
+    expect(code, stderr).toBe(0);
+    return { stdout, pid: child.pid };
+  }
+
+  it("preserves arguments through a .cmd shim on a long PATH", async () => {
+    const binDir = path.join(tmpDir, "shim bin");
+    const scriptPath = path.join(tmpDir, "print-args.cjs");
+    fs.mkdirSync(binDir);
+    fs.writeFileSync(scriptPath, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
+    fs.writeFileSync(
+      path.join(binDir, "print-args.cmd"),
+      `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`
+    );
+    const args = [
+      "plain",
+      "hello world",
+      "a&b",
+      'a"b',
+      'a\\"b',
+      '{"path":"C:\\\\foo\\\\"}',
+      "C:\\dir with space\\",
+      "after-slash",
+      "",
+    ];
+
+    const { stdout } = await runWithLongPath(["print-args", ...args], binDir);
+
+    expect(JSON.parse(stdout)).toEqual(args);
+  });
+
+  it("spawns node directly from a long mixed-case Path", async () => {
+    const node = path.basename(process.execPath, ".exe");
+    const { stdout, pid } = await runWithLongPath(
+      [node, "-e", "process.stdout.write(String(process.pid))"],
+      path.dirname(process.execPath)
+    );
+
+    expect(stdout).toBe(String(pid));
+  });
+});
+
 describe("spawnChild on Windows", () => {
   let tmpDir: string;
   let calls: SpawnCall[];
@@ -309,6 +386,8 @@ describe("spawnChild on Windows", () => {
       "a(b)",
       "100%",
       'a"b',
+      'a\\"b',
+      '{"path":"C:\\\\foo\\\\"}',
       "",
       trailingPath,
     ];
@@ -334,12 +413,14 @@ describe("spawnChild on Windows", () => {
       '"a(b)"',
       '"100%"',
       '"a""b"',
+      '"a\\\\""b"',
+      '"{""path"":""C:\\\\foo\\\\\\\\""}"',
       '""',
       quotedTrailingPath,
     ].join(" ")}"`;
 
     expect(commandLine).toBe(expected);
-    expect(commandLine.replace(quotedTrailingPath, "")).not.toContain('\\"');
+    expect(commandLine).not.toMatch(/(?<!\\)\\"/);
   });
 
   it("prefers a .cmd shim over an extensionless POSIX shim", () => {
