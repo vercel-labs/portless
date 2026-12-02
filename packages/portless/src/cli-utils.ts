@@ -16,12 +16,7 @@ import {
   syncHostsFile,
   type HostsResult,
 } from "./hosts.js";
-import {
-  createLoopbackConnection,
-  findStateDirProblem,
-  parsePort,
-  resolveUserHome,
-} from "./utils.js";
+import { createLoopbackConnection, parsePort, resolveUserHome } from "./utils.js";
 import {
   HOSTS_SYNC_AUTH_CHALLENGE_HEADER,
   HOSTS_SYNC_AUTH_HEADER,
@@ -717,12 +712,9 @@ export async function discoverState(): Promise<{
 
   // Check legacy system-level state (/tmp/portless) for proxies started with
   // older versions. Read-only: no root operations are performed on this path.
-  const legacyState =
-    findStateDirProblem(LEGACY_SYSTEM_STATE_DIR) === null
-      ? new ProxyState(LEGACY_SYSTEM_STATE_DIR)
-      : null;
-  const legacyPort = legacyState?.readPort() ?? null;
-  if (legacyState && legacyPort !== null) {
+  const legacyState = new ProxyState(LEGACY_SYSTEM_STATE_DIR, { followSymlinks: false });
+  const legacyPort = legacyState.readPort();
+  if (legacyPort !== null) {
     if (await isProxyRunning(legacyPort)) {
       const settings = legacyState.read();
       return {

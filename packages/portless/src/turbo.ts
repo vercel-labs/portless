@@ -1,10 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { openTrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
 import { isProcessAlive } from "./utils.js";
 
 export type ManifestEntry = Record<string, string | null>;
 
 const DATA_FILE_PATTERN = /^turbo-env-(\d+)\.json$/;
+const LOADER_FILE = "turbo-env-loader.cjs";
 
 const LOADER_SOURCE = `"use strict";
 var fs = require("fs");
@@ -45,17 +47,7 @@ function readData(file) {
 
 /** Path of the env loader shared by every portless run using a state directory. */
 export function loaderPath(baseDir: string): string {
-  return path.resolve(baseDir, "turbo-env-loader.cjs");
-}
-
-function dataPath(baseDir: string): string {
-  return path.resolve(baseDir, `turbo-env-${process.pid}.json`);
-}
-
-function writeFileAtomic(file: string, content: string): void {
-  const tempPath = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tempPath, content, { mode: 0o644 });
-  fs.renameSync(tempPath, file);
+  return path.resolve(baseDir, LOADER_FILE);
 }
 
 type EnvPublicationState = "unpublished" | "published" | "retired";
@@ -74,21 +66,31 @@ export class EnvPublication {
     if (this.state !== "unpublished") {
       throw new Error(`Cannot publish Turbo env entries in state ${this.state}`);
     }
-    fs.mkdirSync(this.baseDir, { recursive: true, mode: 0o755 });
-    for (const name of fs.readdirSync(this.baseDir)) {
-      const pid = DATA_FILE_PATTERN.exec(name)?.[1];
-      if (pid && !isProcessAlive(Number(pid))) {
-        fs.rmSync(path.join(this.baseDir, name), { force: true });
+    withEnsuredStateDir(this.baseDir, (handle) => {
+      for (const name of handle.listEntries()) {
+        const pid = DATA_FILE_PATTERN.exec(name)?.[1];
+        if (pid && !isProcessAlive(Number(pid))) {
+          handle.removeFile(name);
+        }
       }
-    }
-    writeFileAtomic(loaderPath(this.baseDir), LOADER_SOURCE);
-    writeFileAtomic(dataPath(this.baseDir), JSON.stringify(entries));
+      handle.writeAtomicFile(LOADER_FILE, LOADER_SOURCE, 0o644);
+      handle.writeAtomicFile(`turbo-env-${process.pid}.json`, JSON.stringify(entries), 0o644);
+    });
     this.state = "published";
   }
 
   /** Remove this run's entries. The shared loader stays for processes that outlive the run. */
   retire(): void {
-    if (this.state === "published") fs.rmSync(dataPath(this.baseDir), { force: true });
+    if (this.state === "published") {
+      const opened = openTrustedStateDir(this.baseDir);
+      if (opened.handle !== null) {
+        try {
+          opened.handle.removeFile(`turbo-env-${process.pid}.json`);
+        } finally {
+          opened.handle.close();
+        }
+      }
+    }
     this.state = "retired";
   }
 }

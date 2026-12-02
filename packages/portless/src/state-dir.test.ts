@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openTrustedStateDir } from "./state-dir.js";
+import { ensureTrustedStateDir, openTrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -239,8 +239,111 @@ describe("TrustedStateDir entry names", () => {
       }
       handle.close();
       expect(() => handle.entryPath("ca.pem")).toThrow("closed");
+      expect(() => handle.basePath).toThrow("closed");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe("TrustedStateDir extended operations", () => {
+  it("enforces maxBytes on readFile", () => {
+    const dir = makeDir();
+    fs.writeFileSync(path.join(dir, "small.txt"), "12345");
+    const handle = openHandle(dir);
+    try {
+      expect(handle.readFile("small.txt", { maxBytes: 5 })?.toString("utf-8")).toBe("12345");
+      expect(() => handle.readFile("small.txt", { maxBytes: 4 })).toThrow("oversized");
+    } finally {
+      handle.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports exclusive creation, rename, and symlink-safe recursive removal", () => {
+    const dir = makeDir();
+    const outside = makeDir();
+    fs.writeFileSync(path.join(outside, "keep.txt"), "keep");
+    try {
+      withEnsuredStateDir(path.join(dir, "nested"), (handle) => {
+        expect(handle.createFileIfMissing("routes.json", "[]", 0o644)).toBe(true);
+        expect(handle.createFileIfMissing("routes.json", "[1]", 0o644)).toBe(false);
+        expect(handle.readFile("routes.json")?.toString("utf-8")).toBe("[]");
+
+        handle.renameEntry("routes.json", "routes.json.bak");
+        expect(handle.readFile("routes.json")).toBeNull();
+        expect(handle.readFile("routes.json.bak")?.toString("utf-8")).toBe("[]");
+
+        const lock = handle.createSubdirExclusive("routes.lock", 0o700);
+        try {
+          lock.writeFileExclusive("owner", '{"pid":1}', 0o600);
+          expect(lock.readFile("owner")?.toString("utf-8")).toBe('{"pid":1}');
+        } finally {
+          lock.close();
+        }
+        handle.removeEntryRecursive("routes.lock");
+        expect(fs.existsSync(path.join(handle.canonical, "routes.lock"))).toBe(false);
+
+        if (process.platform !== "win32") {
+          fs.symlinkSync(outside, path.join(handle.canonical, "outside-link"));
+          handle.removeEntryRecursive("outside-link");
+          expect(fs.existsSync(path.join(outside, "keep.txt"))).toBe(true);
+        }
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "rejects symlinked or writable append files and subdirectories",
+    () => {
+      const dir = makeDir();
+      const outside = makeDir();
+      fs.writeFileSync(path.join(outside, "secret.log"), "secret");
+      fs.symlinkSync(path.join(outside, "secret.log"), path.join(dir, "proxy.log"));
+      fs.symlinkSync(outside, path.join(dir, "linked-sub"));
+      fs.mkdirSync(path.join(dir, "writable-sub"));
+      fs.chmodSync(path.join(dir, "writable-sub"), 0o777);
+      const handle = openHandle(dir);
+      try {
+        expect(() => handle.openAppendFile("proxy.log")).toThrow("Refusing symlinked file");
+        expect(() => handle.openSubdir("linked-sub")).toThrow("Refusing symlinked directory");
+        expect(() => handle.openSubdir("writable-sub")).toThrow("writable by others");
+
+        const fd = handle.openAppendFile("safe.log", 0o644);
+        try {
+          fs.writeSync(fd, "ok\n");
+        } finally {
+          fs.closeSync(fd);
+        }
+        expect(handle.readFile("safe.log")?.toString("utf-8")).toBe("ok\n");
+      } finally {
+        handle.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "refuses creating a missing state directory beneath a world-writable ancestor",
+    () => {
+      const root = makeDir();
+      const shared = path.join(root, "shared");
+      fs.mkdirSync(shared);
+      fs.chmodSync(shared, 0o777);
+      const target = path.join(shared, "nested", "state");
+      try {
+        const result = ensureTrustedStateDir(target);
+        expect(result.handle).toBeNull();
+        expect(result.error).toContain("other users can replace it");
+        expect(fs.existsSync(path.join(shared, "nested"))).toBe(false);
+      } finally {
+        fs.chmodSync(shared, 0o755);
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+  );
 });

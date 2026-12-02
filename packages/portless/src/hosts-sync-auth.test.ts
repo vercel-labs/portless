@@ -51,20 +51,20 @@ describe("hosts-sync authorization state", () => {
     expect(readHostsSyncToken(dir)).toBeNull();
   });
 
-  it("fails closed when authorization state cannot be published", () => {
-    const missingDir = path.join(dir, "missing", "state");
-    expect(writeHostsSyncToken(missingDir, "a".repeat(64))).toBe(false);
-    expect(readHostsSyncToken(missingDir)).toBeNull();
+  it("fails closed when the state path is not a directory", () => {
+    const notADir = path.join(dir, "state-file");
+    fs.writeFileSync(notADir, "");
+    expect(writeHostsSyncToken(notADir, "a".repeat(64))).toBe(false);
+    expect(readHostsSyncToken(notADir)).toBeNull();
   });
 
-  it("preserves the active authorization state when replacement fails", () => {
-    const activeToken = "a".repeat(64);
-    const replacementToken = "b".repeat(64);
-    expect(writeHostsSyncToken(dir, activeToken)).toBe(true);
-    fs.mkdirSync(path.join(dir, `${HOSTS_SYNC_AUTH_FILE}.tmp`));
+  it("fails closed and leaves no temp file when the token path cannot be replaced", () => {
+    fs.mkdirSync(path.join(dir, HOSTS_SYNC_AUTH_FILE));
+    fs.writeFileSync(path.join(dir, HOSTS_SYNC_AUTH_FILE, "occupied"), "x");
 
-    expect(writeHostsSyncToken(dir, replacementToken)).toBe(false);
-    expect(readHostsSyncToken(dir)).toBe(activeToken);
+    expect(writeHostsSyncToken(dir, "b".repeat(64))).toBe(false);
+    expect(fs.readdirSync(dir)).toEqual([HOSTS_SYNC_AUTH_FILE]);
+    expect(readHostsSyncToken(dir)).toBeNull();
   });
 
   it("creates a challenge-bound proof of authorization", () => {

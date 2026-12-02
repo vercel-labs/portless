@@ -1,5 +1,4 @@
 import { randomBytes, X509Certificate } from "node:crypto";
-import * as fs from "node:fs";
 import * as http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as path from "node:path";
@@ -8,6 +7,7 @@ import colors, { stdoutColor } from "./colors.js";
 import { getLocalNetworkIp } from "./lan-ip.js";
 import { getMdnsDaemonProblem } from "./mdns.js";
 import { renderBrandedPage } from "./pages.js";
+import { withTrustedStateDir } from "./state-dir.js";
 import { escapeHtml } from "./utils.js";
 
 export { getLocalNetworkIp } from "./lan-ip.js";
@@ -46,7 +46,10 @@ const FILES = {
 } as const;
 
 export function readDeviceCA(stateDir: string): DeviceCA {
-  const raw = fs.readFileSync(path.join(stateDir, "ca.pem"), "utf-8");
+  const raw = withTrustedStateDir(stateDir, (handle) => handle.readFile("ca.pem"));
+  if (raw === null) {
+    throw new Error(`CA certificate not found: ${path.join(stateDir, "ca.pem")}`);
+  }
   const cert = new X509Certificate(raw);
   const name = /CN=([^,\n]+)/.exec(cert.subject)?.[1] ?? "portless Local CA";
   return { name, pem: cert.toString(), der: cert.raw, fingerprint: cert.fingerprint256 };

@@ -2,6 +2,17 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    lstatSync: vi.fn(actual.lstatSync),
+    fstatSync: vi.fn(actual.fstatSync),
+  };
+});
+
+const actualFs = await vi.importActual<typeof import("node:fs")>("node:fs");
 import * as crypto from "node:crypto";
 import * as tls from "node:tls";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -2208,7 +2219,23 @@ describe("Linux CA trust", () => {
       vi.stubEnv("SUDO_USER", "");
       vi.stubEnv("SUDO_UID", "");
       vi.stubEnv("SUDO_GID", "");
+      const realUid = process.getuid?.();
+      const remapUid = (stat: fs.Stats): fs.Stats =>
+        realUid !== undefined && stat.uid === realUid
+          ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: 0 })
+          : stat;
       const getuidSpy = vi.spyOn(process, "getuid").mockReturnValue(0);
+      vi.mocked(fs.lstatSync).mockImplementation(((
+        target: fs.PathLike,
+        options?: fs.StatOptions
+      ) => {
+        const stat = actualFs.lstatSync(target, options as fs.StatOptions);
+        return stat ? remapUid(stat as fs.Stats) : stat;
+      }) as typeof fs.lstatSync);
+      vi.mocked(fs.fstatSync).mockImplementation(((fd: number, options?: fs.StatOptions) =>
+        remapUid(
+          actualFs.fstatSync(fd, options as fs.StatOptions) as fs.Stats
+        )) as typeof fs.fstatSync);
       try {
         const linux = { activeConfig: config, osRelease: "ID=ubuntu\n", envPath: fakePath() };
         const inspected = inspectTrust(tmpDir, { linux });
@@ -2216,13 +2243,16 @@ describe("Linux CA trust", () => {
         expect(inspected.hint).toMatch(/as root/);
 
         const ensured = ensureTrust(tmpDir, { linux });
-        expect(ensured.state).toBe("unavailable");
+        expect(ensured.stores).toEqual({ system: "trusted", browser: "unavailable" });
+        expect(ensured.hint).toMatch(/as root/);
 
         const removed = untrustCA(tmpDir);
         expect(removed.removed).toBe(false);
         expect(removed.error).toMatch(/as root/);
         expect(fs.existsSync(sentinel)).toBe(false);
       } finally {
+        vi.mocked(fs.lstatSync).mockImplementation(actualFs.lstatSync);
+        vi.mocked(fs.fstatSync).mockImplementation(actualFs.fstatSync);
         getuidSpy.mockRestore();
       }
     }

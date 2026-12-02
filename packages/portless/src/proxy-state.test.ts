@@ -3,12 +3,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_TLD, PORT_FILE, ProxyState, readProxyStateFile } from "./proxy-state.js";
-import { fixOwnership } from "./utils.js";
-
-vi.mock("./utils.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./utils.js")>();
-  return { ...actual, fixOwnership: vi.fn(actual.fixOwnership) };
-});
 
 describe("ProxyState", () => {
   let dir: string;
@@ -17,42 +11,45 @@ describe("ProxyState", () => {
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-proxy-state-"));
     state = new ProxyState(dir);
-    vi.mocked(fixOwnership).mockClear();
   });
 
   afterEach(() => {
+    fs.chmodSync(dir, 0o700);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("hands all published state files back to the invoking user", () => {
-    state.publishListener(1234, 443, "start-time");
-    state.publish({
-      tls: true,
-      customCert: true,
-      unprivileged: true,
-      lanIp: "192.168.1.42",
-      tlds: ["localhost", "test"],
-    });
-    const paths = vi.mocked(fixOwnership).mock.calls.flat();
-    for (const name of [
-      "proxy.pid",
-      "proxy.port",
-      "proxy.tls",
-      "proxy.custom-cert",
-      "proxy.unprivileged",
-      "proxy.lan",
-      "proxy.tld",
-      "proxy.tlds",
-    ]) {
-      expect(
-        paths.some((file) => file.startsWith(path.join(dir, `${name}.`)) && file.endsWith(".tmp"))
-      ).toBe(true);
+  it.skipIf(process.platform === "win32")(
+    "publishes state files as regular files owned by the current user",
+    () => {
+      state.publishListener(1234, 443, "start-time");
+      state.publish({
+        tls: true,
+        customCert: true,
+        unprivileged: true,
+        lanIp: "192.168.1.42",
+        tlds: ["localhost", "test"],
+      });
+      for (const name of [
+        "proxy.pid",
+        "proxy.port",
+        "proxy.start",
+        "proxy.tls",
+        "proxy.custom-cert",
+        "proxy.unprivileged",
+        "proxy.lan",
+        "proxy.tlds",
+        "proxy.tld",
+      ]) {
+        const stat = fs.lstatSync(path.join(dir, name));
+        expect(stat.isFile()).toBe(true);
+        expect(stat.uid).toBe(process.getuid?.());
+      }
+      expect(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+      expect(fs.readFileSync(path.join(dir, "proxy.start"), "utf-8")).toBe("start-time");
+      state.reset();
+      expect(fs.existsSync(path.join(dir, "proxy.start"))).toBe(false);
     }
-    expect(paths).toContain(path.join(dir, "proxy.start.tmp"));
-    expect(fs.readFileSync(path.join(dir, "proxy.start"), "utf-8")).toBe("start-time");
-    state.reset();
-    expect(fs.existsSync(path.join(dir, "proxy.start"))).toBe(false);
-  });
+  );
 
   it("reads defaults from an empty directory", () => {
     expect(state.read()).toEqual({
@@ -183,10 +180,42 @@ describe("ProxyState", () => {
       tlds: [DEFAULT_TLD],
     });
     expect(() => readProxyStateFile(path.join(dir, "proxy.port"))).toThrow(
-      "Unsafe proxy state file"
+      "Refusing symlinked file"
     );
     expect(fs.readFileSync(target, "utf-8")).toBe("sensitive.example");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "ignores state files other users can write and refuses an untrusted directory",
+    () => {
+      state.publish({
+        tls: true,
+        customCert: false,
+        unprivileged: true,
+        lanIp: null,
+        tlds: [DEFAULT_TLD],
+      });
+      fs.writeFileSync(path.join(dir, PORT_FILE), "443");
+      fs.chmodSync(path.join(dir, PORT_FILE), 0o666);
+      expect(state.readPort()).toBeNull();
+      expect(state.readUnprivileged()).toBe(true);
+
+      fs.chmodSync(dir, 0o777);
+      expect(state.read()).toEqual({
+        port: null,
+        tls: false,
+        customCert: false,
+        unprivileged: false,
+        lanIp: null,
+        tlds: [DEFAULT_TLD],
+      });
+      expect(() => readProxyStateFile(path.join(dir, PORT_FILE))).toThrow(
+        "Cannot use state directory"
+      );
+      expect(() => state.setLanIp("10.0.0.5")).toThrow("Cannot use state directory");
+      expect(fs.readFileSync(path.join(dir, PORT_FILE), "utf-8")).toBe("443");
+    }
+  );
 
   it.skipIf(process.platform === "win32")(
     "replaces planted state symlinks without modifying their target",
@@ -238,6 +267,15 @@ describe("ProxyState", () => {
     fs.mkdirSync(path.join(dir, "proxy.lan"));
     expect(() => state.setLanIp("10.0.0.5")).toThrow();
     expect(fs.readdirSync(dir)).toEqual(["proxy.lan"]);
+  });
+
+  it("removes a state file only while its contents match", () => {
+    fs.writeFileSync(path.join(dir, PORT_FILE), "443");
+    expect(state.removeFileIfMatches(PORT_FILE, "8080")).toBe(false);
+    expect(fs.existsSync(path.join(dir, PORT_FILE))).toBe(true);
+    expect(state.removeFileIfMatches(PORT_FILE, "443")).toBe(true);
+    expect(fs.existsSync(path.join(dir, PORT_FILE))).toBe(false);
+    expect(state.removeFileIfMatches(PORT_FILE, "443")).toBe(true);
   });
 
   it("writes and clears the LAN marker", () => {

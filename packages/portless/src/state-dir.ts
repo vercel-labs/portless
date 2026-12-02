@@ -259,15 +259,34 @@ export function explainUnsafeStateDir(dir: string): string | null {
 /** Permission mode for a state directory: writable only by its owner. */
 const STATE_DIR_MODE = 0o755;
 
+/** Optional bounds applied when reading a file from a trusted state directory. */
+export type TrustedReadOptions = {
+  maxBytes?: number;
+};
+
+/** Options for opening or creating a child directory inside a trusted state directory. */
+export type OpenSubdirOptions = {
+  create?: boolean;
+  mode?: number;
+};
+
 /** A checked state directory. Use entry paths only while the handle is open. */
 export type TrustedStateDir = {
   readonly canonical: string;
+  readonly basePath: string;
   entryPath(name: string): string;
-  readFile(name: string): Buffer | null;
+  readFile(name: string, options?: TrustedReadOptions): Buffer | null;
   hasRegularFile(name: string): boolean;
   writeAtomicFile(name: string, content: string | Buffer, mode?: number): void;
+  writeFileExclusive(name: string, content: string | Buffer, mode?: number): void;
+  createFileIfMissing(name: string, content: string | Buffer, mode?: number): boolean;
+  openAppendFile(name: string, mode?: number): number;
+  renameEntry(fromName: string, toName: string): void;
   removeFile(name: string): void;
+  removeEntryRecursive(name: string): void;
   listEntries(): string[];
+  openSubdir(name: string, options?: OpenSubdirOptions): TrustedStateDir;
+  createSubdirExclusive(name: string, mode?: number): TrustedStateDir;
   close(): void;
 };
 
@@ -275,7 +294,7 @@ type OpenStateDirOptions = { followSymlinks?: boolean };
 
 type OpenedStateDir =
   | { canonical: string; basePath: string; dirFd: number | null; error: null }
-  | { error: string };
+  | { error: string; unreadable?: boolean };
 
 function assertEntryName(name: string): void {
   if (
@@ -336,6 +355,9 @@ function openStateDir(
     );
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") {
+      return { error: "permission denied", unreadable: true };
+    }
     return {
       error:
         code === "ENOTDIR" || code === "ELOOP" ? "it is not a directory" : "it cannot be resolved",
@@ -369,7 +391,14 @@ function createHandle(
 ): TrustedStateDir {
   let closed = false;
   const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-  const readFlags = fs.constants.O_RDONLY | (process.platform === "win32" ? 0 : noFollow);
+  const nonBlock = fs.constants.O_NONBLOCK ?? 0;
+  const readFlags =
+    fs.constants.O_RDONLY | (process.platform === "win32" ? 0 : noFollow | nonBlock);
+  const exclusiveWriteFlags =
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    fs.constants.O_WRONLY |
+    (process.platform === "win32" ? 0 : noFollow);
 
   function assertOpen(): void {
     if (closed) throw new Error(`State directory handle is closed: ${canonical}`);
@@ -381,10 +410,56 @@ function createHandle(
     return path.join(basePath, name);
   }
 
+  function validateFileFd(fd: number, name: string, maxBytes?: number): void {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(
+        `Refusing non-regular file in state directory: ${path.join(canonical, name)}`
+      );
+    }
+    if (owners && !owners.direct.has(stat.uid)) {
+      throw new Error(
+        `Refusing file owned by another user in state directory: ${path.join(canonical, name)}`
+      );
+    }
+    if (owners && (stat.mode & 0o022) !== 0) {
+      throw new Error(
+        `Refusing file writable by others in state directory: ${path.join(canonical, name)}`
+      );
+    }
+    if (maxBytes !== undefined && stat.size > maxBytes) {
+      throw new Error(`Refusing oversized file in state directory: ${path.join(canonical, name)}`);
+    }
+  }
+
+  function writeExclusivePath(filePath: string, content: string | Buffer, mode: number): void {
+    const fd = fs.openSync(filePath, exclusiveWriteFlags, mode);
+    try {
+      try {
+        fs.writeFileSync(fd, content);
+        if (process.platform !== "win32") fs.fchmodSync(fd, mode);
+        if (owners) fchownFd(fd, owners);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (error) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        throw error;
+      }
+      throw error;
+    }
+  }
+
   return {
     canonical,
+    get basePath() {
+      assertOpen();
+      return basePath;
+    },
     entryPath,
-    readFile(name) {
+    readFile(name, options) {
       const filePath = entryPath(name);
       let fd: number;
       try {
@@ -400,23 +475,14 @@ function createHandle(
         throw error;
       }
       try {
-        const stat = fs.fstatSync(fd);
-        if (!stat.isFile()) {
+        validateFileFd(fd, name, options?.maxBytes);
+        const content = fs.readFileSync(fd);
+        if (options?.maxBytes !== undefined && content.length > options.maxBytes) {
           throw new Error(
-            `Refusing non-regular file in state directory: ${path.join(canonical, name)}`
+            `Refusing oversized file in state directory: ${path.join(canonical, name)}`
           );
         }
-        if (owners && !owners.direct.has(stat.uid)) {
-          throw new Error(
-            `Refusing file owned by another user in state directory: ${path.join(canonical, name)}`
-          );
-        }
-        if (owners && (stat.mode & 0o022) !== 0) {
-          throw new Error(
-            `Refusing file writable by others in state directory: ${path.join(canonical, name)}`
-          );
-        }
-        return fs.readFileSync(fd);
+        return content;
       } finally {
         fs.closeSync(fd);
       }
@@ -439,19 +505,8 @@ function createHandle(
       const tempPath = entryPath(
         `.${name}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`
       );
-      const fd = fs.openSync(
-        tempPath,
-        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | noFollow,
-        mode
-      );
+      writeExclusivePath(tempPath, content, mode);
       try {
-        try {
-          fs.writeFileSync(fd, content);
-          if (process.platform !== "win32") fs.fchmodSync(fd, mode);
-          if (owners) fchownFd(fd, owners);
-        } finally {
-          fs.closeSync(fd);
-        }
         fs.renameSync(tempPath, destination);
       } catch (error) {
         try {
@@ -462,6 +517,56 @@ function createHandle(
         throw error;
       }
     },
+    writeFileExclusive(name, content, mode = 0o644) {
+      writeExclusivePath(entryPath(name), content, mode);
+    },
+    createFileIfMissing(name, content, mode = 0o644) {
+      try {
+        writeExclusivePath(entryPath(name), content, mode);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+        throw error;
+      }
+    },
+    openAppendFile(name, mode = 0o644) {
+      const filePath = entryPath(name);
+      const flags =
+        fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_APPEND |
+        (process.platform === "win32" ? 0 : noFollow);
+      let fd: number;
+      try {
+        fd = fs.openSync(filePath, flags, mode);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+          throw new Error(
+            `Refusing symlinked file in state directory: ${path.join(canonical, name)}`
+          );
+        }
+        throw error;
+      }
+      let keepOpen = false;
+      try {
+        validateFileFd(fd, name);
+        if (process.platform !== "win32") {
+          try {
+            fs.fchmodSync(fd, mode);
+          } catch {
+            void 0;
+          }
+        }
+        if (owners) fchownFd(fd, owners);
+        keepOpen = true;
+        return fd;
+      } finally {
+        if (!keepOpen) fs.closeSync(fd);
+      }
+    },
+    renameEntry(fromName, toName) {
+      fs.renameSync(entryPath(fromName), entryPath(toName));
+    },
     removeFile(name) {
       const filePath = entryPath(name);
       try {
@@ -470,9 +575,49 @@ function createHandle(
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     },
+    removeEntryRecursive(name) {
+      const target = entryPath(name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(target);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw error;
+      }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        try {
+          fs.unlinkSync(target);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        return;
+      }
+      fs.rmSync(target, { recursive: true, force: true });
+    },
     listEntries() {
       assertOpen();
       return fs.readdirSync(basePath);
+    },
+    openSubdir(name, options) {
+      const subPath = entryPath(name);
+      const subCanonical = path.join(canonical, name);
+      const mode = options?.mode ?? STATE_DIR_MODE;
+      let created = false;
+      if (options?.create) {
+        try {
+          fs.mkdirSync(subPath, { mode });
+          created = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+      }
+      return openChildDir(subPath, subCanonical, mode, created);
+    },
+    createSubdirExclusive(name, mode = 0o700) {
+      const subPath = entryPath(name);
+      const subCanonical = path.join(canonical, name);
+      fs.mkdirSync(subPath, { mode });
+      return openChildDir(subPath, subCanonical, mode, true);
     },
     close() {
       if (closed) return;
@@ -480,15 +625,121 @@ function createHandle(
       if (dirFd !== null) fs.closeSync(dirFd);
     },
   };
+
+  function openChildDir(
+    subPath: string,
+    subCanonical: string,
+    mode: number,
+    created: boolean
+  ): TrustedStateDir {
+    if (!owners) {
+      if (!fs.lstatSync(subPath).isDirectory()) {
+        throw new Error(`Refusing non-directory in state directory: ${subCanonical}`);
+      }
+      return createHandle(
+        { canonical: subCanonical, basePath: subPath, dirFd: null, error: null },
+        null
+      );
+    }
+    let subFd: number;
+    try {
+      subFd = fs.openSync(subPath, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | noFollow);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ELOOP") {
+        throw new Error(`Refusing symlinked directory in state directory: ${subCanonical}`);
+      }
+      if (code === "ENOTDIR") {
+        let isSymlink = false;
+        try {
+          isSymlink = fs.lstatSync(subPath).isSymbolicLink();
+        } catch {
+          isSymlink = false;
+        }
+        throw new Error(
+          isSymlink
+            ? `Refusing symlinked directory in state directory: ${subCanonical}`
+            : `Refusing non-directory in state directory: ${subCanonical}`
+        );
+      }
+      throw error;
+    }
+    let keepOpen = false;
+    try {
+      const subStat = fs.fstatSync(subFd);
+      if (!subStat.isDirectory()) {
+        throw new Error(`Refusing non-directory in state directory: ${subCanonical}`);
+      }
+      if (!owners.direct.has(subStat.uid)) {
+        throw new Error(
+          `Refusing subdirectory owned by another user in state directory: ${subCanonical}`
+        );
+      }
+      if ((subStat.mode & 0o022) !== 0) {
+        throw new Error(
+          `Refusing subdirectory writable by others in state directory: ${subCanonical}`
+        );
+      }
+      if (created) {
+        try {
+          fs.fchmodSync(subFd, mode);
+        } catch {
+          void 0;
+        }
+        fchownFd(subFd, owners);
+      }
+      const procPath = process.platform === "linux" ? linuxDescriptorPath(subFd, subStat) : null;
+      if (procPath === null && owners.ancestors !== owners.direct) {
+        throw new Error("cannot pin state directory descriptor via /proc/self/fd");
+      }
+      keepOpen = true;
+      return createHandle(
+        { canonical: subCanonical, basePath: procPath ?? subPath, dirFd: subFd, error: null },
+        owners
+      );
+    } finally {
+      if (!keepOpen) fs.closeSync(subFd);
+    }
+  }
+}
+
+function findUnsafeExistingAncestor(
+  missingPath: string,
+  owners: StateDirOwners
+): StateDirProblem | null {
+  let current = path.dirname(path.resolve(missingPath));
+  for (;;) {
+    try {
+      fs.lstatSync(current);
+      break;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return { reason: "unresolvable", path: current };
+      current = parent;
+    }
+  }
+  const resolved = resolveTrustedPath(current, owners);
+  if ("unsafe" in resolved) return { reason: "unsafe-link", path: resolved.unsafe };
+  if ("missing" in resolved) return { reason: "unresolvable", path: resolved.missing };
+  const unsafe = findUnsafeDirInChain(resolved.path, owners.ancestors);
+  return unsafe ? { reason: "unsafe-parent", path: unsafe } : null;
 }
 
 export function openTrustedStateDir(
   dir: string,
   options?: OpenStateDirOptions
-): { handle: TrustedStateDir; error: null } | { handle: null; error: string } {
+):
+  | { handle: TrustedStateDir; error: null }
+  | { handle: null; error: string; unreadable?: boolean } {
   const owners = stateDirOwners();
   const opened = openStateDir(dir, owners, options);
-  if (opened.error !== null) return { handle: null, error: opened.error };
+  if (opened.error !== null) {
+    return {
+      handle: null,
+      error: opened.error,
+      ...(opened.unreadable ? { unreadable: true } : {}),
+    };
+  }
   return { handle: createHandle(opened, owners), error: null };
 }
 
@@ -508,25 +759,61 @@ export function withTrustedStateDir<T>(
   }
 }
 
-/** Create a missing state directory and normalize the mode and ownership of its verified descriptor. */
-export function ensureStateDir(dir: string): string | null {
+/** Create a missing state directory, normalize its descriptor, and return the pinned handle. */
+export function ensureTrustedStateDir(
+  dir: string,
+  options?: { mode?: number }
+): { handle: TrustedStateDir; error: null } | { handle: null; error: string } {
+  const mode = options?.mode ?? STATE_DIR_MODE;
   const owners = stateDirOwners();
   const located = locateStateDir(dir, owners);
   if (located.problem?.reason === "unresolvable") {
-    fs.mkdirSync(dir, { recursive: true, mode: STATE_DIR_MODE });
+    if (owners) {
+      const ancestorProblem = findUnsafeExistingAncestor(located.problem.path, owners);
+      if (ancestorProblem) {
+        return {
+          handle: null,
+          error: describeStateDirProblem(ancestorProblem) ?? "it cannot be resolved",
+        };
+      }
+    }
+    fs.mkdirSync(dir, { recursive: true, mode });
   }
   const opened = openStateDir(dir, owners);
-  if (opened.error !== null) return opened.error;
-  const { dirFd } = opened;
-  if (dirFd === null || !owners) return null;
-  try {
-    fs.fchmodSync(dirFd, STATE_DIR_MODE);
-  } catch {
-    return null;
-  } finally {
-    fchownFd(dirFd, owners);
-    fs.closeSync(dirFd);
+  if (opened.error !== null) return { handle: null, error: opened.error };
+  if (opened.dirFd !== null && owners) {
+    try {
+      fs.fchmodSync(opened.dirFd, mode);
+    } catch {
+      void 0;
+    }
+    fchownFd(opened.dirFd, owners);
   }
+  return { handle: createHandle(opened, owners), error: null };
+}
+
+/** Ensure a state directory exists and run `fn` with its verified, pinned descriptor handle. */
+export function withEnsuredStateDir<T>(
+  dir: string,
+  fn: (handle: TrustedStateDir) => T,
+  options?: { mode?: number }
+): T {
+  const opened = ensureTrustedStateDir(dir, options);
+  if (opened.handle === null) {
+    throw new Error(`Cannot use state directory ${dir}: ${opened.error}`);
+  }
+  try {
+    return fn(opened.handle);
+  } finally {
+    opened.handle.close();
+  }
+}
+
+/** Create a missing state directory and normalize the mode and ownership of its verified descriptor. */
+export function ensureStateDir(dir: string): string | null {
+  const opened = ensureTrustedStateDir(dir);
+  if (opened.handle === null) return opened.error;
+  opened.handle.close();
   return null;
 }
 
