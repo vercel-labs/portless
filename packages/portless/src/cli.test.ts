@@ -426,11 +426,10 @@ function runGit(cwd: string, args: string[]): void {
   }
 }
 
-/** Lowest port of `count` ports that are all free right now. */
+/** Lowest port of `count` non-ephemeral ports that are all free right now. */
 async function freeConsecutiveRange(count: number): Promise<[number, number]> {
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const min = await getFreePort();
-    if (min + count - 1 > 65535) continue;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const min = 25000 + Math.floor(Math.random() * 4000);
     const servers: net.Server[] = [];
     let bound = true;
     try {
