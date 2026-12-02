@@ -690,6 +690,7 @@ type Wrapped = RunnerOptionSpec & {
 type WrapperSpec = Wrapped & {
   subcommands?: Record<string, Wrapped>;
   parsesTrailingFlags?: true;
+  builtins?: readonly string[];
 };
 
 const NPM_EXEC: Wrapped = { consumes: "unless separated", packageSpec: true };
@@ -740,6 +741,44 @@ const COMMAND_WRAPPERS = {
   },
   pnpm: {
     script: "maybe",
+    builtins: [
+      "install",
+      "i",
+      "add",
+      "remove",
+      "rm",
+      "uninstall",
+      "update",
+      "up",
+      "test",
+      "t",
+      "tst",
+      "start",
+      "pack",
+      "publish",
+      "init",
+      "create",
+      "link",
+      "unlink",
+      "prune",
+      "rebuild",
+      "store",
+      "env",
+      "config",
+      "patch",
+      "audit",
+      "outdated",
+      "why",
+      "list",
+      "ls",
+      "licenses",
+      "deploy",
+      "fetch",
+      "setup",
+      "server",
+      "doctor",
+      "self-update",
+    ],
     valueFlags: PNPM_VALUE_FLAGS,
     booleanFlags: PNPM_BOOLEAN_FLAGS,
     attachedShortValues: true,
@@ -768,6 +807,31 @@ const COMMAND_WRAPPERS = {
   },
   bun: {
     script: "maybe",
+    builtins: [
+      "test",
+      "build",
+      "install",
+      "i",
+      "add",
+      "a",
+      "remove",
+      "rm",
+      "update",
+      "link",
+      "unlink",
+      "pm",
+      "init",
+      "create",
+      "upgrade",
+      "completions",
+      "repl",
+      "patch",
+      "outdated",
+      "publish",
+      "info",
+      "audit",
+      "why",
+    ],
     valueFlags: BUN_VALUE_FLAGS,
     booleanFlags: BUN_BOOLEAN_FLAGS,
     attachedShortValues: true,
@@ -797,7 +861,36 @@ const COMMAND_WRAPPERS = {
   },
 } satisfies Record<string, WrapperSpec>;
 
+const YARN_BUILTINS = [
+  "install",
+  "add",
+  "remove",
+  "upgrade",
+  "test",
+  "start",
+  "init",
+  "create",
+  "link",
+  "unlink",
+  "pack",
+  "publish",
+  "info",
+  "why",
+  "list",
+  "audit",
+  "cache",
+  "config",
+  "global",
+  "workspaces",
+  "workspace",
+  "node",
+  "set",
+  "up",
+  "npm",
+] as const;
+
 const YARN_CLASSIC_WRAPPER = {
+  builtins: YARN_BUILTINS,
   consumes: "unless separated",
   script: "maybe",
   valueFlags: YARN_CLASSIC_VALUE_FLAGS,
@@ -815,6 +908,7 @@ const YARN_CLASSIC_WRAPPER = {
 } satisfies WrapperSpec;
 
 const YARN_BERRY_WRAPPER = {
+  builtins: YARN_BUILTINS,
   script: "maybe",
   valueFlags: ["--cwd"],
   booleanFlags: [],
@@ -831,7 +925,7 @@ const YARN_BERRY_WRAPPER = {
   },
 } satisfies WrapperSpec;
 
-type PackageRunnerSpec = WrapperSpec & { separatorRequired?: true };
+type PackageRunnerSpec = WrapperSpec & { separatorRequired?: true; subcommandRequired?: true };
 
 function yarnBinaryRunner(
   wrapper: typeof YARN_CLASSIC_WRAPPER | typeof YARN_BERRY_WRAPPER
@@ -850,6 +944,7 @@ const PACKAGE_RUNNERS: Record<string, PackageRunnerSpec> = {
   yarn: yarnBinaryRunner(YARN_CLASSIC_WRAPPER),
   pnpm: {
     ...COMMAND_WRAPPERS.pnpm,
+    subcommandRequired: true,
     subcommands: {
       exec: COMMAND_WRAPPERS.pnpm.subcommands.exec,
       dlx: COMMAND_WRAPPERS.pnpm.subcommands.dlx,
@@ -857,6 +952,7 @@ const PACKAGE_RUNNERS: Record<string, PackageRunnerSpec> = {
   },
   npm: {
     ...COMMAND_WRAPPERS.npm,
+    subcommandRequired: true,
     subcommands: { exec: NPM_EXEC, x: NPM_EXEC },
     separatorRequired: true,
   },
@@ -943,6 +1039,7 @@ function parseFrameworkInvocation(
       first === "yarn" && !isYarnClassic(packageDir) ? YARN_BERRY_RUNNER : PACKAGE_RUNNERS[first];
     const options = scanRunner(commandArgs, runner);
     if (!options || options.prefix.unknownFlag) return null;
+    if (runner.subcommandRequired && options.subcommand === undefined) return null;
     if (
       canRunLocalScript(options) &&
       (options.prefix.targetsOtherPackage || options.targetsTrailingPackage)
@@ -1065,6 +1162,15 @@ function unwrapCommand(tokens: string[], packageDir: string): Unwrapped | null {
       consumed++;
     }
 
+    if (wrapped.script === "maybe" && target !== undefined && spec.builtins?.includes(target)) {
+      return {
+        command: command.slice(prefix.index),
+        consumed,
+        packageSpec: false,
+        script: undefined,
+      };
+    }
+
     packageSpec = wrapped.packageSpec === true;
     command = command.slice(prefix.index);
     inOtherDir = targetsOtherPackage;
@@ -1181,6 +1287,28 @@ function tomlKeyParts(key: string): string[] {
   );
 }
 
+function isWranglerDevPath(parts: readonly string[]): boolean {
+  return (
+    (parts.length === 1 && parts[0] === "dev") ||
+    (parts.length === 3 && parts[0] === "env" && parts[2] === "dev")
+  );
+}
+
+function inlineDevTableSetsInspectorPort(value: string): boolean {
+  if (!value.startsWith("{")) return false;
+  let depth = 0;
+  for (const match of value.matchAll(/"(?:\\.|[^"\\])*"|'[^']*'|[{},[\]]/g)) {
+    const token = match[0];
+    if (token === "{" || token === "[") depth++;
+    if (token === "}" || token === "]") depth--;
+    if (depth === 0) break;
+    if (depth !== 1 || (token !== "{" && token !== ",")) continue;
+    const key = TOML_ASSIGNMENT.exec(value.slice(match.index + 1).trimStart())?.[1];
+    if (key !== undefined && tomlKeyParts(key).join(".") === "inspector_port") return true;
+  }
+  return false;
+}
+
 function tomlSetsInspectorPort(content: string): boolean {
   const source = content.replace(
     /"""(?:\\[\s\S]|(?!""")[^\\])*(?:"""|$)|'{3}(?:(?!'{3})[\s\S])*(?:'{3}|$)|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*/g,
@@ -1196,15 +1324,13 @@ function tomlSetsInspectorPort(content: string): boolean {
       continue;
     }
     if (!section) continue;
-    const assignment = TOML_ASSIGNMENT.exec(line)?.[1];
+    const assignment = TOML_ASSIGNMENT.exec(line);
     if (!assignment) continue;
-    const key = tomlKeyParts(assignment);
-    if (section.length > 0 && key.length !== 1) continue;
-    const parts = [...section, ...key];
-    if (parts.pop() !== "inspector_port") continue;
+    const parts = [...section, ...tomlKeyParts(assignment[1])];
+    if (parts.at(-1) === "inspector_port" && isWranglerDevPath(parts.slice(0, -1))) return true;
     if (
-      (parts.length === 1 && parts[0] === "dev") ||
-      (parts.length === 3 && parts[0] === "env" && parts[2] === "dev")
+      isWranglerDevPath(parts) &&
+      inlineDevTableSetsInspectorPort(line.slice(assignment[0].length).trimStart())
     )
       return true;
   }
@@ -1409,8 +1535,13 @@ export function prepareCommandForPort(
       ...childOptions(argv),
     ]);
     const flags = buildFrameworkFlags(invocation, flagOptions);
-    const needsSeparator = runner === "npm" && !script.hasSeparator && runnerSeparator === -1;
-    const injected = needsSeparator && flags.length > 0 ? ["--", ...flags] : flags;
+    const innerFlags =
+      invocation?.separator && flags.length > 0 ? [invocation.separator, ...flags] : flags;
+    const needsSeparator =
+      runnerSeparator === -1 &&
+      consumesSeparator &&
+      (runner === "npm" || (insertionIndex === afterScriptStart && innerFlags[0] === "--"));
+    const injected = needsSeparator && innerFlags.length > 0 ? ["--", ...innerFlags] : innerFlags;
     args.splice(insertionIndex, 0, ...injected);
     return { args, injected };
   }
@@ -1525,6 +1656,7 @@ function* scanScript(command: string): Generator<ScriptSegment> {
   let token = "";
   let atWordStart = true;
   const documents: HereDocument[] = [];
+  let arithmeticDepth = 0;
   let quote: "'" | '"' | undefined;
 
   for (let i = 0; i < command.length; i++) {
@@ -1547,6 +1679,20 @@ function* scanScript(command: string): Generator<ScriptSegment> {
     if (ch === "'" || ch === '"') {
       quote = ch;
       atWordStart = false;
+      continue;
+    }
+
+    if (ch === "$" && command.startsWith("$((", i)) {
+      arithmeticDepth += 2;
+      token += "$((";
+      atWordStart = false;
+      i += 2;
+      continue;
+    }
+    if (arithmeticDepth > 0) {
+      if (ch === "(") arithmeticDepth++;
+      if (ch === ")") arithmeticDepth--;
+      token += ch;
       continue;
     }
 
@@ -1647,23 +1793,51 @@ const PORTLESS_VALUE_FLAGS = new Set([
   "--netbird-groups",
 ]);
 
+function skipPortlessFlagValue(
+  args: readonly string[],
+  index: number,
+  takesValue: boolean
+): number {
+  const next = args[index + 1];
+  return takesValue &&
+    optionInlineValue(args[index]) === undefined &&
+    next !== undefined &&
+    !next.startsWith("-")
+    ? index + 1
+    : index;
+}
+
+function hasLaunchHelp(args: readonly string[], start: number, isRun: boolean): boolean {
+  for (let i = start; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--" || !token.startsWith("-")) return false;
+    const option = optionName(token);
+    if (option === "--help" || option === "-h") return true;
+    i = skipPortlessFlagValue(
+      args,
+      i,
+      PORTLESS_VALUE_FLAGS.has(option) || (isRun && option === "--prefix")
+    );
+  }
+  return false;
+}
+
 function launchesPortless(args: readonly string[]): boolean {
   let explicitName = false;
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
     if (token === "--") return true;
-    if (!token.startsWith("-")) return explicitName || !PORTLESS_NON_LAUNCH_COMMANDS.has(token);
+    if (!token.startsWith("-")) {
+      if (explicitName) return true;
+      return (
+        !PORTLESS_NON_LAUNCH_COMMANDS.has(token) && !hasLaunchHelp(args, i + 1, token === "run")
+      );
+    }
     const option = optionName(token);
     if (option === "--help" || option === "-h" || option === "--version" || option === "-v")
       return false;
     if (option === "--name") explicitName = true;
-    if (
-      PORTLESS_VALUE_FLAGS.has(option) &&
-      token === option &&
-      args[i + 1] !== undefined &&
-      !args[i + 1].startsWith("-")
-    )
-      i++;
+    i = skipPortlessFlagValue(args, i, PORTLESS_VALUE_FLAGS.has(option));
   }
   return true;
 }

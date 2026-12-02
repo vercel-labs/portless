@@ -908,6 +908,13 @@ describe("prepareCommandForPort framework flags", () => {
     expect(argsFor(["pnpm", "run", "vite", "dev"])).toEqual(["pnpm", "run", "vite", "dev"]);
   });
 
+  it.each([[["pnpm", "--filter", "web", "vite", "dev"]], [["pnpm", "vite", "dev"]]])(
+    "does not inject for a pnpm invocation without exec or dlx: %j",
+    (command) => {
+      expect(argsFor(command)).toEqual(command);
+    }
+  );
+
   it("does not inject when runner has only flags and no command", () => {
     expect(argsFor(["bunx", "--bun"])).toEqual(["bunx", "--bun"]);
   });
@@ -1317,6 +1324,17 @@ describe("prepareCommandForPort package scripts", () => {
       "data",
     ]);
   });
+
+  it.each([
+    ["pnpm", ["pnpm", "run", "dev", "--", "--port", "4567", "--strictPort", "--host", "127.0.0.1"]],
+    [
+      "npm",
+      ["npm", "run", "dev", "--", "--", "--port", "4567", "--strictPort", "--host", "127.0.0.1"],
+    ],
+  ])("keeps the inner npm exec separator through %s run dev", (runner, expected) => {
+    writeScripts({ dev: "npm exec vite dev" });
+    expect(scriptArgs([runner, "run", "dev"])).toEqual(expected);
+  });
 });
 
 describe("wrangler default flags (#643)", () => {
@@ -1487,6 +1505,18 @@ describe("wrangler default flags (#643)", () => {
 
   it.each([["[dev]\ninspector_port = 9231\n"], ["[env.staging.dev]\ninspector_port = 9231\n"]])(
     "respects inspector_port in a structured dev section %j",
+    (content) => {
+      fs.writeFileSync(path.join(configDir, "wrangler.toml"), content);
+      expect(wranglerArgs(["wrangler", "dev"])).toEqual([
+        "wrangler",
+        "dev",
+        ...flagsWithoutInspector,
+      ]);
+    }
+  );
+
+  it.each([["dev = { inspector_port = 9231 }\n"], ["[env.staging]\ndev.inspector_port = 9231\n"]])(
+    "respects inspector_port in a TOML dev table %j",
     (content) => {
       fs.writeFileSync(path.join(configDir, "wrangler.toml"), content);
       expect(wranglerArgs(["wrangler", "dev"])).toEqual([
@@ -1912,6 +1942,29 @@ describe("scriptUsesPortless (#332)", () => {
   it("ignores a here-doc body", () => {
     writeScripts({ dev: "cat <<EOF\nportless\nEOF\nturbo run dev --filter web" });
     expect(scriptUsesPortless("dev", pkgDir)).toBe(false);
+  });
+
+  it("does not treat an arithmetic shift as a here-doc", () => {
+    writeScripts({ dev: "echo $((1 << 2))\nportless" });
+    expect(scriptUsesPortless("dev", pkgDir)).toBe(true);
+  });
+
+  it("prefers the built-in bun test over a test script", () => {
+    writeScripts({ dev: "bun test && bunx turbo run dev --filter web", test: "portless" });
+    expect(scriptUsesPortless("dev", pkgDir)).toBe(false);
+  });
+
+  it.each([["portless run --help && turbo run dev --filter web"], ["portless myapp --help"]])(
+    "ignores help for portless itself in %s",
+    (script) => {
+      writeScripts({ dev: script });
+      expect(scriptUsesPortless("dev", pkgDir)).toBe(false);
+    }
+  );
+
+  it("treats help after run as belonging to the child command", () => {
+    writeScripts({ dev: "portless run next --help" });
+    expect(scriptUsesPortless("dev", pkgDir)).toBe(true);
   });
 });
 

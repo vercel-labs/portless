@@ -1847,6 +1847,17 @@ function createRunReporter(options: { quiet: boolean }): RunReporter {
   };
 }
 
+function deleteEnvVar(env: NodeJS.ProcessEnv, name: string): void {
+  if (isWindows) {
+    const normalized = name.toLowerCase();
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === normalized) delete env[key];
+    }
+    return;
+  }
+  delete env[name];
+}
+
 async function runApp(
   initialStore: RouteStore,
   proxyPort: number,
@@ -2305,7 +2316,7 @@ async function runApp(
   }
 
   const childBaseEnv: NodeJS.ProcessEnv = { ...process.env };
-  if (hostBind === undefined) delete childBaseEnv[envVarNaming.hostVar];
+  if (hostBind === undefined) deleteEnvVar(childBaseEnv, envVarNaming.hostVar);
   for (const key of [
     "PORTLESS_TAILSCALE",
     "PORTLESS_TAILSCALE_PORT",
@@ -5542,7 +5553,7 @@ async function spawnProxiedApp(
       lanMode: effectiveLan,
     });
     spawnArgs = prepared.args;
-    if (hostBind === undefined) delete pkgEnv[app.envVarNaming.hostVar];
+    if (hostBind === undefined) deleteEnvVar(pkgEnv, app.envVarNaming.hostVar);
 
     const built = childEnv(
       { port: appPort, host: hostBind, url, tlds, lan: lanMode },
@@ -5968,7 +5979,14 @@ async function runWithTurbo(
             : undefined,
       }
     ).env;
-    if (hostBind === undefined) manifest[app.pkg.dir][app.envVarNaming.hostVar] = null;
+    if (hostBind === undefined) {
+      Object.defineProperty(manifest[app.pkg.dir], app.envVarNaming.hostVar, {
+        value: null,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
   }
 
   const sharedEnv = childEnv({ lan: lanMode }, { peers, caPath }).env;
