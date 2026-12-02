@@ -5989,13 +5989,15 @@ async function handleDefaultMulti(
     await trustProxyCaIfAllowed(dir, tls);
   }
 
+  const appTlds = selectAppTlds(tlds, requestedTldsFromEnv());
+
   if (turboStarter) {
     await runWithTurbo(
       wsRoot,
       dir,
       port,
       tls,
-      tlds,
+      appTlds,
       lanMode,
       scriptName,
       turboStarter,
@@ -6006,7 +6008,7 @@ async function handleDefaultMulti(
       noStdin
     );
   } else {
-    await runWithDirectSpawn(dir, port, tls, tlds, lanMode, proxiedApps, taskApps, reporter);
+    await runWithDirectSpawn(dir, port, tls, appTlds, lanMode, proxiedApps, taskApps, reporter);
   }
 }
 
@@ -6770,6 +6772,7 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
     state = { ...state, tlds: running.tlds, lanMode: running.lanMode, lanIp: running.lanIp };
   }
   const { dir, port: proxyPort, tls, tlds, lanMode } = state;
+  const appTlds = selectAppTlds(tlds, requestedTldsFromEnv());
   const store = new RouteStore(dir);
 
   const project = source.name;
@@ -6778,9 +6781,9 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
   assertUniqueProjectLabel(dir, project);
 
   const planOpts = {
-    hostnamesFor: (name: string) => buildHostnames(name, tlds),
+    hostnamesFor: (name: string) => buildHostnames(name, appTlds),
     urlFor: (hostname: string) => formatUrl(hostname, proxyPort, tls),
-    viteAllowedHosts: formatViteAllowedHosts(tlds),
+    viteAllowedHosts: formatViteAllowedHosts(appTlds),
   };
   // Plan once to learn the routed ports, then again with their fixed host ports.
   const keyOf = (service: string, target: number): string => `${service}:${target}`;

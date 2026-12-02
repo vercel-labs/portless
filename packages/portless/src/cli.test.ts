@@ -6794,6 +6794,42 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(result.stdout + result.stderr).toContain(`.local:${testPort}`);
       expect(result.stderr).not.toContain("but the running proxy uses");
     });
+
+    it("exports PORTLESS_URL and peer URLs under the served PORTLESS_TLD in workspace multi-app mode", async () => {
+      const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-ws-tld-"));
+      try {
+        fs.writeFileSync(
+          path.join(wsDir, "package.json"),
+          JSON.stringify({ name: "ws-root", private: true, workspaces: ["packages/*"] })
+        );
+        const dumpEnvScript =
+          'node -e "console.log(JSON.stringify({url:process.env.PORTLESS_URL,web:process.env.PORTLESS_URL_WEB_WS_ROOT,api:process.env.PORTLESS_URL_API_WS_ROOT}))"';
+        for (const pkg of ["web", "api"]) {
+          const pkgDir = path.join(wsDir, "packages", pkg);
+          fs.mkdirSync(pkgDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(pkgDir, "package.json"),
+            JSON.stringify({ name: pkg, scripts: { dev: dumpEnvScript } })
+          );
+        }
+
+        const start = run(["proxy", "start", "--tld", "com", "--tld", "local"], { env: env() });
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        const result = run(["--no-worktree"], {
+          cwd: wsDir,
+          env: { ...env(), PORTLESS_TLD: "local" },
+        });
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(`"url":"http://web.ws-root.local:${testPort}"`);
+        expect(result.stdout).toContain(`"api":"http://api.ws-root.local:${testPort}"`);
+        expect(result.stdout).toContain(`"url":"http://api.ws-root.local:${testPort}"`);
+        expect(result.stdout).toContain(`"web":"http://web.ws-root.local:${testPort}"`);
+      } finally {
+        fs.rmSync(wsDir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("foreign port occupant (#436)", () => {
