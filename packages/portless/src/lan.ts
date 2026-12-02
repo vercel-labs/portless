@@ -82,7 +82,7 @@ function steps(platform: DevicePlatform, name: string, base: string): string {
   if (platform === "ios") {
     return `<ol class="steps">
 <li><a class="button" href="${base}${FILES.ios}">Download the certificate</a>Tap <strong>Allow</strong>. iOS saves the certificate so you can install it from Settings.</li>
-<li>Open <strong>Settings</strong>, tap <strong>Profile Downloaded</strong>. Confirm it contains only one certificate, with no VPN or other payloads. Verify the SHA-256 fingerprint under <strong>More Details</strong> against the terminal, then tap <strong>Install</strong>.</li>
+<li>Open <strong>Settings</strong>, tap <strong>Profile Downloaded</strong>. Confirm the profile contains only one certificate, with no VPN or other payloads. Tap <strong>More Details</strong> and compare the SHA-256 fingerprint with the terminal. Stop without installing if anything else is listed, or if the fingerprint does not match or cannot be verified. Otherwise tap <strong>Install</strong>.</li>
 <li>Go to <strong>Settings &gt; General &gt; About &gt; Certificate Trust Settings</strong> and turn on <strong>${name}</strong>. Safari keeps warning until you do.</li>
 <li>Open your app at its <strong>.local</strong> address.</li>
 </ol>`;
@@ -91,13 +91,13 @@ function steps(platform: DevicePlatform, name: string, base: string): string {
     return `<ol class="steps">
 <li><a class="button" href="${base}${FILES.der}">Download the certificate</a>Android saves the file but installs a CA certificate only from Settings.</li>
 <li>Open <strong>Settings</strong> and search for <strong>CA certificate</strong>. The path differs by phone, usually under Security, then Encryption &amp; credentials.</li>
-<li>Tap <strong>Install anyway</strong> and pick <strong>${FILES.der}</strong> from Downloads. Open the installed certificate under <strong>Trusted credentials &gt; User</strong>, compare its SHA-256 fingerprint against the terminal, and remove it immediately if it does not match.</li>
-<li>Restart Chrome, then open your app at its <strong>.local</strong> address. Most apps other than browsers ignore certificates you add.</li>
+<li>Android Settings shows the certificate details only after it installs the certificate, so verify the file before installing. On a trusted computer or shell, run <code>openssl x509 -inform DER -in ${FILES.der} -noout -fingerprint -sha256</code> on a copy of the downloaded file and compare the output with the terminal. Stop without installing if the fingerprint does not match or cannot be verified. Otherwise tap <strong>Install anyway</strong> in Settings and pick <strong>${FILES.der}</strong> from Downloads. As a secondary post-install check, open it under <strong>Trusted credentials &gt; User</strong> when your device shows it there, compare its SHA-256 fingerprint with the terminal, and remove it immediately if it does not match or cannot be verified.</li>
+<li>Restart Chrome, then open your app at its <strong>.local</strong> address. Most apps other than browsers ignore user-added certificates by default.</li>
 </ol>`;
   }
   return `<ol class="steps">
 <li><a class="button" href="${base}${FILES.pem}">Download the certificate</a>A PEM file, for computers and other devices.</li>
-<li>Before trusting it, compare the certificate's SHA-256 fingerprint with the terminal. Then add it to the device's trusted root certificates. On a Mac, open it, confirm the fingerprint, and set it to <strong>Always Trust</strong> in Keychain Access.</li>
+<li>Before trusting it, compare the certificate's SHA-256 fingerprint with the terminal. For example, run <code>openssl x509 -in ${FILES.pem} -noout -fingerprint -sha256</code>, or on a Mac open it in <strong>Keychain Access</strong>, select it under <strong>Certificates</strong>, and expand <strong>Details</strong> to compare the SHA-256 fingerprint. Only then add it to the device's trusted root certificates, and on a Mac set <strong>Always Trust</strong>. If it does not match or cannot be verified, stop and delete the file. If you already imported it into Keychain Access, also remove the imported certificate there.</li>
 <li>Open your app at its <strong>.local</strong> address.</li>
 </ol>`;
 }
@@ -290,7 +290,17 @@ export async function startDeviceTrustServer(
   return { ok: true, ca, ip: boundIp, port: address.port, url, closed, stop };
 }
 
-export async function serveDeviceTrust(stateDir: string): Promise<boolean> {
+export interface ServeDeviceTrustOptions {
+  signal?: AbortSignal;
+}
+
+/**
+ * Serve the device trust page until the timeout, a SIGINT or SIGTERM, or `options.signal` aborts.
+ */
+export async function serveDeviceTrust(
+  stateDir: string,
+  options: ServeDeviceTrustOptions = {}
+): Promise<boolean> {
   const started = await startDeviceTrustServer(stateDir, {
     onServe: (file, userAgent) => {
       const agent = (userAgent ?? "unknown device").slice(0, 60).replace(/\p{Cc}/gu, " ");
@@ -312,7 +322,7 @@ export async function serveDeviceTrust(stateDir: string): Promise<boolean> {
   console.log(colors.cyan(started.url));
   console.log(`SHA-256 ${started.ca.fingerprint}`);
   console.log(
-    "Before trusting the downloaded CA, confirm the device installs only this one certificate, with no VPN or other configuration payloads on iOS. Compare this SHA-256 fingerprint against the certificate details in device settings, and do not rely on the webpage alone."
+    "Before trusting the downloaded CA, confirm the device installs only this one certificate, with no VPN or other configuration payloads on iOS. Compare this SHA-256 fingerprint with the certificate details from a trusted tool or your device settings, without relying on the webpage alone. If anything does not match or cannot be verified, stop and remove the certificate from the device."
   );
   console.log("Start the proxy in LAN mode with portless proxy start --lan.");
   console.log("Serving for ten minutes. Press Ctrl+C to stop sooner.");
@@ -323,12 +333,15 @@ export async function serveDeviceTrust(stateDir: string): Promise<boolean> {
   const timeout = setTimeout(onSignal, DEVICE_TRUST_MS);
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
+  options.signal?.addEventListener("abort", onSignal, { once: true });
+  if (options.signal?.aborted) onSignal();
   try {
     await started.closed;
   } finally {
     clearTimeout(timeout);
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
+    options.signal?.removeEventListener("abort", onSignal);
   }
   return true;
 }
