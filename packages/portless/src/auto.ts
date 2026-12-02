@@ -365,9 +365,15 @@ function readIdentityFromFilesystem(
   return null;
 }
 
+/**
+ * Resolve a directory to its canonical path.
+ *
+ * The native realpath expands Windows 8.3 short names such as `RUNNER~1`, which matters because
+ * `git rev-parse --show-toplevel` reports the long form. Elsewhere it matches the JS call.
+ */
 function realPath(dir: string): string {
   try {
-    return fs.realpathSync(dir);
+    return fs.realpathSync.native(dir);
   } catch {
     return path.resolve(dir);
   }

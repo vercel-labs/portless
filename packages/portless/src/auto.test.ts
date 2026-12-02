@@ -368,7 +368,7 @@ describe("resolveWorktreeIdentity (filesystem fallback)", () => {
   }
 
   it("labels a linked worktree by its directory across branches and detached HEAD", () => {
-    const root = fs.realpathSync(worktreeDir);
+    const root = fs.realpathSync.native(worktreeDir);
     writeHead("ref: refs/heads/feature/login\n");
     expect(resolveWorktreeIdentity(worktreeDir, directoryConfig)).toEqual({
       root,
@@ -407,7 +407,7 @@ describe("resolveWorktreeIdentity (filesystem fallback)", () => {
     fs.mkdirSync(path.join(mainDir, ".git"), { recursive: true });
     fs.writeFileSync(path.join(mainDir, ".git", "HEAD"), "ref: refs/heads/main\n");
     expect(resolveWorktreeIdentity(mainDir, directoryConfig)).toEqual({
-      root: fs.realpathSync(mainDir),
+      root: fs.realpathSync.native(mainDir),
       branch: "main",
       label: null,
     });
@@ -419,7 +419,7 @@ describe("resolveWorktreeIdentity (filesystem fallback)", () => {
     fs.mkdirSync(plainDir, { recursive: true });
     expect(resolveWorktreeIdentity(plainDir)).toBeNull();
     expect(routeOriginFromIdentity(plainDir, resolveWorktreeIdentity(plainDir))).toEqual({
-      cwd: fs.realpathSync(plainDir),
+      cwd: fs.realpathSync.native(plainDir),
     });
   });
 
@@ -587,7 +587,7 @@ describe("resolveWorktreeNaming (git CLI path)", { timeout: 15_000 }, () => {
     const wtDir = path.join(tmpDir, "Review_Login");
     runGit(repo, ["worktree", "add", wtDir, "feature-login"]);
 
-    const root = fs.realpathSync(wtDir);
+    const root = fs.realpathSync.native(wtDir);
     expect(resolveWorktreeIdentity(wtDir, directoryConfig)).toEqual({
       root,
       branch: "feature-login",
@@ -622,7 +622,7 @@ describe("resolveWorktreeNaming (git CLI path)", { timeout: 15_000 }, () => {
     const repo = path.join(tmpDir, "repo");
     initRepoWithCommit(repo);
     expect(resolveWorktreeIdentity(repo, { prefix: "directory" })).toEqual({
-      root: fs.realpathSync(repo),
+      root: fs.realpathSync.native(repo),
       branch: "main",
       label: null,
     });
@@ -637,15 +637,15 @@ describe("resolveWorktreeNaming (git CLI path)", { timeout: 15_000 }, () => {
     runGit(repo, ["worktree", "add", wtDir, "feature-login"]);
 
     expect(routeOriginFromIdentity(wtDir, resolveWorktreeIdentity(wtDir))).toEqual({
-      cwd: fs.realpathSync(wtDir),
-      worktreeRoot: fs.realpathSync(wtDir),
+      cwd: fs.realpathSync.native(wtDir),
+      worktreeRoot: fs.realpathSync.native(wtDir),
       branch: "feature-login",
     });
 
     runGit(wtDir, ["checkout", "--detach"]);
     expect(routeOriginFromIdentity(wtDir, resolveWorktreeIdentity(wtDir))).toEqual({
-      cwd: fs.realpathSync(wtDir),
-      worktreeRoot: fs.realpathSync(wtDir),
+      cwd: fs.realpathSync.native(wtDir),
+      worktreeRoot: fs.realpathSync.native(wtDir),
     });
   });
 });

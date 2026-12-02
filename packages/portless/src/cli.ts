@@ -156,6 +156,7 @@ import {
   isProxyRunning,
   isWindows,
   killTree,
+  listProcessGroupMembers,
   listenOnProxyInterface,
   prompt,
   resolveStateDir,
@@ -5631,7 +5632,8 @@ async function spawnProxiedApp(
   lanMode: boolean,
   peers: readonly PeerApp[],
   warnPeers: boolean,
-  exitCodes: Map<MultiAppEntry, number | null>
+  exitCodes: Map<MultiAppEntry, number | null>,
+  isStopping: () => boolean
 ): Promise<{
   child: ReturnType<typeof spawn>;
   displayUrl: string;
@@ -5750,7 +5752,8 @@ async function spawnProxiedApp(
         } else if (signal) {
           console.error(colors.yellow(`[${name}] killed by ${signal}`));
         }
-        if (!store || hostnames.length === 0 || appPort === undefined || signal) return;
+        if (!store || hostnames.length === 0 || appPort === undefined || signal || isStopping())
+          return;
         return transferRoutesToDaemon(
           store,
           hostnames,
@@ -6113,6 +6116,7 @@ async function handleDefaultMulti(
 }
 
 const STOP_GRACE_MS = 1_000;
+const CHILD_STOP_POLL_MS = 50;
 
 /** Remove the routes a multi-app run registered before it failed to start every app. */
 function removeRegisteredRoutes(
@@ -6127,34 +6131,56 @@ function removeRegisteredRoutes(
   }
 }
 
-/** Stop spawned app children and wait for them to exit so their ports come back. */
+/** Whether a child or anything left behind in its process group is still running. */
+function hasLiveChildTree(child: ReturnType<typeof spawn>): boolean {
+  if (child.exitCode === null && child.signalCode === null) return true;
+  if (isWindows || child.pid === undefined || child.pid <= 1) return false;
+  const members = listProcessGroupMembers(child.pid);
+  if (members !== null) return members.length > 0;
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Stop spawned app children, escalating to SIGKILL while a process group still runs. */
 async function stopSpawnedChildren(
-  children: ReturnType<typeof spawn>[],
+  children: readonly ReturnType<typeof spawn>[],
   settlements: readonly Promise<void>[]
 ): Promise<void> {
   for (const child of children) {
     killTree(child, "SIGTERM");
   }
-  const settled = Promise.allSettled(settlements);
-  if (await settlesWithin(settled, STOP_GRACE_MS)) return;
+  if (await waitForChildTreesToStop(children, settlements, STOP_GRACE_MS)) return;
   for (const child of children) {
-    if (child.exitCode === null && child.signalCode === null) {
+    if (hasLiveChildTree(child)) {
       killTree(child, "SIGKILL");
     }
   }
-  await settlesWithin(settled, STOP_GRACE_MS);
+  await waitForChildTreesToStop(children, settlements, STOP_GRACE_MS);
 }
 
-/** Resolve true when `promise` settles within `ms`. */
-function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => resolve(false), ms);
-    timer.unref();
-    void promise.then(() => {
-      clearTimeout(timer);
-      resolve(true);
-    });
+/**
+ * Resolve true once every child settled and no process group it led keeps a live
+ * member, so a wrapper that exits on SIGTERM cannot hide a running grandchild.
+ */
+async function waitForChildTreesToStop(
+  children: readonly ReturnType<typeof spawn>[],
+  settlements: readonly Promise<void>[],
+  timeoutMs: number
+): Promise<boolean> {
+  let settled = false;
+  void Promise.allSettled(settlements).then(() => {
+    settled = true;
   });
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const stopped = settled && !children.some(hasLiveChildTree);
+    if (stopped || Date.now() >= deadline) return stopped;
+    await new Promise((resolve) => setTimeout(resolve, CHILD_STOP_POLL_MS));
+  }
 }
 
 async function runWithTurbo(
@@ -6354,6 +6380,7 @@ async function runWithDirectSpawn(
   const settlements: Promise<void>[] = [];
   const peers = collectPeerApps(proxiedApps, tlds, proxyPort, tls);
   const peerWarner = proxiedApps.find((app) => !app.usesPortless);
+  let stopping = false;
 
   try {
     for (const app of proxiedApps) {
@@ -6366,7 +6393,8 @@ async function runWithDirectSpawn(
         lanMode,
         peers,
         app === peerWarner,
-        exitCodes
+        exitCodes,
+        () => stopping
       );
       children.push(child);
       settlements.push(settled);
@@ -6374,6 +6402,7 @@ async function runWithDirectSpawn(
       appUrls.push({ label: app.label, url: displayUrl });
     }
   } catch (err) {
+    stopping = true;
     await stopSpawnedChildren(children, settlements);
     removeRegisteredRoutes(routeEntries);
     throw err;
@@ -6403,13 +6432,14 @@ async function runWithDirectSpawn(
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
+    stopping = true;
 
     for (const child of children) {
       killTree(child, "SIGTERM");
     }
     setTimeout(() => {
       for (const child of children) {
-        if (child.exitCode === null && !child.killed) {
+        if (hasLiveChildTree(child)) {
           killTree(child, "SIGKILL");
         }
       }

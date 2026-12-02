@@ -8508,6 +8508,117 @@ describe("CLI", { timeout: 15_000 }, () => {
       30_000
     );
 
+    it.skipIf(process.platform === "win32")(
+      "kills a grandchild server that ignores SIGTERM when its wrapper exits during rollback",
+      async () => {
+        const [min, max] = await freeConsecutiveRange(1);
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-multi-grandchild-"));
+        const binDir = path.join(root, "bin");
+        const grandchildPidFile = path.join(root, "grandchild.pid");
+        fs.mkdirSync(binDir, { recursive: true });
+        const portIsFree = (port: number) =>
+          new Promise<boolean>((resolve) => {
+            const server = net.createServer();
+            server.once("error", () => resolve(false));
+            server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
+          });
+        const isAlive = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        try {
+          fs.writeFileSync(
+            path.join(binDir, "npm"),
+            [
+              "#!/bin/sh",
+              "trap '' TERM",
+              `(sleep 0.1; exec "${process.execPath}" server.cjs >/dev/null 2>&1) &`,
+              `while [ ! -s ${JSON.stringify(grandchildPidFile)} ]; do sleep 0.01; done`,
+              "exit 0",
+            ].join("\n") + "\n",
+            { mode: 0o755 }
+          );
+          fs.writeFileSync(
+            path.join(root, "package.json"),
+            JSON.stringify({
+              name: "grandchild-workspace",
+              private: true,
+              packageManager: "npm@10.0.0",
+              workspaces: ["packages/*"],
+            })
+          );
+          fs.writeFileSync(
+            path.join(root, "portless.json"),
+            JSON.stringify({
+              turbo: false,
+              appPortStrategy: "sequential",
+              appPortRange: [min, max],
+            })
+          );
+          const stubbornServer = [
+            'const fs = require("node:fs");',
+            'const http = require("node:http");',
+            'process.on("SIGTERM", () => {});',
+            "http",
+            '  .createServer((req, res) => res.end("ok"))',
+            '  .listen(Number(process.env.PORT), "127.0.0.1", () => {',
+            `    fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid));`,
+            "  });",
+          ].join("\n");
+          for (const name of ["api", "web"]) {
+            const dir = path.join(root, "packages", name);
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(
+              path.join(dir, "package.json"),
+              JSON.stringify({
+                name,
+                version: "0.0.0",
+                scripts: { dev: "node server.cjs" },
+                portless: { proxy: true },
+              })
+            );
+            fs.writeFileSync(path.join(dir, "server.cjs"), `${stubbornServer}\n`);
+          }
+
+          const env = appEnv({ PATH: `${binDir}:${process.env.PATH ?? ""}` });
+          const result = spawnSync(process.execPath, [CLI_PATH], {
+            encoding: "utf-8",
+            timeout: 20_000,
+            cwd: root,
+            env,
+          });
+
+          expect(result.status, result.stderr).toBe(1);
+          expect(result.stderr).toContain(`No free port found in range ${min}-${max}`);
+          const routes = JSON.parse(
+            fs.readFileSync(path.join(stateDir, "routes.json"), "utf-8")
+          ) as unknown[];
+          expect(routes).toEqual([]);
+          expect(fs.existsSync(grandchildPidFile)).toBe(true);
+          const grandchildPid = Number(fs.readFileSync(grandchildPidFile, "utf-8").trim());
+          expect(isAlive(grandchildPid)).toBe(false);
+          await expect(portIsFree(min)).resolves.toBe(true);
+        } finally {
+          if (fs.existsSync(grandchildPidFile)) {
+            const pid = Number(fs.readFileSync(grandchildPidFile, "utf-8").trim());
+            if (pid > 1 && isAlive(pid)) {
+              try {
+                process.kill(pid, "SIGKILL");
+              } catch {
+                void 0;
+              }
+            }
+          }
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      },
+      30_000
+    );
+
     it("rejects a config that sets both appPort and appPortStrategy", () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-app-port-invalid-"));
       try {

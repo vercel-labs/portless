@@ -136,6 +136,7 @@ type RouteMetadataPatch = {
 interface ConflictingOwner {
   pid: number;
   port: number;
+  tunnelPids: number[];
 }
 
 /** The owners a forced registration can reclaim from, plus the pids it already signaled. */
@@ -215,6 +216,19 @@ function isOwnerStale(route: RouteMapping): boolean {
 
 function hasTailscaleShare(route: RouteMapping): boolean {
   return route.tailscaleShare !== undefined || route.tailscaleHttpsPort !== undefined;
+}
+
+/** Every recorded public tunnel process that forwards traffic to the route's port. */
+function recordedTunnelPids(route: RouteMapping): number[] {
+  return [route.ngrokPid, route.cloudflarePid, route.netbirdPid].filter(
+    (tunnelPid): tunnelPid is number =>
+      typeof tunnelPid === "number" && Number.isInteger(tunnelPid) && tunnelPid > 0
+  );
+}
+
+/** Whether a recorded public tunnel for the route still runs and can forward to its port. */
+function hasLiveRecordedTunnel(route: RouteMapping): boolean {
+  return recordedTunnelPids(route).some((tunnelPid) => isPidAlive(tunnelPid));
 }
 
 /** What a stored route record means right now. */
@@ -587,11 +601,14 @@ export class RouteStore {
           }
           if (
             input.port === undefined &&
-            routes.some(
-              (route) =>
-                route.port === port && !isOwnerStale(route) && !preKilledPids.includes(route.pid)
-            )
+            routes.some((route) => route.port === port && !isOwnerStale(route))
           ) {
+            return { value: undefined, changed: false };
+          }
+          const reservedByTunnel =
+            input.port === undefined &&
+            routes.some((route) => route.port === port && hasLiveRecordedTunnel(route));
+          if (reservedByTunnel) {
             return { value: undefined, changed: false };
           }
           const killedPids: number[] = [];
@@ -641,9 +658,9 @@ export class RouteStore {
     }
     const reclaimed = this.reclaimFullRange(hostnames, pid, force === true, range);
     if (reclaimed.owners.length > 0) {
-      const freedPort = await this.waitForReleasedPort(reclaimed.owners.map((owner) => owner.port));
-      if (freedPort !== undefined) {
-        const result = registerPort(freedPort, { preKilledPids: reclaimed.preKilledPids });
+      const reclaimedPort = await this.waitForReclaimedPort(reclaimed.owners);
+      if (reclaimedPort !== undefined) {
+        const result = registerPort(reclaimedPort, { preKilledPids: reclaimed.preKilledPids });
         if (result) return result;
       }
     }
@@ -672,15 +689,29 @@ export class RouteStore {
         const existing = findActiveRouteEntry(routes, hostname);
         if (!existing || existing.pid === pid) continue;
         if (!force) throw new RouteConflictError(hostname, existing);
+        const portHeldElsewhere = routes.some(
+          (route) =>
+            route.port === existing.port &&
+            !isOwnerStale(route) &&
+            !hostnames.includes(route.hostname)
+        );
+        const portHasShare = routes.some(
+          (route) => route.port === existing.port && hasTailscaleShare(route)
+        );
         if (
           existing.pid !== 0 &&
           existing.port >= range[0] &&
           existing.port <= range[1] &&
           !BLOCKED_PORTS.has(existing.port) &&
-          !hasTailscaleShare(existing) &&
+          !portHeldElsewhere &&
+          !portHasShare &&
           !owners.some((owner) => owner.pid === existing.pid && owner.port === existing.port)
         ) {
-          owners.push({ pid: existing.pid, port: existing.port });
+          owners.push({
+            pid: existing.pid,
+            port: existing.port,
+            tunnelPids: recordedTunnelPids(existing),
+          });
         }
       }
       const preKilledPids: number[] = [];
@@ -696,14 +727,21 @@ export class RouteStore {
     });
   }
 
-  /** Poll until a signaled owner releases one of its ports, or the budget runs out. */
-  private async waitForReleasedPort(ports: readonly number[]): Promise<number | undefined> {
+  /**
+   * Poll until a signaled owner has fully exited together with every recorded
+   * tunnel, and its port is free again. Returns the first reclaimed port.
+   */
+  private async waitForReclaimedPort(
+    owners: readonly ConflictingOwner[]
+  ): Promise<number | undefined> {
     const deadline = Date.now() + PORT_RELEASE_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      for (const port of ports) {
-        if (await isPortFree(port)) return port;
-        if (Date.now() >= deadline) return undefined;
+      for (const owner of owners) {
+        if (isPidAlive(owner.pid)) continue;
+        if (owner.tunnelPids.some((tunnelPid) => isPidAlive(tunnelPid))) continue;
+        if (await isPortFree(owner.port)) return owner.port;
       }
+      if (Date.now() >= deadline) return undefined;
       await new Promise((resolve) => setTimeout(resolve, PORT_RELEASE_POLL_MS));
     }
     return undefined;

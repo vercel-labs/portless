@@ -338,6 +338,21 @@ function findRoute(routes: RouteInfo[], host: string, strict?: boolean): RouteIn
 }
 
 /**
+ * Copy of a route that is safe to send to clients: public fields only, so page context and the
+ * dashboard JSON never expose local checkout paths, the git branch, or internal route state.
+ */
+function toPublicRoute(route: RouteInfo): RouteInfo {
+  return {
+    hostname: route.hostname,
+    port: route.port,
+    ...(route.upstream !== undefined ? { upstream: route.upstream } : {}),
+    ...(route.tailscaleUrl !== undefined ? { tailscaleUrl: route.tailscaleUrl } : {}),
+    ...(route.registeredAt !== undefined ? { registeredAt: route.registeredAt } : {}),
+    ...(route.pid !== undefined ? { pid: route.pid } : {}),
+  };
+}
+
+/**
  * Send a portless-generated error as the HTML page when the client accepts text/html, otherwise as a small JSON body.
  * `renderHtml` is only called for HTML clients, so JSON clients never pay for building the page.
  */
@@ -468,7 +483,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     ): ProxyPageContext => ({
       host,
       path: req.url || "/",
-      routes,
+      routes: routes.map(toPublicRoute),
       proxyPort,
       tls: reqTls,
       tlds: normalizedTlds,
@@ -514,7 +529,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           res.end(
             JSON.stringify({
               proxy: { port: proxyPort, tls: reqTls, tlds: normalizedTlds },
-              routes,
+              routes: routes.map(toPublicRoute),
             })
           );
         } else {

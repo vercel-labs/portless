@@ -1942,8 +1942,12 @@ describe("RouteStore", () => {
     }
 
     async function spawnListener(
-      listenPort: number
+      listenPort: number,
+      options: { drainOnTerm?: boolean } = {}
     ): Promise<{ pid: number; stop: () => Promise<void> }> {
+      const signalScript = options.drainOnTerm
+        ? ['process.on("SIGTERM", () => server.close());', "setInterval(() => {}, 1000);"]
+        : ['process.on("SIGTERM", () => server.close(() => process.exit(0)));'];
       const child = spawn(
         process.execPath,
         [
@@ -1951,7 +1955,7 @@ describe("RouteStore", () => {
           [
             'const net = require("node:net");',
             "const server = net.createServer();",
-            'process.on("SIGTERM", () => server.close(() => process.exit(0)));',
+            ...signalScript,
             `server.listen(${listenPort}, "127.0.0.1", () => process.stdout.write("ready"));`,
           ].join("\n"),
         ],
@@ -1961,6 +1965,24 @@ describe("RouteStore", () => {
         child.once("error", reject);
         child.once("exit", (code) => reject(new Error(`listener exited with code ${code}`)));
         child.stdout!.once("data", () => resolve());
+      });
+      return {
+        pid: child.pid!,
+        stop: async () => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          child.kill(options.drainOnTerm ? "SIGKILL" : "SIGTERM");
+          await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+        },
+      };
+    }
+
+    async function spawnTunnel(): Promise<{ pid: number; stop: () => Promise<void> }> {
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+        stdio: "ignore",
+      });
+      await new Promise<void>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("spawn", () => resolve());
       });
       return {
         pid: child.pid!,
@@ -2011,6 +2033,62 @@ describe("RouteStore", () => {
         await new Promise((resolve) => setTimeout(resolve, 200));
         expect(isAlive(owner.pid)).toBe(false);
       } finally {
+        await owner.stop();
+      }
+    });
+
+    it("does not reuse a port while the signaled owner drains", async () => {
+      const owner = await spawnListener(42762, { drainOnTerm: true });
+      try {
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42762 });
+        await expect(
+          store.register({
+            hostnames: ["app.localhost"],
+            pid: process.pid,
+            strategy: "sequential",
+            range: [42762, 42762],
+            force: true,
+          })
+        ).rejects.toThrow("No free port found in range 42762-42762");
+        expect(isAlive(owner.pid)).toBe(true);
+        expect(store.loadRoutes({ includeStale: true })).toEqual([
+          expect.objectContaining({ hostname: "app.localhost", port: 42762, pid: owner.pid }),
+        ]);
+      } finally {
+        await owner.stop();
+      }
+    });
+
+    it("waits for a recorded tunnel to exit before reusing the port", async () => {
+      const owner = await spawnListener(42763);
+      const tunnel = await spawnTunnel();
+      try {
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42763 });
+        store.updateRoute("app.localhost", { ngrokPid: tunnel.pid });
+        await expect(
+          store.register({
+            hostnames: ["app.localhost"],
+            pid: process.pid,
+            strategy: "sequential",
+            range: [42763, 42763],
+            force: true,
+          })
+        ).rejects.toThrow("No free port found in range 42763-42763");
+        expect(isAlive(tunnel.pid)).toBe(true);
+        expect(isAlive(owner.pid)).toBe(false);
+        await tunnel.stop();
+        const taken = await store.register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          strategy: "sequential",
+          range: [42763, 42763],
+        });
+        expect(taken.port).toBe(42763);
+        expect(store.loadRoutes()).toEqual([
+          expect.objectContaining({ hostname: "app.localhost", port: 42763, pid: process.pid }),
+        ]);
+      } finally {
+        await tunnel.stop();
         await owner.stop();
       }
     });
