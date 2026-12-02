@@ -82,7 +82,7 @@ function steps(platform: DevicePlatform, name: string, base: string): string {
   if (platform === "ios") {
     return `<ol class="steps">
 <li><a class="button" href="${base}${FILES.ios}">Download the certificate</a>Tap <strong>Allow</strong>. iOS saves the certificate so you can install it from Settings.</li>
-<li>Open <strong>Settings</strong>, tap <strong>Profile Downloaded</strong>, verify the SHA-256 fingerprint under <strong>More Details</strong> against the terminal, then tap <strong>Install</strong>.</li>
+<li>Open <strong>Settings</strong>, tap <strong>Profile Downloaded</strong>. Confirm it contains only one certificate, with no VPN or other payloads. Verify the SHA-256 fingerprint under <strong>More Details</strong> against the terminal, then tap <strong>Install</strong>.</li>
 <li>Go to <strong>Settings &gt; General &gt; About &gt; Certificate Trust Settings</strong> and turn on <strong>${name}</strong>. Safari keeps warning until you do.</li>
 <li>Open your app at its <strong>.local</strong> address.</li>
 </ol>`;
@@ -91,13 +91,13 @@ function steps(platform: DevicePlatform, name: string, base: string): string {
     return `<ol class="steps">
 <li><a class="button" href="${base}${FILES.der}">Download the certificate</a>Android saves the file but installs a CA certificate only from Settings.</li>
 <li>Open <strong>Settings</strong> and search for <strong>CA certificate</strong>. The path differs by phone, usually under Security, then Encryption &amp; credentials.</li>
-<li>Tap <strong>Install anyway</strong> and pick <strong>${FILES.der}</strong> from Downloads.</li>
+<li>Tap <strong>Install anyway</strong> and pick <strong>${FILES.der}</strong> from Downloads. Open the installed certificate under <strong>Trusted credentials &gt; User</strong>, compare its SHA-256 fingerprint against the terminal, and remove it immediately if it does not match.</li>
 <li>Restart Chrome, then open your app at its <strong>.local</strong> address. Most apps other than browsers ignore certificates you add.</li>
 </ol>`;
   }
   return `<ol class="steps">
 <li><a class="button" href="${base}${FILES.pem}">Download the certificate</a>A PEM file, for computers and other devices.</li>
-<li>Add it to the device's trusted root certificates. On a Mac, open it and set it to <strong>Always Trust</strong> in Keychain Access.</li>
+<li>Before trusting it, compare the certificate's SHA-256 fingerprint with the terminal. Then add it to the device's trusted root certificates. On a Mac, open it, confirm the fingerprint, and set it to <strong>Always Trust</strong> in Keychain Access.</li>
 <li>Open your app at its <strong>.local</strong> address.</li>
 </ol>`;
 }
@@ -312,7 +312,7 @@ export async function serveDeviceTrust(stateDir: string): Promise<boolean> {
   console.log(colors.cyan(started.url));
   console.log(`SHA-256 ${started.ca.fingerprint}`);
   console.log(
-    "Before trusting the downloaded CA, compare this SHA-256 fingerprint against the certificate details in device settings (do not rely on the webpage alone)."
+    "Before trusting the downloaded CA, confirm the device installs only this one certificate, with no VPN or other configuration payloads on iOS. Compare this SHA-256 fingerprint against the certificate details in device settings, and do not rely on the webpage alone."
   );
   console.log("Start the proxy in LAN mode with portless proxy start --lan.");
   console.log("Serving for ten minutes. Press Ctrl+C to stop sooner.");

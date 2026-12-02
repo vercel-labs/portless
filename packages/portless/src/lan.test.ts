@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -12,9 +12,15 @@ import {
   detectDevicePlatform,
   readDeviceCA,
   renderTerminalQr,
+  serveDeviceTrust,
   startDeviceTrustServer,
   type DeviceCA,
 } from "./lan.js";
+
+vi.mock("./lan-ip.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./lan-ip.js")>();
+  return { ...actual, getLocalNetworkIp: vi.fn(async () => "127.0.0.1") };
+});
 
 const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15";
 const ANDROID = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/131.0 Mobile";
@@ -204,6 +210,52 @@ describe("createDeviceTrustHandler", () => {
       ["", IPHONE],
       ["portless-ca.crt", ANDROID],
     ]);
+  });
+});
+
+describe("device trust verification guidance", () => {
+  it.each([
+    ["an iPhone", IPHONE],
+    ["an Android phone", ANDROID],
+    ["a Mac", MAC],
+  ])("tells %s to compare the SHA-256 fingerprint before trusting", async (_device, userAgent) => {
+    const page = await (
+      await fetch(`${origin}/${TOKEN}/`, { headers: { "user-agent": userAgent } })
+    ).text();
+    expect(page).toContain("SHA-256 fingerprint");
+    expect(page).toContain("the terminal");
+  });
+
+  it("tells iPhone users to confirm a single certificate with no extra payloads", async () => {
+    const page = await (
+      await fetch(`${origin}/${TOKEN}/`, { headers: { "user-agent": IPHONE } })
+    ).text();
+    expect(page).toContain("contains only one certificate, with no VPN or other payloads");
+  });
+
+  it("prints the fingerprint and warns before trusting when serving the device page", async () => {
+    const logs: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    });
+    try {
+      const done = serveDeviceTrust(stateDir);
+      await vi.waitFor(() => {
+        expect(logs.some((line) => line.startsWith("Serving for ten minutes"))).toBe(true);
+      });
+      process.emit("SIGINT");
+      await expect(done).resolves.toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+    const output = logs.join("\n");
+    expect(output).toContain(`SHA-256 ${ca.fingerprint}`);
+    expect(output).toContain(
+      "confirm the device installs only this one certificate, with no VPN or other configuration payloads on iOS"
+    );
+    expect(output).toContain(
+      "Compare this SHA-256 fingerprint against the certificate details in device settings, and do not rely on the webpage alone."
+    );
   });
 });
 
