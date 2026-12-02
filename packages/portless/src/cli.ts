@@ -66,6 +66,7 @@ import {
 import {
   ensureStateDir,
   explainUnsafeStateDir,
+  fixOwnership,
   isCleanableStateDir,
   formatUptime,
   formatUrl,
@@ -174,18 +175,11 @@ import {
   ProxyState,
   DEFAULT_TLD,
   PID_FILE,
-  PORT_FILE,
   START_FILE,
-  isMissingDir,
   parseTldList,
   readProxyStateFile,
 } from "./proxy-state.js";
-import {
-  openTrustedStateDir,
-  withEnsuredStateDir,
-  withTrustedStateDir,
-  type TrustedStateDir,
-} from "./state-dir.js";
+import { openTrustedStateDir } from "./state-dir.js";
 import {
   attemptCATrustRemovalForCleanup,
   collectStateDirsForCleanupWithFailures,
@@ -1220,7 +1214,16 @@ function startProxyServer(
     if (lanMonitor) lanMonitor.stop();
     const stopMdns = reconcileMdns(null, [], proxyPort);
     closeAuxiliaryServers();
-    state.removeFiles(PID_FILE, PORT_FILE);
+    try {
+      fs.unlinkSync(store.pidPath);
+    } catch {
+      // PID file may already be removed; non-fatal
+    }
+    try {
+      fs.unlinkSync(store.portFilePath);
+    } catch {
+      // Port file may already be removed; non-fatal
+    }
     state.reset();
     removeHostsSyncToken(store.dir);
     if (autoSyncHosts) {
@@ -1263,6 +1266,19 @@ function sudoStopOrHint(port: number): boolean {
 /** Read a state file, returning null only when it does not exist. */
 function readStateFile(file: string): string | null {
   return readProxyStateFile(file);
+}
+
+/** Remove a state file only while its contents still match the expected value. */
+function removeStateFileIfMatches(file: string, expected: string): boolean {
+  const current = readStateFile(file);
+  if (current === null) return true;
+  if (current !== expected) return false;
+  try {
+    fs.unlinkSync(file);
+  } catch (err: unknown) {
+    if (!isErrnoException(err) || err.code !== "ENOENT") throw err;
+  }
+  return true;
 }
 
 /** The kernel's state letters for a live PID, or null when they cannot be read. */
@@ -1311,12 +1327,10 @@ type ProxyIdentity = "proxy" | "recycled" | "unknown";
 async function identifyRecordedProxy(
   pid: number,
   proxyPort: number,
-  recordedStartTime: string | null = null
+  recorded: string | null
 ): Promise<ProxyIdentity> {
   const live = getProcessStartTime(pid);
-  if (recordedStartTime !== null && live !== null) {
-    return recordedStartTime === live ? "proxy" : "recycled";
-  }
+  if (recorded !== null && live !== null) return recorded === live ? "proxy" : "recycled";
   const holders = findPidsOnPort(proxyPort);
   if (holders.includes(pid)) return "proxy";
   if (holders.length > 0) return "recycled";
@@ -1326,8 +1340,7 @@ async function identifyRecordedProxy(
 
 /** Clear the port file and runtime markers once the proxy process is gone. */
 async function clearProxyStateAfterStop(store: RouteStore, proxyPort: number): Promise<boolean> {
-  const state = new ProxyState(store.dir);
-  if (!state.removeFileIfMatches(PORT_FILE, String(proxyPort))) {
+  if (!removeStateFileIfMatches(store.portFilePath, String(proxyPort))) {
     console.error(
       colors.red(`Port file changed to ${readStateFile(store.portFilePath)}; leaving it in place.`)
     );
@@ -1337,7 +1350,7 @@ async function clearProxyStateAfterStop(store: RouteStore, proxyPort: number): P
     console.error(colors.red(`Proxy restarted on port ${proxyPort}; leaving its state in place.`));
     return false;
   }
-  state.reset();
+  new ProxyState(store.dir).reset();
   return true;
 }
 
@@ -1363,37 +1376,7 @@ type RecordedProxy =
   | { state: "running" | "recycled" | "mismatched"; pid: number }
   | { state: "unverified"; pid: number; identity: Exclude<ProxyIdentity, "recycled"> };
 
-/** The PID and start-time files of a state directory, read through one pinned handle. */
-type RecordedFiles =
-  | { state: "missing" }
-  | { state: "untrusted"; reason: string }
-  | { state: "read"; pid: string | null; startTime: string | null };
-
-const RECORDED_FILE_MAX_BYTES = 64 * 1024;
-
-function readRecordedText(handle: TrustedStateDir, name: string): string | null {
-  const content = handle.readFile(name, { maxBytes: RECORDED_FILE_MAX_BYTES });
-  return content === null ? null : content.toString("utf-8").trim();
-}
-
-function readRecordedFiles(dir: string): RecordedFiles {
-  if (isMissingDir(dir)) return { state: "missing" };
-  const opened = openTrustedStateDir(dir);
-  if (opened.handle === null) {
-    return opened.unreadable ? { state: "missing" } : { state: "untrusted", reason: opened.error };
-  }
-  try {
-    return {
-      state: "read",
-      pid: readRecordedText(opened.handle, PID_FILE),
-      startTime: readRecordedText(opened.handle, START_FILE),
-    };
-  } catch (err: unknown) {
-    return { state: "untrusted", reason: err instanceof Error ? err.message : String(err) };
-  } finally {
-    opened.handle.close();
-  }
-}
+const RECORDED_STATE_MAX_BYTES = 64 * 1024;
 
 /**
  * Decide what to do about the recorded proxy. A PID is signaled only when the
@@ -1401,21 +1384,63 @@ function readRecordedFiles(dir: string): RecordedFiles {
  * different process from the one holding the proxy port.
  */
 async function readRecordedProxy(store: RouteStore, proxyPort: number): Promise<RecordedProxy> {
-  const recorded = readRecordedFiles(store.dir);
-  if (recorded.state === "untrusted") return { state: "untrusted", reason: recorded.reason };
-  if (recorded.state === "missing" || recorded.pid === null) {
+  let pid: number | null = null;
+  let recordedStartTime: string | null = null;
+
+  const opened = openTrustedStateDir(store.dir);
+  if (opened.status === "untrusted") return { state: "untrusted", reason: opened.error };
+  if (opened.status === "ok") {
+    const { handle } = opened;
+    try {
+      let pidBuf: Buffer | null;
+      try {
+        pidBuf = handle.readFile(PID_FILE, RECORDED_STATE_MAX_BYTES);
+      } catch (err: unknown) {
+        if (isErrnoException(err) && (err.code === "EACCES" || err.code === "EPERM")) {
+          return { state: "forbidden" };
+        }
+        return {
+          state: "untrusted",
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+      if (pidBuf !== null) {
+        const pidText = pidBuf.toString("utf-8").trim();
+        if (!/^\d+$/.test(pidText)) return { state: "corrupt" };
+        const parsedPid = Number(pidText);
+        if (!Number.isSafeInteger(parsedPid) || parsedPid <= 0 || parsedPid > 2147483647) {
+          return { state: "corrupt" };
+        }
+        try {
+          process.kill(parsedPid, 0);
+        } catch (err: unknown) {
+          return { state: isErrnoException(err) && err.code === "EPERM" ? "forbidden" : "dead" };
+        }
+        pid = parsedPid;
+        try {
+          const startBuf = handle.readFile(START_FILE, RECORDED_STATE_MAX_BYTES);
+          recordedStartTime = startBuf === null ? null : startBuf.toString("utf-8").trim() || null;
+        } catch (err: unknown) {
+          if (isErrnoException(err) && (err.code === "EACCES" || err.code === "EPERM")) {
+            return { state: "forbidden" };
+          }
+          return {
+            state: "untrusted",
+            reason: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+    } finally {
+      handle.close();
+    }
+  }
+
+  if (pid === null) {
     if (!(await isProxyRunning(proxyPort))) return { state: "stopped" };
     return { state: "unrecorded", pid: findPidOnPort(proxyPort) };
   }
-  const pid = parseInt(recorded.pid, 10);
-  if (isNaN(pid)) return { state: "corrupt" };
-  try {
-    process.kill(pid, 0);
-  } catch (err: unknown) {
-    return { state: isErrnoException(err) && err.code === "EPERM" ? "forbidden" : "dead" };
-  }
   const answering = await isProxyRunning(proxyPort);
-  const identity = await identifyRecordedProxy(pid, proxyPort, recorded.startTime);
+  const identity = await identifyRecordedProxy(pid, proxyPort, recordedStartTime);
   if (identity === "recycled") return { state: answering ? "mismatched" : "recycled", pid };
   if (answering) return { state: "running", pid };
   return { state: "unverified", pid, identity };
@@ -1441,7 +1466,7 @@ async function forgetProxy(
   const unchanged =
     pid === null
       ? !fs.existsSync(store.pidPath)
-      : new ProxyState(store.dir).removeFileIfMatches(PID_FILE, String(pid));
+      : removeStateFileIfMatches(store.pidPath, String(pid));
   if (unchanged) return clearProxyStateAfterStop(store, proxyPort);
   console.error(
     colors.red(`Proxy PID file changed to ${readStateFile(store.pidPath)}; leaving it in place.`)
@@ -1479,20 +1504,17 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
           )
         );
         return false;
-      case "corrupt": {
+      case "corrupt":
         console.error(colors.red("Corrupted PID file. Removing it."));
-        const state = new ProxyState(store.dir);
-        state.removeFiles(PID_FILE);
-        state.reset();
+        fs.unlinkSync(store.pidPath);
+        new ProxyState(store.dir).reset();
         return true;
-      }
-      case "dead": {
+      case "dead":
         console.log(colors.yellow("Proxy process is no longer running. Cleaning up stale files."));
-        const state = new ProxyState(store.dir);
-        state.removeFiles(PID_FILE, PORT_FILE);
-        state.reset();
+        fs.unlinkSync(store.pidPath);
+        fs.rmSync(store.portFilePath, { force: true });
+        new ProxyState(store.dir).reset();
         return true;
-      }
       case "unrecorded": {
         console.log(colors.yellow(`PID file is missing but port ${proxyPort} is still in use.`));
         if (proxy.pid === null) {
@@ -5185,11 +5207,17 @@ async function handleProxy(args: string[]): Promise<void> {
   }
 
   // Daemon mode (default): fork and detach, logging to file
+  store.ensureDir();
   const logPath = path.join(stateDir, "proxy.log");
-  const logFd = withEnsuredStateDir(stateDir, (handle) =>
-    handle.openAppendFile("proxy.log", FILE_MODE)
-  );
+  const logFd = fs.openSync(logPath, "a");
   try {
+    try {
+      fs.chmodSync(logPath, FILE_MODE);
+    } catch {
+      // May fail if file is owned by another user; non-fatal
+    }
+    fixOwnership(logPath);
+
     const daemonArgs = [
       getEntryScript(),
       "proxy",
@@ -6467,59 +6495,13 @@ function readComposeProjectName(globals: string[], input?: string): string | und
   }
 }
 
-const COMPOSE_DIR_NAME = "compose";
-
 /** Files portless keeps per compose project: the resolved model and its fixed ports. */
 function composeStatePaths(stateDir: string, project: string): { model: string; ports: string } {
-  const dir = path.join(stateDir, COMPOSE_DIR_NAME);
+  const dir = path.join(stateDir, "compose");
   return {
     model: path.join(dir, `${project}.json`),
     ports: path.join(dir, `${project}.ports.json`),
   };
-}
-
-/** Run fn with the compose directory, or return undefined when the state dir has none yet. */
-function withComposeDir<T>(stateDir: string, fn: (compose: TrustedStateDir) => T): T | undefined {
-  if (!fs.existsSync(stateDir)) return undefined;
-  return withTrustedStateDir(stateDir, (root) => {
-    if (!root.listEntries().includes(COMPOSE_DIR_NAME)) return undefined;
-    const compose = root.openSubdir(COMPOSE_DIR_NAME);
-    try {
-      return fn(compose);
-    } finally {
-      compose.close();
-    }
-  });
-}
-
-/** Run fn with the compose directory, creating it and the state dir when missing. */
-function withEnsuredComposeDir<T>(stateDir: string, fn: (compose: TrustedStateDir) => T): T {
-  return withEnsuredStateDir(stateDir, (root) => {
-    const compose = root.openSubdir(COMPOSE_DIR_NAME, { create: true });
-    try {
-      return fn(compose);
-    } finally {
-      compose.close();
-    }
-  });
-}
-
-/** A JSON file in the compose directory, or null when it is missing or unreadable. */
-function readComposeJson<T>(compose: TrustedStateDir, name: string): T | null {
-  try {
-    const raw = compose.readFile(name);
-    return raw === null ? null : (JSON.parse(raw.toString("utf8")) as T);
-  } catch {
-    return null;
-  }
-}
-
-function removeComposeState(stateDir: string, project: string): void {
-  const files = composeStatePaths(stateDir, project);
-  withComposeDir(stateDir, (compose) => {
-    compose.removeFile(path.basename(files.model));
-    compose.removeFile(path.basename(files.ports));
-  });
 }
 
 async function composeDown(args: string[], globals: string[], input?: string): Promise<never> {
@@ -6552,7 +6534,9 @@ async function composeDown(args: string[], globals: string[], input?: string): P
   }
   if (after.ports.size === 0) {
     // The resolved model can hold env_file values; drop it with the project.
-    removeComposeState(dir, project);
+    const files = composeStatePaths(dir, project);
+    fs.rmSync(files.model, { force: true });
+    fs.rmSync(files.ports, { force: true });
   }
   process.exit(code);
 }
@@ -6607,35 +6591,44 @@ async function handleCompose(args: string[]): Promise<void> {
 
 /** Refuse a project whose hostnames would collide with another project's, like fd_x and fd-x. */
 function assertUniqueProjectLabel(stateDir: string, project: string): void {
-  withComposeDir(stateDir, (compose) => {
-    for (const file of compose.listEntries()) {
-      if (!file.endsWith(".json") || file.endsWith(".ports.json")) continue;
-      // Compare the project name stored in the model, not the file name: older
-      // versions named the file after the hostname label (my-app.json for my_app).
-      const model = readComposeJson<ComposeModel>(compose, file);
-      if (model === null) continue;
-      const other = model.name;
-      if (other !== project && projectLabel(other) === projectLabel(project)) {
-        throw new Error(
-          `Projects "${other}" and "${project}" share the hostname suffix ${projectLabel(project)}. Run portless compose -p ${other} down, or rename one project.`
-        );
-      }
+  const dir = path.join(stateDir, "compose");
+  if (!fs.existsSync(dir)) return;
+  for (const file of fs.readdirSync(dir)) {
+    if (!file.endsWith(".json") || file.endsWith(".ports.json")) continue;
+    // Compare the project name stored in the model, not the file name: older
+    // versions named the file after the hostname label (my-app.json for my_app).
+    let other: string;
+    try {
+      other = (JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as ComposeModel).name;
+    } catch {
+      continue;
     }
-  });
+    if (other !== project && projectLabel(other) === projectLabel(project)) {
+      throw new Error(
+        `Projects "${other}" and "${project}" share the hostname suffix ${projectLabel(project)}. Run portless compose -p ${other} down, or rename one project.`
+      );
+    }
+  }
 }
 
 /** Ports saved by every other compose project in the state dir. */
 function reservedComposePorts(stateDir: string, project: string): Set<number> {
+  const dir = path.join(stateDir, "compose");
   const reserved = new Set<number>();
+  if (!fs.existsSync(dir)) return reserved;
   const own = path.basename(composeStatePaths(stateDir, project).ports);
-  withComposeDir(stateDir, (compose) => {
-    for (const file of compose.listEntries()) {
-      if (!file.endsWith(".ports.json") || file === own) continue;
-      const ports = readComposeJson<Record<string, number>>(compose, file);
-      if (ports === null) continue;
+  for (const file of fs.readdirSync(dir)) {
+    if (!file.endsWith(".ports.json") || file === own) continue;
+    try {
+      const ports = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as Record<
+        string,
+        number
+      >;
       for (const port of Object.values(ports)) if (typeof port === "number") reserved.add(port);
+    } catch {
+      // Unreadable file: nothing to reserve.
     }
-  });
+  }
   return reserved;
 }
 
@@ -6645,11 +6638,13 @@ async function allocateComposePorts(
   project: string,
   keys: string[]
 ): Promise<Map<string, number>> {
-  const portsName = path.basename(composeStatePaths(stateDir, project).ports);
-  const stored =
-    withComposeDir(stateDir, (compose) =>
-      readComposeJson<Record<string, number>>(compose, portsName)
-    ) ?? {};
+  const portsPath = composeStatePaths(stateDir, project).ports;
+  let stored: Record<string, number> = {};
+  try {
+    stored = JSON.parse(fs.readFileSync(portsPath, "utf8")) as Record<string, number>;
+  } catch {
+    // First run, or an unreadable file: allocate fresh ports.
+  }
   const ports = await allocatePorts(keys, stored, {
     min: COMPOSE_MIN_PORT,
     max: COMPOSE_MAX_PORT,
@@ -6657,10 +6652,7 @@ async function allocateComposePorts(
     reserved: reservedComposePorts(stateDir, project),
     isFree: isPortFree,
   });
-  const serialized = JSON.stringify(Object.fromEntries(ports), null, 2);
-  withEnsuredComposeDir(stateDir, (compose) =>
-    compose.writeAtomicFile(portsName, serialized, 0o600)
-  );
+  fs.writeFileSync(portsPath, JSON.stringify(Object.fromEntries(ports), null, 2), { mode: 0o600 });
   return ports;
 }
 
@@ -6684,6 +6676,8 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
   const project = source.name;
   const files = composeStatePaths(dir, project);
   store.ensureDir();
+  fs.mkdirSync(path.dirname(files.model), { recursive: true });
+  fixOwnership(path.dirname(files.model));
   assertUniqueProjectLabel(dir, project);
 
   const planOpts = {
@@ -6702,10 +6696,8 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
     portFor: (service, target) => ports.get(keyOf(service, target)),
   });
 
-  const modelJson = JSON.stringify(plan.model, null, 2);
-  withEnsuredComposeDir(dir, (compose) =>
-    compose.writeAtomicFile(path.basename(files.model), modelJson, 0o600)
-  );
+  fs.writeFileSync(files.model, JSON.stringify(plan.model, null, 2), { mode: 0o600 });
+  fixOwnership(files.model, files.ports);
 
   console.error(colors.bold(`\nportless compose ${plan.project}\n`));
   for (const k of plan.kept) {
@@ -6820,7 +6812,7 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
       continue;
     }
   }
-  withComposeDir(dir, (compose) => compose.removeFile(path.basename(files.model)));
+  fs.rmSync(files.model, { force: true });
   process.exit(code);
 }
 

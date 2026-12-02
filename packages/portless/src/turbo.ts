@@ -69,9 +69,7 @@ export class EnvPublication {
     withEnsuredStateDir(this.baseDir, (handle) => {
       for (const name of handle.listEntries()) {
         const pid = DATA_FILE_PATTERN.exec(name)?.[1];
-        if (pid && !isProcessAlive(Number(pid))) {
-          handle.removeFile(name);
-        }
+        if (pid && !isProcessAlive(Number(pid))) handle.removeFile(name);
       }
       handle.writeAtomicFile(LOADER_FILE, LOADER_SOURCE, 0o644);
       handle.writeAtomicFile(`turbo-env-${process.pid}.json`, JSON.stringify(entries), 0o644);
@@ -83,9 +81,11 @@ export class EnvPublication {
   retire(): void {
     if (this.state === "published") {
       const opened = openTrustedStateDir(this.baseDir);
-      if (opened.handle !== null) {
+      if (opened.status === "ok") {
         try {
           opened.handle.removeFile(`turbo-env-${process.pid}.json`);
+        } catch {
+          void 0;
         } finally {
           opened.handle.close();
         }

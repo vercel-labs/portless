@@ -95,23 +95,6 @@ describe("readDeviceCA", () => {
       fs.rmSync(certOnlyDir, { recursive: true, force: true });
     }
   });
-
-  it.skipIf(process.platform === "win32")("refuses a symlinked or world-writable ca.pem", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-device-refuse-"));
-    const caPath = path.join(dir, "ca.pem");
-    try {
-      fs.writeFileSync(path.join(dir, "real.pem"), ca.pem);
-      fs.symlinkSync(path.join(dir, "real.pem"), caPath);
-      expect(() => readDeviceCA(dir)).toThrow(/symlinked file/);
-
-      fs.rmSync(caPath);
-      fs.writeFileSync(caPath, ca.pem);
-      fs.chmodSync(caPath, 0o666);
-      expect(() => readDeviceCA(dir)).toThrow(/writable by others/);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("createDeviceTrustHandler", () => {

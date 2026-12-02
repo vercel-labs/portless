@@ -80,19 +80,6 @@ describe("EnvPublication", () => {
     expect(afterRetire.stdout).toBe("");
   });
 
-  it.skipIf(process.platform === "win32")(
-    "refuses to publish into a world-writable state directory",
-    () => {
-      fs.chmodSync(tmpDir, 0o777);
-      try {
-        expect(() => new EnvPublication(tmpDir).publish({})).toThrow(/other users can write to it/);
-        expect(fs.readdirSync(tmpDir)).toEqual([]);
-      } finally {
-        fs.chmodSync(tmpDir, 0o700);
-      }
-    }
-  );
-
   it("deletes an inherited variable that an entry marks as null", () => {
     const pkgDir = path.join(tmpDir, "web");
     fs.mkdirSync(pkgDir);

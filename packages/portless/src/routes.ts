@@ -1,4 +1,3 @@
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
@@ -10,7 +9,12 @@ import {
   type TailscaleShareRecord,
 } from "./tailscale.js";
 import type { RouteInfo } from "./types.js";
-import { withEnsuredStateDir, withTrustedStateDir, type TrustedStateDir } from "./state-dir.js";
+import {
+  openTrustedStateDir,
+  StateDirLockError,
+  withEnsuredStateDir,
+  type TrustedStateDir,
+} from "./state-dir.js";
 import {
   explainUnsafeStateDir,
   isErrnoException,
@@ -18,25 +22,11 @@ import {
   requireStateDir,
 } from "./utils.js";
 
-/** How long (ms) before a lock directory is considered stale and forcibly removed. */
-const STALE_LOCK_THRESHOLD_MS = 10_000;
-
-/** Total time budget (ms) for acquiring the file lock before giving up. */
-const LOCK_TIMEOUT_MS = 15_000;
-
-/** Initial delay (ms) between lock acquisition retries (doubles each attempt). */
-const LOCK_RETRY_BASE_MS = 10;
-
-/** Maximum delay (ms) between lock acquisition retries. */
-const LOCK_RETRY_CAP_MS = 100;
-
 /** File permission mode for route and state files. */
 export const FILE_MODE = 0o644;
 
 const ROUTES_FILE = "routes.json";
 const LOCK_DIR = "routes.lock";
-const LOCK_OWNER_FILE = "owner";
-const MAX_LOCK_OWNER_BYTES = 4096;
 
 const MIN_APP_PORT = 4000;
 const MAX_APP_PORT = 4999;
@@ -218,15 +208,6 @@ function findActiveRoute(routes: RouteMapping[], hostname: string): RouteMapping
 
 type RoutesSnapshot = { routes: RouteMapping[]; skipped: unknown[] };
 
-function isMissingEntry(target: string): boolean {
-  try {
-    fs.lstatSync(target);
-    return false;
-  } catch (err) {
-    return isErrnoException(err) && err.code === "ENOENT";
-  }
-}
-
 function hasSkippedRoute(skipped: readonly unknown[], hostname: string): boolean {
   return skipped.some(
     (value) =>
@@ -242,40 +223,6 @@ function isReplacedSkippedEntry(value: unknown, hostnames: readonly string[] | u
   return "hostname" in value && typeof value.hostname === "string"
     ? hostnames.includes(value.hostname)
     : false;
-}
-
-function isSameLockEntry(a: fs.Stats, b: fs.Stats): boolean {
-  return a.dev === b.dev && a.ino === b.ino;
-}
-
-/** The pid recorded in a lock's owner file, or undefined when it cannot be read safely. */
-function readLockOwnerPid(handle: TrustedStateDir): unknown {
-  try {
-    const lockDir = handle.openSubdir(LOCK_DIR);
-    try {
-      const raw = lockDir.readFile(LOCK_OWNER_FILE, { maxBytes: MAX_LOCK_OWNER_BYTES });
-      if (raw === null) return undefined;
-      const owner: unknown = JSON.parse(raw.toString("utf-8"));
-      return typeof owner === "object" && owner !== null && "pid" in owner ? owner.pid : undefined;
-    } finally {
-      lockDir.close();
-    }
-  } catch {
-    return undefined;
-  }
-}
-
-/** Whether a lock owner is gone: no valid pid recorded, or a pid that no longer exists. */
-function isReclaimableOwner(pid: unknown): boolean {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid > 2147483647) {
-    return true;
-  }
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return isErrnoException(error) && error.code === "ESRCH";
-  }
 }
 
 /**
@@ -336,11 +283,17 @@ export class RouteStore {
 
   /** Routes for the proxy to serve. Throws when the directory cannot be trusted. */
   loadTrustedRoutes(options?: { includeStale?: boolean }): RouteMapping[] {
-    if (isMissingEntry(this.dir)) return [];
-    return withTrustedStateDir(this.dir, (handle) => {
-      const { routes } = this.readRoutesFile(handle);
+    const opened = openTrustedStateDir(this.dir);
+    if (opened.status === "missing") return [];
+    if (opened.status !== "ok") {
+      throw new Error(`Cannot use state directory ${this.dir}: ${opened.error}`);
+    }
+    try {
+      const { routes } = this.readRoutesFile(opened.handle);
       return options?.includeStale ? routes : routes.filter((route) => !isStaleRoute(route));
-    });
+    } finally {
+      opened.handle.close();
+    }
   }
 
   getRoutesPath(): string {
@@ -349,8 +302,6 @@ export class RouteStore {
 
   watch(onChange: () => void): () => void {
     return withEnsuredStateDir(this.dir, (handle) => {
-      handle.createFileIfMissing(ROUTES_FILE, "[]", FILE_MODE);
-
       let debounceTimer: ReturnType<typeof setTimeout> | null = null;
       try {
         const watcher = fs.watch(handle.basePath, (_event, filename) => {
@@ -372,101 +323,6 @@ export class RouteStore {
     });
   }
 
-  // Locking
-  // ---------------------------------------------------------------------------
-
-  private static readonly sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
-
-  private syncSleep(ms: number): void {
-    Atomics.wait(RouteStore.sleepBuffer, 0, 0, ms);
-  }
-
-  private acquireLock(handle: TrustedStateDir): fs.Stats | null {
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    let delay = LOCK_RETRY_BASE_MS;
-
-    while (Date.now() < deadline) {
-      try {
-        return this.createLockDir(handle);
-      } catch (err: unknown) {
-        if (!isErrnoException(err)) return null;
-        if (err.code === "EEXIST") {
-          if (this.reclaimStaleLock(handle) !== "held") continue;
-        } else if (process.platform !== "win32" || err.code !== "EPERM") {
-          return null;
-        }
-        const jitter = Math.floor(Math.random() * delay);
-        this.syncSleep(delay + jitter);
-        delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
-      }
-    }
-    return null;
-  }
-
-  private createLockDir(handle: TrustedStateDir): fs.Stats {
-    const lockDir = handle.createSubdirExclusive(LOCK_DIR, 0o700);
-    try {
-      const lockStat = fs.lstatSync(handle.entryPath(LOCK_DIR));
-      try {
-        lockDir.writeFileExclusive(LOCK_OWNER_FILE, JSON.stringify({ pid: process.pid }), 0o600);
-      } catch (writeError) {
-        handle.removeEntryRecursive(LOCK_DIR);
-        throw writeError;
-      }
-      return lockStat;
-    } finally {
-      lockDir.close();
-    }
-  }
-
-  /**
-   * Take over a lock directory whose holder is gone. Nothing is followed: a
-   * symlink, a non-directory, or a lock that changes while it is inspected is
-   * left alone and reported as held.
-   */
-  private reclaimStaleLock(handle: TrustedStateDir): "reclaimed" | "gone" | "held" {
-    const lockPath = handle.entryPath(LOCK_DIR);
-    let before: fs.Stats;
-    try {
-      before = fs.lstatSync(lockPath);
-    } catch (err) {
-      return isErrnoException(err) && err.code === "ENOENT" ? "gone" : "held";
-    }
-    if (!before.isDirectory() || before.isSymbolicLink()) return "held";
-    if (Date.now() - before.mtimeMs <= STALE_LOCK_THRESHOLD_MS) return "held";
-
-    const pid = readLockOwnerPid(handle);
-    if (!isReclaimableOwner(pid)) return "held";
-
-    try {
-      const current = fs.lstatSync(lockPath);
-      if (!isSameLockEntry(before, current) || before.mtimeMs !== current.mtimeMs) return "held";
-      const staleName = `.${LOCK_DIR}.stale.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
-      handle.renameEntry(LOCK_DIR, staleName);
-      try {
-        handle.removeEntryRecursive(staleName);
-      } catch (err) {
-        if (!isErrnoException(err) || (err.code !== "ENOENT" && err.code !== "EBUSY")) throw err;
-      }
-      return "reclaimed";
-    } catch (err) {
-      if (isErrnoException(err) && (err.code === "ENOENT" || err.code === "EBUSY")) return "gone";
-      throw err;
-    }
-  }
-
-  private releaseLock(handle: TrustedStateDir, lockStat: fs.Stats): void {
-    try {
-      if (!isSameLockEntry(lockStat, fs.lstatSync(handle.entryPath(LOCK_DIR)))) return;
-      handle.removeEntryRecursive(LOCK_DIR);
-    } catch {
-      void 0;
-    }
-  }
-
-  // Route I/O
-  // ---------------------------------------------------------------------------
-
   /** Whether the process that owns `route` is still running. */
   isRouteOwnerAlive(route: RouteMapping): boolean {
     return !isStaleRoute(route);
@@ -482,14 +338,11 @@ export class RouteStore {
    */
   private withLock<T>(run: (handle: TrustedStateDir) => T): T {
     return withEnsuredStateDir(this.dir, (handle) => {
-      const lockStat = this.acquireLock(handle);
-      if (lockStat === null) {
-        throw new Error("Failed to acquire route lock");
-      }
       try {
-        return run(handle);
-      } finally {
-        this.releaseLock(handle, lockStat);
+        return handle.withLock(LOCK_DIR, () => run(handle));
+      } catch (err) {
+        if (err instanceof StateDirLockError) throw new Error("Failed to acquire route lock");
+        throw err;
       }
     });
   }

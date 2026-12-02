@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ensureTrustedStateDir, openTrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
+import { openTrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -33,7 +33,9 @@ function makeDir(): string {
 
 function openHandle(dir: string) {
   const opened = openTrustedStateDir(dir);
-  if (opened.handle === null) throw new Error(opened.error);
+  if (opened.status !== "ok") {
+    throw new Error(opened.status === "missing" ? "missing" : opened.error);
+  }
   return opened.handle;
 }
 
@@ -105,7 +107,7 @@ describe("openTrustedStateDir descriptor pinning", () => {
       }) as typeof fs.fstatSync);
       try {
         expect(openTrustedStateDir(dir)).toEqual({
-          handle: null,
+          status: "untrusted",
           error: "it is owned by another user",
         });
       } finally {
@@ -161,7 +163,7 @@ describe("openTrustedStateDir descriptor pinning", () => {
       }) as typeof fs.statSync);
       try {
         expect(openTrustedStateDir(dir)).toEqual({
-          handle: null,
+          status: "untrusted",
           error: "cannot pin state directory descriptor via /proc/self/fd",
         });
       } finally {
@@ -247,42 +249,334 @@ describe("TrustedStateDir entry names", () => {
 });
 
 describe("TrustedStateDir extended operations", () => {
-  it("enforces maxBytes on readFile", () => {
+  it("reports missing, unreadable, and untrusted directory states explicitly", () => {
+    const dir = makeDir();
+    const unreadable = path.join(dir, "unreadable");
+    const writable = path.join(dir, "writable");
+    fs.mkdirSync(unreadable);
+    fs.mkdirSync(writable);
+    try {
+      expect(openTrustedStateDir(path.join(dir, "absent"))).toEqual({ status: "missing" });
+      if (process.platform !== "win32") {
+        fs.chmodSync(writable, 0o777);
+        expect(openTrustedStateDir(writable)).toMatchObject({ status: "untrusted" });
+        if (process.getuid?.() !== 0) {
+          fs.chmodSync(unreadable, 0o000);
+          let stillReadable = true;
+          try {
+            fs.readdirSync(unreadable);
+          } catch {
+            stillReadable = false;
+          }
+          if (!stillReadable) {
+            expect(openTrustedStateDir(unreadable)).toEqual({
+              status: "unreadable",
+              error: "permission denied",
+            });
+          }
+        }
+      }
+    } finally {
+      if (process.platform !== "win32") {
+        fs.chmodSync(unreadable, 0o700);
+        fs.chmodSync(writable, 0o755);
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces maxBytes on readFile even if a file grows after fstat", () => {
     const dir = makeDir();
     fs.writeFileSync(path.join(dir, "small.txt"), "12345");
     const handle = openHandle(dir);
     try {
-      expect(handle.readFile("small.txt", { maxBytes: 5 })?.toString("utf-8")).toBe("12345");
-      expect(() => handle.readFile("small.txt", { maxBytes: 4 })).toThrow("oversized");
+      expect(handle.readFile("small.txt", 5)?.toString("utf-8")).toBe("12345");
+      expect(() => handle.readFile("small.txt", 4)).toThrow("oversized");
+
+      const originalFstat = actualFs.fstatSync;
+      vi.mocked(fs.fstatSync).mockImplementation(((fd: number) => {
+        const stat = originalFstat(fd);
+        return stat.isFile()
+          ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { size: 2 })
+          : stat;
+      }) as typeof fs.fstatSync);
+      expect(() => handle.readFile("small.txt", 4)).toThrow("oversized");
     } finally {
       handle.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("supports exclusive creation, rename, and symlink-safe recursive removal", () => {
+  it("writes JSON pid metadata for routes.lock and recovers a stale regular file at the lock path", () => {
+    const dir = makeDir();
+    const handle = openHandle(dir);
+    try {
+      const lockFile = path.join(dir, "routes.lock");
+      fs.writeFileSync(lockFile, "leftover");
+      const old = new Date(Date.now() - 20_000);
+      fs.utimesSync(lockFile, old, old);
+
+      let recordedOwner = "";
+      handle.withLock("routes.lock", () => {
+        recordedOwner = fs.readFileSync(path.join(lockFile, "owner"), "utf-8");
+      });
+      expect(JSON.parse(recordedOwner)).toMatchObject({
+        pid: process.pid,
+        token: expect.any(String),
+      });
+    } finally {
+      handle.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves a successor's live lock when a stalled acquirer hits EEXIST writing owner", () => {
+    const dir = makeDir();
+    const handle = openHandle(dir);
+    const lockPath = path.join(dir, "routes.lock");
+    const ownerPath = path.join(lockPath, "owner");
+    const successorOwner = JSON.stringify({ pid: process.pid, token: "successor" });
+    let planted = false;
+    let successorObservedIntact = false;
+    vi.mocked(fs.openSync).mockImplementation(((
+      target: fs.PathLike,
+      flags: string | number,
+      mode?: number
+    ) => {
+      if (
+        !planted &&
+        (path.basename(String(target)) === "owner" ||
+          path.basename(String(target)).startsWith(".owner."))
+      ) {
+        planted = true;
+        fs.writeFileSync(ownerPath, successorOwner, { mode: 0o600 });
+      }
+      return actualFs.openSync(target, flags, mode);
+    }) as typeof fs.openSync);
+    vi.mocked(fs.lstatSync).mockImplementation(((target: fs.PathLike, options?: fs.StatOptions) => {
+      if (
+        planted &&
+        !successorObservedIntact &&
+        path.basename(String(target)) === "routes.lock" &&
+        fs.existsSync(ownerPath) &&
+        fs.readFileSync(ownerPath, "utf-8") === successorOwner
+      ) {
+        successorObservedIntact = true;
+        fs.rmSync(lockPath, { recursive: true, force: true });
+      }
+      return actualFs.lstatSync(target, options as fs.StatOptions);
+    }) as typeof fs.lstatSync);
+    try {
+      const result = handle.withLock("routes.lock", () => "acquired-after-successor");
+      expect(result).toBe("acquired-after-successor");
+      expect(successorObservedIntact).toBe(true);
+    } finally {
+      handle.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves a newly published owner when an aged ownerless lock is reclaimed mid-check", () => {
+    const dir = makeDir();
+    const handle = openHandle(dir);
+    const lockPath = path.join(dir, "routes.lock");
+    const ownerPath = path.join(lockPath, "owner");
+    const publishedOwner = JSON.stringify({ pid: process.pid, token: "just-published" });
+    fs.mkdirSync(lockPath, { mode: 0o700 });
+    const old = new Date(Date.now() - 20_000);
+    fs.utimesSync(lockPath, old, old);
+
+    let publishedMidReclaim = false;
+    let sawOwnerSurviveRmdir = false;
+    const publishOnMissingOwner = (target: fs.PathLike, err: unknown) => {
+      if (
+        !publishedMidReclaim &&
+        path.basename(String(target)) === "owner" &&
+        (err as NodeJS.ErrnoException).code === "ENOENT"
+      ) {
+        publishedMidReclaim = true;
+        fs.writeFileSync(ownerPath, publishedOwner, { mode: 0o600 });
+      }
+    };
+    vi.mocked(fs.openSync).mockImplementation(((
+      target: fs.PathLike,
+      flags: string | number,
+      mode?: number
+    ) => {
+      try {
+        return actualFs.openSync(target, flags, mode);
+      } catch (err) {
+        publishOnMissingOwner(target, err);
+        throw err;
+      }
+    }) as typeof fs.openSync);
+    vi.mocked(fs.lstatSync).mockImplementation(((target: fs.PathLike, options?: fs.StatOptions) => {
+      if (
+        publishedMidReclaim &&
+        !sawOwnerSurviveRmdir &&
+        path.basename(String(target)) === "routes.lock" &&
+        fs.existsSync(ownerPath) &&
+        fs.readFileSync(ownerPath, "utf-8") === publishedOwner
+      ) {
+        sawOwnerSurviveRmdir = true;
+        fs.rmSync(lockPath, { recursive: true, force: true });
+      }
+      try {
+        return actualFs.lstatSync(target, options as fs.StatOptions);
+      } catch (err) {
+        publishOnMissingOwner(target, err);
+        throw err;
+      }
+    }) as typeof fs.lstatSync);
+    try {
+      expect(handle.withLock("routes.lock", () => "acquired-after-live-release")).toBe(
+        "acquired-after-live-release"
+      );
+      expect(publishedMidReclaim).toBe(true);
+      expect(sawOwnerSurviveRmdir).toBe(true);
+    } finally {
+      handle.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries instead of entering fn if its lock is evicted while writing owner", () => {
+    const dir = makeDir();
+    const handle = openHandle(dir);
+    const lockPath = path.join(dir, "routes.lock");
+    const ownerPath = path.join(lockPath, "owner");
+    const successorOwner = JSON.stringify({ pid: process.pid, token: "successor" });
+    let replacedOnce = false;
+    let sawSuccessorIntact = false;
+    vi.mocked(fs.openSync).mockImplementation(((
+      target: fs.PathLike,
+      flags: string | number,
+      mode?: number
+    ) => {
+      const fd = actualFs.openSync(target, flags, mode);
+      if (
+        !replacedOnce &&
+        (path.basename(String(target)) === "owner" ||
+          path.basename(String(target)).startsWith(".owner.")) &&
+        typeof flags === "number" &&
+        (flags & fs.constants.O_CREAT) !== 0
+      ) {
+        replacedOnce = true;
+        fs.rmSync(lockPath, { recursive: true, force: true });
+        fs.mkdirSync(lockPath, { mode: 0o700 });
+        fs.writeFileSync(ownerPath, successorOwner, { mode: 0o600 });
+      }
+      return fd;
+    }) as typeof fs.openSync);
+    vi.mocked(fs.lstatSync).mockImplementation(((target: fs.PathLike, options?: fs.StatOptions) => {
+      if (
+        replacedOnce &&
+        !sawSuccessorIntact &&
+        path.basename(String(target)) === "routes.lock" &&
+        fs.existsSync(ownerPath) &&
+        fs.readFileSync(ownerPath, "utf-8") === successorOwner
+      ) {
+        const stat = actualFs.lstatSync(target, options as fs.StatOptions);
+        if (stat) {
+          sawSuccessorIntact = true;
+          fs.rmSync(lockPath, { recursive: true, force: true });
+          return stat;
+        }
+      }
+      return actualFs.lstatSync(target, options as fs.StatOptions);
+    }) as typeof fs.lstatSync);
+    try {
+      let fnOwner = "";
+      handle.withLock("routes.lock", () => {
+        fnOwner = fs.readFileSync(ownerPath, "utf-8");
+      });
+      expect(sawSuccessorIntact).toBe(true);
+      expect(fnOwner).not.toBe(successorOwner);
+      expect(JSON.parse(fnOwner)).toMatchObject({ pid: process.pid });
+    } finally {
+      handle.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")(
+    "never removes a successor's live lock when stale eviction races a replacement",
+    () => {
+      const dir = makeDir();
+      const handle = openHandle(dir);
+      const lockPath = path.join(dir, "routes.lock");
+      const ownerPath = path.join(lockPath, "owner");
+      const successorOwner = JSON.stringify({ pid: process.pid, token: "live-successor" });
+      fs.mkdirSync(lockPath, { mode: 0o700 });
+      const old = new Date(Date.now() - 20_000);
+      fs.utimesSync(lockPath, old, old);
+
+      let swappedBeforeRmdir = false;
+      const origStat = actualFs.statSync;
+      vi.mocked(fs.statSync).mockImplementation(((
+        target: fs.PathLike,
+        options?: fs.StatOptions
+      ) => {
+        const result = origStat(target, options as fs.StatOptions);
+        if (!swappedBeforeRmdir && String(target).startsWith("/proc/self/fd/")) {
+          const moved = path.join(dir, "stale-moved");
+          if (fs.existsSync(lockPath) && !fs.existsSync(ownerPath)) {
+            swappedBeforeRmdir = true;
+            fs.renameSync(lockPath, moved);
+            fs.mkdirSync(lockPath, { mode: 0o700 });
+            fs.writeFileSync(ownerPath, successorOwner, { mode: 0o600 });
+            fs.rmSync(moved, { recursive: true, force: true });
+          }
+        }
+        return result;
+      }) as typeof fs.statSync);
+      let releasedSuccessor = false;
+      vi.mocked(fs.lstatSync).mockImplementation(((
+        target: fs.PathLike,
+        options?: fs.StatOptions
+      ) => {
+        if (
+          swappedBeforeRmdir &&
+          !releasedSuccessor &&
+          path.basename(String(target)) === "routes.lock" &&
+          fs.existsSync(ownerPath) &&
+          fs.readFileSync(ownerPath, "utf-8") === successorOwner
+        ) {
+          releasedSuccessor = true;
+          fs.rmSync(lockPath, { recursive: true, force: true });
+        }
+        return actualFs.lstatSync(target, options as fs.StatOptions);
+      }) as typeof fs.lstatSync);
+
+      try {
+        expect(handle.withLock("routes.lock", () => "acquired")).toBe("acquired");
+        expect(swappedBeforeRmdir).toBe(true);
+        expect(releasedSuccessor).toBe(true);
+      } finally {
+        handle.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it("supports locking, rename, and symlink-safe recursive removal", () => {
     const dir = makeDir();
     const outside = makeDir();
     fs.writeFileSync(path.join(outside, "keep.txt"), "keep");
     try {
       withEnsuredStateDir(path.join(dir, "nested"), (handle) => {
-        expect(handle.createFileIfMissing("routes.json", "[]", 0o644)).toBe(true);
-        expect(handle.createFileIfMissing("routes.json", "[1]", 0o644)).toBe(false);
-        expect(handle.readFile("routes.json")?.toString("utf-8")).toBe("[]");
-
+        handle.writeAtomicFile("routes.json", "[]", 0o644);
         handle.renameEntry("routes.json", "routes.json.bak");
         expect(handle.readFile("routes.json")).toBeNull();
         expect(handle.readFile("routes.json.bak")?.toString("utf-8")).toBe("[]");
 
-        const lock = handle.createSubdirExclusive("routes.lock", 0o700);
-        try {
-          lock.writeFileExclusive("owner", '{"pid":1}', 0o600);
-          expect(lock.readFile("owner")?.toString("utf-8")).toBe('{"pid":1}');
-        } finally {
-          lock.close();
-        }
-        handle.removeEntryRecursive("routes.lock");
-        expect(fs.existsSync(path.join(handle.canonical, "routes.lock"))).toBe(false);
+        expect(handle.hasLiveLock("routes.lock")).toBe(false);
+        const inside = handle.withLock("routes.lock", () => {
+          expect(handle.hasLiveLock("routes.lock")).toBe(true);
+          return "locked";
+        });
+        expect(inside).toBe("locked");
+        expect(handle.hasLiveLock("routes.lock")).toBe(false);
 
         if (process.platform !== "win32") {
           fs.symlinkSync(outside, path.join(handle.canonical, "outside-link"));
@@ -297,32 +591,19 @@ describe("TrustedStateDir extended operations", () => {
   });
 
   it.skipIf(process.platform === "win32")(
-    "rejects symlinked or writable append files and subdirectories",
+    "cleans up a newly created lock directory if opening it fails",
     () => {
       const dir = makeDir();
-      const outside = makeDir();
-      fs.writeFileSync(path.join(outside, "secret.log"), "secret");
-      fs.symlinkSync(path.join(outside, "secret.log"), path.join(dir, "proxy.log"));
-      fs.symlinkSync(outside, path.join(dir, "linked-sub"));
-      fs.mkdirSync(path.join(dir, "writable-sub"));
-      fs.chmodSync(path.join(dir, "writable-sub"), 0o777);
       const handle = openHandle(dir);
       try {
-        expect(() => handle.openAppendFile("proxy.log")).toThrow("Refusing symlinked file");
-        expect(() => handle.openSubdir("linked-sub")).toThrow("Refusing symlinked directory");
-        expect(() => handle.openSubdir("writable-sub")).toThrow("writable by others");
-
-        const fd = handle.openAppendFile("safe.log", 0o644);
-        try {
-          fs.writeSync(fd, "ok\n");
-        } finally {
-          fs.closeSync(fd);
-        }
-        expect(handle.readFile("safe.log")?.toString("utf-8")).toBe("ok\n");
+        vi.mocked(fs.openSync).mockImplementationOnce(() => {
+          throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+        });
+        expect(() => handle.withLock("failed.lock", () => undefined)).toThrow("EMFILE");
+        expect(fs.existsSync(path.join(dir, "failed.lock"))).toBe(false);
       } finally {
         handle.close();
         fs.rmSync(dir, { recursive: true, force: true });
-        fs.rmSync(outside, { recursive: true, force: true });
       }
     }
   );
@@ -336,9 +617,9 @@ describe("TrustedStateDir extended operations", () => {
       fs.chmodSync(shared, 0o777);
       const target = path.join(shared, "nested", "state");
       try {
-        const result = ensureTrustedStateDir(target);
-        expect(result.handle).toBeNull();
-        expect(result.error).toContain("other users can replace it");
+        expect(() => withEnsuredStateDir(target, () => undefined)).toThrow(
+          "other users can replace it"
+        );
         expect(fs.existsSync(path.join(shared, "nested"))).toBe(false);
       } finally {
         fs.chmodSync(shared, 0o755);

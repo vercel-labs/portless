@@ -853,9 +853,12 @@ describe("RouteStore", () => {
         try {
           store.ensureDir();
           seedForgedRoutes(store.getRoutesPath(), forgedPid);
+          const routesIno = fs.statSync(store.getRoutesPath()).ino;
           fstat.mockImplementation(((fd: number) => {
             const stat = realFstat(fd) as fs.Stats;
-            return stat.isFile() ? Object.assign(stat, { uid: foreignUid }) : stat;
+            return stat.isFile() && stat.ino === routesIno
+              ? Object.assign(stat, { uid: foreignUid })
+              : stat;
           }) as unknown as typeof fs.fstatSync);
           await expect(
             store.register({
@@ -1235,7 +1238,7 @@ describe("RouteStore", () => {
         let lockMode: number | undefined;
         let ownerMode: number | undefined;
         write.mockImplementation((target, data, options) => {
-          if (typeof target === "number") {
+          if (typeof target === "number" && ownerMode === undefined && fs.existsSync(ownerPath())) {
             lockMode = fs.statSync(lockPath()).mode & 0o777;
             ownerMode = fs.statSync(ownerPath()).mode & 0o777;
           }

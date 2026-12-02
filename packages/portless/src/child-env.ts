@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { openTrustedStateDir, type TrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
+import { openTrustedStateDir, type TrustedStateDir } from "./state-dir.js";
 
 export const DEFAULT_PORT_VAR = "PORT";
 export const DEFAULT_HOST_VAR = "HOST";
@@ -165,21 +165,17 @@ export function buildPeerUrlEnv(
   return env;
 }
 
-function bundleHoldsContent(handle: TrustedStateDir, filename: string, combined: string): boolean {
-  try {
-    return handle.readFile(filename)?.toString("utf-8") === combined;
-  } catch {
-    return false;
-  }
-}
-
-function writeCaBundle(
+function writeBundleInHandle(
   handle: TrustedStateDir,
   filename: string,
   combined: string,
   mode: number
 ): void {
-  if (bundleHoldsContent(handle, filename, combined)) return;
+  try {
+    if (handle.readFile(filename)?.toString("utf-8") === combined) return;
+  } catch {
+    void 0;
+  }
   handle.writeAtomicFile(filename, combined, mode);
 }
 
@@ -187,18 +183,17 @@ function writeFallbackCaBundle(filename: string, combined: string): string | und
   try {
     const uid = process.getuid?.();
     const dir = path.resolve(os.tmpdir(), `portless-ca-${uid ?? "user"}`);
-    return withEnsuredStateDir(
-      dir,
-      (handle) => {
-        const stat = fs.statSync(handle.basePath);
-        if ((uid !== undefined && stat.uid !== uid) || (stat.mode & 0o077) !== 0) {
-          return undefined;
-        }
-        writeCaBundle(handle, filename, combined, 0o600);
-        return path.join(dir, filename);
-      },
-      { mode: 0o700 }
-    );
+    fs.mkdirSync(dir, { mode: 0o700, recursive: true });
+    const opened = openTrustedStateDir(dir, { followSymlinks: false });
+    if (opened.status !== "ok") return undefined;
+    try {
+      const stat = fs.statSync(opened.handle.basePath);
+      if ((uid !== undefined && stat.uid !== uid) || (stat.mode & 0o077) !== 0) return undefined;
+      writeBundleInHandle(opened.handle, filename, combined, 0o600);
+      return path.join(dir, filename);
+    } finally {
+      opened.handle.close();
+    }
   } catch {
     return undefined;
   }
@@ -211,14 +206,12 @@ export function resolveExtraCaCerts(
   if (!caPath) return undefined;
   const absCaPath = path.resolve(caPath);
   const caDir = path.dirname(absCaPath);
-  const caFile = path.basename(absCaPath);
   const opened = openTrustedStateDir(caDir);
-  if (opened.handle === null) return undefined;
-  const { handle } = opened;
+  if (opened.status !== "ok") return undefined;
   try {
     let raw: Buffer | null;
     try {
-      raw = handle.readFile(caFile);
+      raw = opened.handle.readFile(path.basename(absCaPath));
     } catch {
       return undefined;
     }
@@ -240,13 +233,13 @@ export function resolveExtraCaCerts(
     const hash = crypto.createHash("sha256").update(combined).digest("hex").slice(0, 16);
     const filename = `${CA_BUNDLE_PREFIX}${hash}.pem`;
     try {
-      writeCaBundle(handle, filename, combined, 0o644);
+      writeBundleInHandle(opened.handle, filename, combined, 0o644);
       return path.join(caDir, filename);
     } catch {
       return writeFallbackCaBundle(filename, combined) ?? absCaPath;
     }
   } finally {
-    handle.close();
+    opened.handle.close();
   }
 }
 
