@@ -1,9 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ChildEnvMap } from "./child-env.js";
 import { isProcessAlive } from "./utils.js";
 
-export type ManifestEntry = ChildEnvMap;
+export type ManifestEntry = Record<string, string | null>;
 
 const DATA_FILE_PATTERN = /^turbo-env-(\d+)\.json$/;
 
@@ -17,7 +16,10 @@ for (var i = 0; i < names.length; i++) {
   if (!match || !isAlive(Number(match[1]))) continue;
   var entry = readData(path.join(__dirname, names[i]))[cwd];
   if (entry) {
-    Object.assign(process.env, entry);
+    for (var key of Object.keys(entry)) {
+      if (entry[key] === null) delete process.env[key];
+      else process.env[key] = entry[key];
+    }
     break;
   }
 }

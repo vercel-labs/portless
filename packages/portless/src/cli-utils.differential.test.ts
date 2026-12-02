@@ -3,11 +3,8 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-  injectPackageScriptFrameworkFlags,
-  isWindows,
-  resolveFrameworkBasename,
-} from "./cli-utils.js";
+import { isWindows } from "./cli-utils.js";
+import { prepareCommandForPort, resolveFrameworkBasename } from "./frameworks.js";
 
 /**
  * Differential test for package-script flag forwarding.
@@ -304,8 +301,7 @@ describe("package script forwarding, against the shell", () => {
   it("declines exactly the documented set of script shapes", () => {
     const skipped = Object.keys(SCRIPTS).filter((name) => {
       const args = ["bun", "run", name];
-      injectPackageScriptFrameworkFlags(args, 4567, dir);
-      return args.length === 3;
+      return prepareCommandForPort(args, { port: 4567, packageDir: dir }).injected.length === 0;
     });
     expect(skipped.sort()).toEqual([...EXPECTED_SKIPS].sort());
   });
@@ -324,8 +320,10 @@ describe("package script forwarding, against the shell", () => {
         const needs = requiredBinary(script);
         if (needs && !hasBinary(needs)) continue;
         const args = [runner, "run", name];
-        injectPackageScriptFrameworkFlags(args, 4567, dir);
-        const injected = args.slice(3).filter((arg) => arg !== "--");
+        const injected = prepareCommandForPort(args, {
+          port: 4567,
+          packageDir: dir,
+        }).injected.filter((arg) => arg !== "--");
         if (injected.length === 0) continue;
 
         const { status, delivered } = runScript(runner, name, injected);

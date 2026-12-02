@@ -6595,6 +6595,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       packageName?: string;
       prefixEnv?: string;
       worktree?: Record<string, unknown>;
+      env?: Record<string, string>;
     }): Promise<{
       status: number | null;
       proxyPort: number;
@@ -6684,6 +6685,7 @@ describe("CLI", { timeout: 15_000 }, () => {
             PORTLESS_TEST_CAPTURE_FILE: capturePath,
             PORTLESS_HTTPS: "0",
             ...(options.prefixEnv === undefined ? {} : { PORTLESS_PREFIX: options.prefixEnv }),
+            ...options.env,
           },
         });
 
@@ -6798,6 +6800,50 @@ describe("CLI", { timeout: 15_000 }, () => {
 
       expect(status).toBe(0);
       expect(capture.args).toEqual(["run", "dev"]);
+    });
+
+    it("omits HOST for a Bun native run", async () => {
+      const { status, capture } = await captureScriptDelegation({
+        pm: "bun",
+        script: "next dev",
+        cliArgs: ["run", "bun", "--bun", "next", "dev"],
+      });
+
+      expect(status).toBe(0);
+      expect(capture.args).toEqual(["--bun", "next", "dev"]);
+      expect(capture.env.HOST).toBeUndefined();
+    });
+
+    it("unsets an inherited HOST for a Bun native run", async () => {
+      const { status, capture } = await captureScriptDelegation({
+        pm: "bun",
+        script: "next dev",
+        cliArgs: ["run", "bun", "--bun", "next", "dev"],
+        env: { HOST: "127.0.0.1" },
+      });
+
+      expect(status).toBe(0);
+      expect(capture.env.HOST).toBeUndefined();
+    });
+
+    it("keeps HOST and injects Vite flags for bun vite dev", async () => {
+      const { status, capture } = await captureScriptDelegation({
+        pm: "bun",
+        script: "vite dev",
+        cliArgs: ["run", "bun", "vite", "dev"],
+      });
+
+      expect(status).toBe(0);
+      expect(capture.args).toEqual([
+        "vite",
+        "dev",
+        "--port",
+        "4567",
+        "--strictPort",
+        "--host",
+        "127.0.0.1",
+      ]);
+      expect(capture.env.HOST).toBe("127.0.0.1");
     });
 
     it("run --prefix beats PORTLESS_PREFIX and get agrees on the template", async () => {
@@ -8312,6 +8358,92 @@ describe("CLI", { timeout: 15_000 }, () => {
     );
 
     it.skipIf(process.platform === "win32")(
+      "expands placeholders for every workspace app in direct spawn mode",
+      async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-args-placeholders-"));
+        const stateDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "portless-args-placeholders-state-")
+        );
+        const markFile = path.join(root, "marks.txt");
+        let proxyChild: ReturnType<typeof spawn> | undefined;
+
+        try {
+          const proxy = await startMockProxy(stateDir);
+          proxyChild = proxy.child;
+          fs.writeFileSync(path.join(stateDir, "proxy.port"), String(proxy.port));
+          fs.writeFileSync(
+            path.join(root, "package.json"),
+            JSON.stringify({
+              name: "args-placeholders",
+              private: true,
+              packageManager: "npm@10.0.0",
+              workspaces: ["packages/*"],
+            })
+          );
+          fs.writeFileSync(path.join(root, "portless.json"), JSON.stringify({ turbo: false }));
+          for (const name of ["web", "api"]) {
+            const dir = path.join(root, "packages", name);
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(
+              path.join(dir, "package.json"),
+              JSON.stringify({
+                name,
+                version: "0.0.0",
+                scripts: { dev: "node capture.cjs" },
+                portless: { proxy: true },
+              })
+            );
+            fs.writeFileSync(
+              path.join(dir, "capture.cjs"),
+              [
+                'const fs = require("node:fs");',
+                'fs.writeFileSync("capture.json", JSON.stringify({',
+                "  args: process.argv.slice(2),",
+                "  env: { PORT: process.env.PORT, HOST: process.env.HOST, PORTLESS_URL: process.env.PORTLESS_URL },",
+                "}));",
+              ].join("\n") + "\n"
+            );
+          }
+
+          const result = spawnCli(
+            root,
+            childEnv(markFile, {
+              PORTLESS_STATE_DIR: stateDir,
+              PORTLESS_HTTPS: "0",
+            }),
+            ["--", "--port", "{PORT}", "--host", "{HOST}", "--url", "{PORTLESS_URL}"]
+          );
+          expect(result.status, result.output).toBe(0);
+
+          const ports = new Set<string | undefined>();
+          for (const name of ["web", "api"]) {
+            const capture = JSON.parse(
+              fs.readFileSync(path.join(root, "packages", name, "capture.json"), "utf-8")
+            ) as { args: string[]; env: Record<string, string | undefined> };
+            expect(capture.args).toEqual([
+              "--port",
+              capture.env.PORT,
+              "--host",
+              "127.0.0.1",
+              "--url",
+              capture.env.PORTLESS_URL,
+            ]);
+            expect(capture.env.PORTLESS_URL).toBe(
+              `http://${name}.args-placeholders.localhost:${proxy.port}`
+            );
+            ports.add(capture.env.PORT);
+          }
+          expect(ports.size).toBe(2);
+        } finally {
+          if (proxyChild) await stopChild(proxyChild);
+          fs.rmSync(root, { recursive: true, force: true });
+          fs.rmSync(stateDir, { recursive: true, force: true });
+        }
+      },
+      45_000
+    );
+
+    it.skipIf(process.platform === "win32")(
       "passes arguments through a root Turbo script",
       () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-args-turbo-"));
@@ -8593,6 +8725,45 @@ describe("CLI", { timeout: 15_000 }, () => {
 
           const result = spawnCli(root, childEnv(markFile, {}), ["--", ...args]);
           expect(result.status, result.output).toBe(0);
+          expect(readMarks(markFile), result.output).toEqual([
+            ["api", args],
+            ["web", args],
+          ]);
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      },
+      45_000
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "runs turbo run dev directly when the root dev script re-enters portless",
+      () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-args-turbo-portless-"));
+        const markFile = path.join(root, "marks.txt");
+
+        try {
+          fs.writeFileSync(
+            path.join(root, "package.json"),
+            JSON.stringify({
+              name: "args-turbo-portless",
+              private: true,
+              packageManager: "npm@10.0.0",
+              workspaces: ["packages/*"],
+              scripts: { dev: "portless" },
+            })
+          );
+          fs.writeFileSync(
+            path.join(root, "turbo.json"),
+            JSON.stringify({ tasks: { dev: { cache: false, env: ["MARK_FILE"] } } })
+          );
+          writeApp(path.join(root, "packages", "web"), "web", false);
+          writeApp(path.join(root, "packages", "api"), "api", false);
+          linkLocalTurbo(root);
+
+          const result = spawnCli(root, childEnv(markFile, {}), ["--", ...args]);
+          expect(result.status, result.output).toBe(0);
+          expect(result.output).not.toContain("already registered");
           expect(readMarks(markFile), result.output).toEqual([
             ["api", args],
             ["web", args],
