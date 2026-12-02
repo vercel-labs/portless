@@ -1503,8 +1503,8 @@ describe("wrangler default flags (#643)", () => {
     ]);
   });
 
-  it.each([["[dev]\ninspector_port = 9231\n"], ["[env.staging.dev]\ninspector_port = 9231\n"]])(
-    "respects inspector_port in a structured dev section %j",
+  it.each([["[dev]\ninspector_port = 9231\n"], ["dev = { inspector_port = 9231 }\n"]])(
+    "respects inspector_port in a top-level TOML dev config %j",
     (content) => {
       fs.writeFileSync(path.join(configDir, "wrangler.toml"), content);
       expect(wranglerArgs(["wrangler", "dev"])).toEqual([
@@ -1515,17 +1515,43 @@ describe("wrangler default flags (#643)", () => {
     }
   );
 
-  it.each([["dev = { inspector_port = 9231 }\n"], ["[env.staging]\ndev.inspector_port = 9231\n"]])(
-    "respects inspector_port in a TOML dev table %j",
-    (content) => {
-      fs.writeFileSync(path.join(configDir, "wrangler.toml"), content);
-      expect(wranglerArgs(["wrangler", "dev"])).toEqual([
-        "wrangler",
-        "dev",
-        ...flagsWithoutInspector,
-      ]);
-    }
-  );
+  it.each([
+    ["wrangler.toml", "[env.staging.dev]\ninspector_port = 9231\n"],
+    ["wrangler.toml", "[env.staging]\ndev.inspector_port = 9231\n"],
+    ["wrangler.jsonc", '{ "env": { "staging": { "dev": { "inspector_port": 9231 } } } }\n'],
+  ])("scopes env inspector_port in %s to the selected --env", (filename, content) => {
+    fs.writeFileSync(path.join(configDir, filename), content);
+    expect(wranglerArgs(["wrangler", "dev", "--env", "staging"])).toEqual([
+      "wrangler",
+      "dev",
+      "--env",
+      "staging",
+      ...flagsWithoutInspector,
+    ]);
+    expect(wranglerArgs(["wrangler", "dev", "-e", "staging"])).toEqual([
+      "wrangler",
+      "dev",
+      "-e",
+      "staging",
+      ...flagsWithoutInspector,
+    ]);
+    expect(wranglerArgs(["wrangler", "dev"])).toEqual([
+      "wrangler",
+      "dev",
+      ...flagsWithoutInspector,
+      "--inspector-port",
+      "0",
+    ]);
+    expect(wranglerArgs(["wrangler", "dev", "--env", "production"])).toEqual([
+      "wrangler",
+      "dev",
+      "--env",
+      "production",
+      ...flagsWithoutInspector,
+      "--inspector-port",
+      "0",
+    ]);
+  });
 });
 
 describe("vinext host flags (#284/#515)", () => {
@@ -1560,6 +1586,16 @@ describe("vinext host flags (#284/#515)", () => {
       "4567",
       "--hostname",
       "127.0.0.1",
+    ]);
+  });
+
+  it("preserves attached short -H host flag on vinext start", () => {
+    expect(vinextArgs(["vinext", "start", "-H0.0.0.0"])).toEqual([
+      "vinext",
+      "start",
+      "-H0.0.0.0",
+      "--port",
+      "4567",
     ]);
   });
 
@@ -1919,6 +1955,19 @@ describe("scriptUsesPortless (#332)", () => {
   });
 
   it.each([
+    ["yarn start", { start: "portless" }],
+    ["yarn test", { test: "portless" }],
+    ["pnpm start", { start: "portless" }],
+    ["pnpm test", { test: "portless" }],
+    ["pnpm t", { test: "portless" }],
+    ["pnpm tst", { test: "portless" }],
+    ["bun start", { start: "portless" }],
+  ])("follows lifecycle shorthand %s", (script, extra) => {
+    writeScripts({ dev: script, ...extra });
+    expect(scriptUsesPortless("dev", pkgDir)).toBe(true);
+  });
+
+  it.each([
     ["npx portless list && node server.cjs"],
     ["portless list && turbo run dev --filter web"],
     ["portless get api && next dev"],
@@ -2184,6 +2233,23 @@ describe("resolveTurboRootForwarding", () => {
       separators: 1,
     });
   });
+
+  it.each([
+    ["yarn@1.22.19", "yarn start", { start: "turbo dev" }, 2],
+    ["yarn@4.0.0", "yarn start", { start: "turbo dev" }, 1],
+    ["pnpm@11.1.3", "pnpm start", { start: "turbo dev" }, 1],
+    ["pnpm@11.1.3", "pnpm test", { test: "turbo dev" }, 1],
+    ["pnpm@11.1.3", "pnpm t", { test: "turbo dev" }, 1],
+    ["bun@1.4.4", "bun start", { start: "turbo dev" }, 2],
+  ])(
+    "forwards Turbo arguments through lifecycle shorthand %s (%s)",
+    (packageManager, dev, extra, separators) => {
+      expect(resolve(dev, extra, packageManager)).toEqual({
+        kind: "forward",
+        separators,
+      });
+    }
+  );
 
   it("reports an unsafe nested Turbo script", () => {
     expect(
