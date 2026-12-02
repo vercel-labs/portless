@@ -280,14 +280,19 @@ export type TrustedStateDir = {
   readonly canonical: string;
   readonly basePath: string;
   entryPath(name: string): string;
+  openReadFile(name: string, maxBytes?: number): number | null;
   readFile(name: string, maxBytes?: number): Buffer | null;
   hasRegularFile(name: string): boolean;
   writeAtomicFile(name: string, content: string | Buffer, mode?: number): void;
   renameEntry(fromName: string, toName: string): void;
   removeFile(name: string): void;
   removeEntryRecursive(name: string): void;
+  openAppendFile(name: string, mode?: number): number;
+  openSubdir(name: string, options: { create: true; mode?: number }): TrustedStateDir;
+  openSubdir(name: string, options?: { create?: false; mode?: number }): TrustedStateDir | null;
   listEntries(): string[];
   withLock<T>(name: string, fn: () => T): T;
+  withLockAsync<T>(name: string, fn: () => T | Promise<T>): Promise<T>;
   hasLiveLock(name: string): boolean;
   waitForLock(name: string): void;
   close(): void;
@@ -692,6 +697,9 @@ function createHandle(
     if (raw === null) return { state: "absent" };
     const parsed = parseLockOwner(raw.toString("utf-8"));
     if (parsed === null) return { state: "corrupt" };
+    if (parsed.pid === process.pid) {
+      return { state: "live", pid: parsed.pid, token: parsed.token };
+    }
     try {
       process.kill(parsed.pid, 0);
       return { state: "live", pid: parsed.pid, token: parsed.token };
@@ -842,6 +850,149 @@ function createHandle(
     }
   }
 
+  function openSubdir(name: string, options: { create: true; mode?: number }): TrustedStateDir;
+  function openSubdir(
+    name: string,
+    options?: { create?: false; mode?: number }
+  ): TrustedStateDir | null;
+  function openSubdir(
+    name: string,
+    options?: { create?: boolean; mode?: number }
+  ): TrustedStateDir | null {
+    const subPath = entryPath(name);
+    const subCanonical = path.join(canonical, name);
+    const mode = options?.mode ?? 0o755;
+    let created = false;
+    if (options?.create) {
+      try {
+        fs.mkdirSync(subPath, { mode });
+        created = true;
+      } catch (error) {
+        if (errnoCode(error) !== "EEXIST") throw error;
+      }
+    }
+    try {
+      return openChildDir(subPath, subCanonical, mode, created);
+    } catch (error) {
+      if (!options?.create && errnoCode(error) === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  function openReadFile(name: string, maxBytes?: number): number | null {
+    const filePath = entryPath(name);
+    if (process.platform === "win32") {
+      let entryStat: fs.Stats;
+      try {
+        entryStat = fs.lstatSync(filePath);
+      } catch (error) {
+        if (errnoCode(error) === "ENOENT") return null;
+        throw error;
+      }
+      if (entryStat.isSymbolicLink()) {
+        throw new Error(
+          `Refusing symlinked file in state directory: ${path.join(canonical, name)}`
+        );
+      }
+    }
+    let fd: number;
+    try {
+      fd = fs.openSync(filePath, readFlags);
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === "ENOENT") return null;
+      if (code === "ELOOP") {
+        throw new Error(
+          `Refusing symlinked file in state directory: ${path.join(canonical, name)}`
+        );
+      }
+      throw error;
+    }
+    try {
+      validateFileFd(fd, name, maxBytes);
+      return fd;
+    } catch (error) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        void 0;
+      }
+      throw error;
+    }
+  }
+
+  function tryAcquireLock(
+    name: string,
+    token: string
+  ):
+    | { status: "acquired"; stat: fs.Stats }
+    | { status: "retry-immediate" }
+    | { status: "retry-backoff" } {
+    const lockPath = entryPath(name);
+    const lockCanonical = path.join(canonical, name);
+    try {
+      fs.mkdirSync(lockPath, { mode: 0o700 });
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === "EEXIST") {
+        return reclaimStaleLock(name) !== "held"
+          ? { status: "retry-immediate" }
+          : { status: "retry-backoff" };
+      }
+      if (process.platform !== "win32" || code !== "EPERM") {
+        throw new StateDirLockError(`Failed to acquire lock ${lockCanonical}`);
+      }
+      return { status: "retry-backoff" };
+    }
+
+    let lockStat: fs.Stats | null = null;
+    let plantedSymlink = false;
+    try {
+      const lockDir = openChildDir(lockPath, lockCanonical, 0o700, true);
+      try {
+        lockStat = fs.lstatSync(lockPath);
+        const ownerPath = lockDir.entryPath(LOCK_OWNER_FILE);
+        try {
+          publishLockOwner(lockDir, formatLockOwner(name, process.pid, token));
+        } catch (writeError) {
+          if (errnoCode(writeError) === "EEXIST") {
+            try {
+              plantedSymlink = fs.lstatSync(ownerPath).isSymbolicLink();
+            } catch {
+              plantedSymlink = false;
+            }
+          }
+          throw writeError;
+        }
+      } finally {
+        lockDir.close();
+      }
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === "EEXIST" || code === "ENOENT") {
+        if (code === "EEXIST" && plantedSymlink && lockStat !== null) {
+          try {
+            if (isSameInode(lockStat, fs.lstatSync(lockPath))) removeEntryRecursive(name);
+          } catch {
+            void 0;
+          }
+        }
+        return { status: "retry-backoff" };
+      }
+      try {
+        fs.rmdirSync(lockPath);
+      } catch {
+        void 0;
+      }
+      throw error;
+    }
+
+    if (!isSameOwnedLock(name, lockStat, token)) {
+      return { status: "retry-backoff" };
+    }
+    return { status: "acquired", stat: lockStat };
+  }
+
   return {
     canonical,
     get basePath() {
@@ -849,37 +1000,11 @@ function createHandle(
       return basePath;
     },
     entryPath,
+    openReadFile,
     readFile(name, maxBytes) {
-      const filePath = entryPath(name);
-      if (process.platform === "win32") {
-        let entryStat: fs.Stats;
-        try {
-          entryStat = fs.lstatSync(filePath);
-        } catch (error) {
-          if (errnoCode(error) === "ENOENT") return null;
-          throw error;
-        }
-        if (entryStat.isSymbolicLink()) {
-          throw new Error(
-            `Refusing symlinked file in state directory: ${path.join(canonical, name)}`
-          );
-        }
-      }
-      let fd: number;
+      const fd = openReadFile(name, maxBytes);
+      if (fd === null) return null;
       try {
-        fd = fs.openSync(filePath, readFlags);
-      } catch (error) {
-        const code = errnoCode(error);
-        if (code === "ENOENT") return null;
-        if (code === "ELOOP") {
-          throw new Error(
-            `Refusing symlinked file in state directory: ${path.join(canonical, name)}`
-          );
-        }
-        throw error;
-      }
-      try {
-        validateFileFd(fd, name, maxBytes);
         return maxBytes !== undefined ? readFdBounded(fd, name, maxBytes) : fs.readFileSync(fd);
       } finally {
         fs.closeSync(fd);
@@ -900,9 +1025,10 @@ function createHandle(
     },
     writeAtomicFile(name, content, mode = 0o644) {
       const destination = entryPath(name);
-      const tempPath = entryPath(
-        `.${name}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`
-      );
+      const suffix = `.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+      const tempName =
+        Buffer.byteLength(`.${name}${suffix}`) <= 255 ? `.${name}${suffix}` : `.tmp${suffix}`;
+      const tempPath = entryPath(tempName);
       writeExclusivePath(tempPath, content, mode);
       try {
         fs.renameSync(tempPath, destination);
@@ -927,90 +1053,111 @@ function createHandle(
       }
     },
     removeEntryRecursive,
+    openAppendFile(name, mode = 0o644) {
+      const filePath = entryPath(name);
+      if (process.platform === "win32") {
+        try {
+          if (fs.lstatSync(filePath).isSymbolicLink()) {
+            throw new Error(
+              `Refusing symlinked file in state directory: ${path.join(canonical, name)}`
+            );
+          }
+        } catch (error) {
+          if (errnoCode(error) !== "ENOENT") throw error;
+        }
+      }
+      const appendFlags =
+        fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_APPEND |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0);
+      let fd: number;
+      try {
+        fd = fs.openSync(filePath, appendFlags, mode);
+      } catch (error) {
+        const code = errnoCode(error);
+        if (code === "ELOOP") {
+          throw new Error(
+            `Refusing symlinked file in state directory: ${path.join(canonical, name)}`
+          );
+        }
+        if (code === "ENXIO") {
+          throw new Error(
+            `Refusing non-regular file in state directory: ${path.join(canonical, name)}`
+          );
+        }
+        throw error;
+      }
+      try {
+        validateFileFd(fd, name);
+        if (owners) {
+          try {
+            fs.fchmodSync(fd, mode);
+          } catch (error) {
+            const code = errnoCode(error);
+            if (code !== "EPERM" && code !== "EACCES") throw error;
+          }
+          fchownFd(fd, owners);
+        }
+        return fd;
+      } catch (error) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          void 0;
+        }
+        throw error;
+      }
+    },
+    openSubdir,
     listEntries() {
       assertOpen();
       return fs.readdirSync(basePath);
     },
     withLock(name, fn) {
-      const lockPath = entryPath(name);
       const lockCanonical = path.join(canonical, name);
       const token = crypto.randomUUID();
       const deadline = Date.now() + LOCK_TIMEOUT_MS;
       let delay = LOCK_RETRY_BASE_MS;
 
       while (Date.now() < deadline) {
-        let lockDir: TrustedStateDir;
-        try {
-          fs.mkdirSync(lockPath, { mode: 0o700 });
-        } catch (error) {
-          const code = errnoCode(error);
-          if (code === "EEXIST") {
-            if (reclaimStaleLock(name) !== "held") continue;
-          } else if (process.platform !== "win32" || code !== "EPERM") {
-            throw new StateDirLockError(`Failed to acquire lock ${lockCanonical}`);
-          }
+        const attempt = tryAcquireLock(name, token);
+        if (attempt.status === "retry-immediate") continue;
+        if (attempt.status === "retry-backoff") {
           const jitter = Math.floor(Math.random() * delay);
           syncSleep(delay + jitter);
           delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
           continue;
         }
-
-        let lockStat: fs.Stats | null = null;
-        let plantedSymlink = false;
-        try {
-          lockDir = openChildDir(lockPath, lockCanonical, 0o700, true);
-          try {
-            lockStat = fs.lstatSync(lockPath);
-            const ownerPath = lockDir.entryPath(LOCK_OWNER_FILE);
-            try {
-              publishLockOwner(lockDir, formatLockOwner(name, process.pid, token));
-            } catch (writeError) {
-              if (errnoCode(writeError) === "EEXIST") {
-                try {
-                  plantedSymlink = fs.lstatSync(ownerPath).isSymbolicLink();
-                } catch {
-                  plantedSymlink = false;
-                }
-              }
-              throw writeError;
-            }
-          } finally {
-            lockDir.close();
-          }
-        } catch (error) {
-          const code = errnoCode(error);
-          if (code === "EEXIST" || code === "ENOENT") {
-            if (code === "EEXIST" && plantedSymlink && lockStat !== null) {
-              try {
-                if (isSameInode(lockStat, fs.lstatSync(lockPath))) removeEntryRecursive(name);
-              } catch {
-                void 0;
-              }
-            }
-            const jitter = Math.floor(Math.random() * delay);
-            syncSleep(delay + jitter);
-            delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
-            continue;
-          }
-          try {
-            fs.rmdirSync(lockPath);
-          } catch {
-            void 0;
-          }
-          throw error;
-        }
-
-        if (!isSameOwnedLock(name, lockStat, token)) {
-          const jitter = Math.floor(Math.random() * delay);
-          syncSleep(delay + jitter);
-          delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
-          continue;
-        }
-
         try {
           return fn();
         } finally {
-          releaseOwnedLock(name, lockStat, token);
+          releaseOwnedLock(name, attempt.stat, token);
+        }
+      }
+
+      throw new StateDirLockError(`Failed to acquire lock ${lockCanonical}`);
+    },
+    async withLockAsync(name, fn) {
+      const lockCanonical = path.join(canonical, name);
+      const token = crypto.randomUUID();
+      const deadline = Date.now() + LOCK_TIMEOUT_MS;
+      let delay = LOCK_RETRY_BASE_MS;
+
+      while (Date.now() < deadline) {
+        const attempt = tryAcquireLock(name, token);
+        if (attempt.status === "retry-immediate") continue;
+        if (attempt.status === "retry-backoff") {
+          const jitter = Math.floor(Math.random() * delay);
+          await new Promise<void>((resolve) => setTimeout(resolve, delay + jitter));
+          delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
+          continue;
+        }
+        try {
+          return await fn();
+        } finally {
+          releaseOwnedLock(name, attempt.stat, token);
         }
       }
 
@@ -1138,6 +1285,26 @@ function ensureAndOpenStateDir(
     fchownFd(opened.dirFd, owners);
   }
   return { status: "ok", handle: createHandle(opened, owners) };
+}
+
+/** Run an async callback with an open trusted handle, closing it when the promise settles. */
+export async function withTrustedStateDirAsync<T>(
+  dir: string,
+  fn: (handle: TrustedStateDir) => Promise<T>,
+  options?: OpenStateDirOptions
+): Promise<T> {
+  const opened = openTrustedStateDir(dir, options);
+  if (opened.status === "missing") {
+    throw new Error(`State directory does not exist: ${dir}`);
+  }
+  if (opened.status !== "ok") {
+    throw new Error(`Refusing unsafe state directory ${dir}: ${opened.error}`);
+  }
+  try {
+    return await fn(opened.handle);
+  } finally {
+    opened.handle.close();
+  }
 }
 
 /** Ensure a state directory exists and run `fn` with its verified, pinned descriptor handle. */

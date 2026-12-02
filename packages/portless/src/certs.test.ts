@@ -781,39 +781,107 @@ describe("CertIssuer", () => {
     expect(cert.subjectAltName).toBe("DNS:myapp.localhost");
   });
 
-  const canSimulateReadOnlySerial =
-    process.platform !== "win32" && (process.getuid?.() ?? -1) !== 0;
+  it("leaves no partial cert files and logs the OpenSSL error when signing fails", async () => {
+    const caKeyPath = path.join(tmpDir, "ca-key.pem");
+    const hostDir = path.join(tmpDir, "host-certs");
+    const originalCaKey = fs.readFileSync(caKeyPath);
+    fs.writeFileSync(caKeyPath, "not a valid private key\n", { mode: 0o600 });
 
-  it.skipIf(!canSimulateReadOnlySerial)(
-    "removes partial cert files and logs the OpenSSL error when signing fails",
-    async () => {
-      const srlPath = path.join(tmpDir, "ca.srl");
-      const hostDir = path.join(tmpDir, "host-certs");
-      fs.chmodSync(srlPath, 0o444);
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const sniCallback = makeIssuer().sniCallback;
+      const error = await new Promise<Error | null>((resolve) => {
+        sniCallback("blocked.localhost", (err) => resolve(err));
+      });
 
-      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-      try {
-        const sniCallback = makeIssuer().sniCallback;
-        const error = await new Promise<Error | null>((resolve) => {
-          sniCallback("blocked.localhost", (err) => resolve(err));
-        });
-
-        expect(error).toBeInstanceOf(Error);
-        expect(error?.message).toMatch(/ca\.srl|Permission denied/);
-        for (const file of [
-          "blocked_localhost.pem",
-          "blocked_localhost-key.pem",
-          "blocked_localhost.csr",
-          "blocked_localhost-ext.cnf",
-        ]) {
-          expect(fs.existsSync(path.join(hostDir, file))).toBe(false);
-        }
-        expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("blocked.localhost"));
-        expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("ca.srl"));
-      } finally {
-        fs.chmodSync(srlPath, 0o644);
-        consoleError.mockRestore();
+      expect(error).toBeInstanceOf(Error);
+      expect(error?.message).toMatch(/openssl failed/);
+      for (const file of [
+        "blocked_localhost.pem",
+        "blocked_localhost-key.pem",
+        "blocked_localhost.csr",
+        "blocked_localhost-ext.cnf",
+      ]) {
+        expect(fs.existsSync(path.join(hostDir, file))).toBe(false);
       }
+      expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("blocked.localhost"));
+      expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("openssl failed"));
+    } finally {
+      fs.writeFileSync(caKeyPath, originalCaKey, { mode: 0o600 });
+      consoleError.mockRestore();
+    }
+  });
+
+  it("reissues a cached host cert when its issuer CA has been rotated", async () => {
+    const firstIssuer = makeIssuer({ getAllowedHostnames: () => ["rotate.localhost"] });
+    await request(firstIssuer, "rotate.localhost");
+    const hostCertPath = path.join(tmpDir, "host-certs", "rotate_localhost.pem");
+    const hostKeyPath = path.join(tmpDir, "host-certs", "rotate_localhost-key.pem");
+    const oldCert = fs.readFileSync(hostCertPath);
+    const oldKey = fs.readFileSync(hostKeyPath);
+
+    replaceCA(tmpDir);
+    fs.mkdirSync(path.dirname(hostCertPath), { recursive: true });
+    fs.writeFileSync(hostCertPath, oldCert, { mode: 0o644 });
+    fs.writeFileSync(hostKeyPath, oldKey, { mode: 0o600 });
+
+    const secondIssuer = makeIssuer({ getAllowedHostnames: () => ["rotate.localhost"] });
+    await request(secondIssuer, "rotate.localhost");
+    const reissued = new crypto.X509Certificate(fs.readFileSync(hostCertPath));
+    const currentCa = new crypto.X509Certificate(fs.readFileSync(path.join(tmpDir, "ca.pem")));
+    expect(reissued.checkIssued(currentCa)).toBe(true);
+    expect(reissued.verify(currentCa.publicKey)).toBe(true);
+  });
+
+  it("discards an in-flight retired-CA cert and re-signs under the replacement CA", async () => {
+    const issuer = makeIssuer({ getAllowedHostnames: () => ["inflight.localhost"] });
+    const origMkdtemp = fs.promises.mkdtemp;
+    let rotatedOnce = false;
+    const mkdtempSpy = vi.spyOn(fs.promises, "mkdtemp").mockImplementation(async (...args) => {
+      const created = await origMkdtemp(...args);
+      if (!rotatedOnce && String(args[0]).includes("portless-host-cert-")) {
+        rotatedOnce = true;
+        replaceCA(tmpDir);
+      }
+      return created;
+    });
+    try {
+      await request(issuer, "inflight.localhost");
+    } finally {
+      mkdtempSpy.mockRestore();
+    }
+    expect(rotatedOnce).toBe(true);
+    const persisted = new crypto.X509Certificate(
+      fs.readFileSync(path.join(tmpDir, "host-certs", "inflight_localhost.pem"))
+    );
+    const currentCa = new crypto.X509Certificate(fs.readFileSync(path.join(tmpDir, "ca.pem")));
+    expect(persisted.checkIssued(currentCa)).toBe(true);
+    expect(persisted.verify(currentCa.publicKey)).toBe(true);
+  });
+
+  it("persists a certificate for a near-253-character hostname without ENAMETOOLONG", async () => {
+    const longHost = `${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(55)}.localhost`;
+    expect(longHost.length).toBeLessThanOrEqual(253);
+    const issuer = makeIssuer({ getAllowedHostnames: () => [longHost] });
+    await request(issuer, longHost);
+    const files = fs.readdirSync(path.join(tmpDir, "host-certs"));
+    expect(files.some((f) => f.endsWith("-key.pem"))).toBe(true);
+    expect(files.some((f) => f.endsWith(".pem") && !f.endsWith("-key.pem"))).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "does not clobber a symlinked ext config inside host-certs during SNI issuance",
+    async () => {
+      const hostDir = path.join(tmpDir, "host-certs");
+      const victim = path.join(tmpDir, "victim.txt");
+      fs.mkdirSync(hostDir, { recursive: true });
+      fs.writeFileSync(victim, "untouched", { mode: 0o600 });
+      fs.symlinkSync(victim, path.join(hostDir, "safe_localhost-ext.cnf"));
+
+      const issuer = makeIssuer({ getAllowedHostnames: () => ["safe.localhost"] });
+      await request(issuer, "safe.localhost");
+      expect(fs.readFileSync(victim, "utf-8")).toBe("untouched");
+      expect(fs.existsSync(path.join(hostDir, "safe_localhost.pem"))).toBe(true);
     }
   );
 
@@ -1264,7 +1332,8 @@ describe("CertIssuer", () => {
       expect(results.every((result) => result.status === "rejected")).toBe(true);
       expect(consoleError).toHaveBeenCalledTimes(1);
       expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("myapp.localhost"));
-      expect(fs.readdirSync(path.join(tmpDir, "host-certs"))).toEqual([]);
+      const hostDir = path.join(tmpDir, "host-certs");
+      expect(fs.existsSync(hostDir) ? fs.readdirSync(hostDir) : []).toEqual([]);
     } finally {
       consoleError.mockRestore();
     }

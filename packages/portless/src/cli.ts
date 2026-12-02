@@ -66,7 +66,6 @@ import {
 import {
   ensureStateDir,
   explainUnsafeStateDir,
-  fixOwnership,
   isCleanableStateDir,
   formatUptime,
   formatUrl,
@@ -179,7 +178,7 @@ import {
   parseTldList,
   readProxyStateFile,
 } from "./proxy-state.js";
-import { openTrustedStateDir } from "./state-dir.js";
+import { openTrustedStateDir, type TrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
 import {
   attemptCATrustRemovalForCleanup,
   collectStateDirsForCleanupWithFailures,
@@ -5207,17 +5206,11 @@ async function handleProxy(args: string[]): Promise<void> {
   }
 
   // Daemon mode (default): fork and detach, logging to file
-  store.ensureDir();
   const logPath = path.join(stateDir, "proxy.log");
-  const logFd = fs.openSync(logPath, "a");
+  const logFd = withEnsuredStateDir(stateDir, (handle) =>
+    handle.openAppendFile("proxy.log", FILE_MODE)
+  );
   try {
-    try {
-      fs.chmodSync(logPath, FILE_MODE);
-    } catch {
-      // May fail if file is owned by another user; non-fatal
-    }
-    fixOwnership(logPath);
-
     const daemonArgs = [
       getEntryScript(),
       "proxy",
@@ -6495,13 +6488,85 @@ function readComposeProjectName(globals: string[], input?: string): string | und
   }
 }
 
-/** Files portless keeps per compose project: the resolved model and its fixed ports. */
-function composeStatePaths(stateDir: string, project: string): { model: string; ports: string } {
-  const dir = path.join(stateDir, "compose");
+const COMPOSE_DIR_NAME = "compose";
+
+/** Filenames portless keeps per compose project inside the compose state subdirectory. */
+function composeStateFiles(project: string): { model: string; ports: string } {
   return {
-    model: path.join(dir, `${project}.json`),
-    ports: path.join(dir, `${project}.ports.json`),
+    model: `${project}.json`,
+    ports: `${project}.ports.json`,
   };
+}
+
+/** Run `fn` with a pinned handle on the compose state subdirectory, creating it when asked. */
+function withComposeStateDir<T>(
+  stateDir: string,
+  create: boolean,
+  fn: (composeDir: TrustedStateDir) => T
+): T | null {
+  if (create) {
+    return withEnsuredStateDir(stateDir, (handle) => {
+      const composeDir = handle.openSubdir(COMPOSE_DIR_NAME, { create: true, mode: 0o700 });
+      try {
+        return fn(composeDir);
+      } finally {
+        composeDir.close();
+      }
+    });
+  }
+  const opened = openTrustedStateDir(stateDir);
+  if (opened.status === "missing") return null;
+  if (opened.status !== "ok") {
+    throw new Error(`Refusing unsafe state directory ${stateDir}: ${opened.error}`);
+  }
+  try {
+    const composeDir = opened.handle.openSubdir(COMPOSE_DIR_NAME);
+    if (!composeDir) return null;
+    try {
+      return fn(composeDir);
+    } finally {
+      composeDir.close();
+    }
+  } finally {
+    opened.handle.close();
+  }
+}
+
+/** Remove named compose state files through a pinned directory handle, warning on failures. */
+function removeComposeStateFiles(stateDir: string, names: readonly string[]): void {
+  const opened = openTrustedStateDir(stateDir);
+  if (opened.status === "missing") return;
+  if (opened.status !== "ok") {
+    console.warn(colors.yellow(`Could not clean up compose state in ${stateDir}: ${opened.error}`));
+    return;
+  }
+  try {
+    const composeDir = opened.handle.openSubdir(COMPOSE_DIR_NAME);
+    if (!composeDir) return;
+    try {
+      for (const name of names) {
+        try {
+          composeDir.removeFile(name);
+        } catch (error) {
+          console.warn(
+            colors.yellow(
+              `Could not remove compose state file ${name}: ${error instanceof Error ? error.message : String(error)}`
+            )
+          );
+        }
+      }
+    } finally {
+      composeDir.close();
+    }
+  } catch (error) {
+    console.warn(
+      colors.yellow(
+        `Could not clean up compose state in ${stateDir}: ${error instanceof Error ? error.message : String(error)}`
+      )
+    );
+  } finally {
+    opened.handle.close();
+  }
 }
 
 async function composeDown(args: string[], globals: string[], input?: string): Promise<never> {
@@ -6534,9 +6599,8 @@ async function composeDown(args: string[], globals: string[], input?: string): P
   }
   if (after.ports.size === 0) {
     // The resolved model can hold env_file values; drop it with the project.
-    const files = composeStatePaths(dir, project);
-    fs.rmSync(files.model, { force: true });
-    fs.rmSync(files.ports, { force: true });
+    const files = composeStateFiles(project);
+    removeComposeStateFiles(dir, [files.model, files.ports]);
   }
   process.exit(code);
 }
@@ -6591,44 +6655,43 @@ async function handleCompose(args: string[]): Promise<void> {
 
 /** Refuse a project whose hostnames would collide with another project's, like fd_x and fd-x. */
 function assertUniqueProjectLabel(stateDir: string, project: string): void {
-  const dir = path.join(stateDir, "compose");
-  if (!fs.existsSync(dir)) return;
-  for (const file of fs.readdirSync(dir)) {
-    if (!file.endsWith(".json") || file.endsWith(".ports.json")) continue;
-    // Compare the project name stored in the model, not the file name: older
-    // versions named the file after the hostname label (my-app.json for my_app).
-    let other: string;
-    try {
-      other = (JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as ComposeModel).name;
-    } catch {
-      continue;
+  withComposeStateDir(stateDir, false, (composeDir) => {
+    for (const file of composeDir.listEntries()) {
+      if (!file.endsWith(".json") || file.endsWith(".ports.json")) continue;
+      let other: string;
+      try {
+        const raw = composeDir.readFile(file);
+        if (raw === null) continue;
+        other = (JSON.parse(raw.toString("utf8")) as ComposeModel).name;
+      } catch {
+        continue;
+      }
+      if (other !== project && projectLabel(other) === projectLabel(project)) {
+        throw new Error(
+          `Projects "${other}" and "${project}" share the hostname suffix ${projectLabel(project)}. Run portless compose -p ${other} down, or rename one project.`
+        );
+      }
     }
-    if (other !== project && projectLabel(other) === projectLabel(project)) {
-      throw new Error(
-        `Projects "${other}" and "${project}" share the hostname suffix ${projectLabel(project)}. Run portless compose -p ${other} down, or rename one project.`
-      );
-    }
-  }
+  });
 }
 
 /** Ports saved by every other compose project in the state dir. */
 function reservedComposePorts(stateDir: string, project: string): Set<number> {
-  const dir = path.join(stateDir, "compose");
   const reserved = new Set<number>();
-  if (!fs.existsSync(dir)) return reserved;
-  const own = path.basename(composeStatePaths(stateDir, project).ports);
-  for (const file of fs.readdirSync(dir)) {
-    if (!file.endsWith(".ports.json") || file === own) continue;
-    try {
-      const ports = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as Record<
-        string,
-        number
-      >;
-      for (const port of Object.values(ports)) if (typeof port === "number") reserved.add(port);
-    } catch {
-      // Unreadable file: nothing to reserve.
+  const own = composeStateFiles(project).ports;
+  withComposeStateDir(stateDir, false, (composeDir) => {
+    for (const file of composeDir.listEntries()) {
+      if (!file.endsWith(".ports.json") || file === own) continue;
+      try {
+        const raw = composeDir.readFile(file);
+        if (raw === null) continue;
+        const ports = JSON.parse(raw.toString("utf8")) as Record<string, number>;
+        for (const port of Object.values(ports)) if (typeof port === "number") reserved.add(port);
+      } catch {
+        void 0;
+      }
     }
-  }
+  });
   return reserved;
 }
 
@@ -6638,12 +6701,15 @@ async function allocateComposePorts(
   project: string,
   keys: string[]
 ): Promise<Map<string, number>> {
-  const portsPath = composeStatePaths(stateDir, project).ports;
+  const portsFile = composeStateFiles(project).ports;
   let stored: Record<string, number> = {};
   try {
-    stored = JSON.parse(fs.readFileSync(portsPath, "utf8")) as Record<string, number>;
+    withComposeStateDir(stateDir, false, (composeDir) => {
+      const raw = composeDir.readFile(portsFile);
+      if (raw !== null) stored = JSON.parse(raw.toString("utf8")) as Record<string, number>;
+    });
   } catch {
-    // First run, or an unreadable file: allocate fresh ports.
+    void 0;
   }
   const ports = await allocatePorts(keys, stored, {
     min: COMPOSE_MIN_PORT,
@@ -6652,7 +6718,13 @@ async function allocateComposePorts(
     reserved: reservedComposePorts(stateDir, project),
     isFree: isPortFree,
   });
-  fs.writeFileSync(portsPath, JSON.stringify(Object.fromEntries(ports), null, 2), { mode: 0o600 });
+  withComposeStateDir(stateDir, true, (composeDir) => {
+    composeDir.writeAtomicFile(
+      portsFile,
+      JSON.stringify(Object.fromEntries(ports), null, 2),
+      0o600
+    );
+  });
   return ports;
 }
 
@@ -6674,10 +6746,8 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
   const store = new RouteStore(dir);
 
   const project = source.name;
-  const files = composeStatePaths(dir, project);
-  store.ensureDir();
-  fs.mkdirSync(path.dirname(files.model), { recursive: true });
-  fixOwnership(path.dirname(files.model));
+  const files = composeStateFiles(project);
+  withComposeStateDir(dir, true, () => undefined);
   assertUniqueProjectLabel(dir, project);
 
   const planOpts = {
@@ -6696,8 +6766,10 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
     portFor: (service, target) => ports.get(keyOf(service, target)),
   });
 
-  fs.writeFileSync(files.model, JSON.stringify(plan.model, null, 2), { mode: 0o600 });
-  fixOwnership(files.model, files.ports);
+  const modelPath = withComposeStateDir(dir, true, (composeDir) => {
+    composeDir.writeAtomicFile(files.model, JSON.stringify(plan.model, null, 2), 0o600);
+    return path.join(composeDir.canonical, files.model);
+  })!;
 
   console.error(colors.bold(`\nportless compose ${plan.project}\n`));
   for (const k of plan.kept) {
@@ -6713,7 +6785,7 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
     globals,
     rest,
     project: plan.project,
-    modelPath: files.model,
+    modelPath,
     cwd: process.cwd(),
     composeFileEnv: process.env.COMPOSE_FILE,
     pathSeparator: process.env.COMPOSE_PATH_SEPARATOR,
@@ -6812,7 +6884,7 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
       continue;
     }
   }
-  fs.rmSync(files.model, { force: true });
+  removeComposeStateFiles(dir, [files.model]);
   process.exit(code);
 }
 

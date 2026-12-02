@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -558,6 +559,65 @@ describe("TrustedStateDir extended operations", () => {
       }
     }
   );
+
+  it("treats the current process as live during lock ownership verification", () => {
+    const dir = makeDir();
+    const handle = openHandle(dir);
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("not found"), { code: "ESRCH" });
+    });
+    try {
+      expect(handle.withLock("routes.lock", () => "self-owned")).toBe("self-owned");
+    } finally {
+      killSpy.mockRestore();
+      handle.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "openAppendFile refuses symlinks, rejects FIFOs without blocking, and normalizes existing log mode",
+    () => {
+      const dir = makeDir();
+      const target = path.join(dir, "secret.txt");
+      fs.writeFileSync(target, "private", { mode: 0o600 });
+      fs.symlinkSync(target, path.join(dir, "proxy.log"));
+      fs.writeFileSync(path.join(dir, "existing.log"), "old\n", { mode: 0o600 });
+      execFileSync("mkfifo", [path.join(dir, "fifo.log")]);
+      const handle = openHandle(dir);
+      try {
+        expect(() => handle.openAppendFile("proxy.log", 0o644)).toThrow("Refusing symlinked file");
+        expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+        expect(() => handle.openAppendFile("fifo.log", 0o644)).toThrow("Refusing non-regular file");
+
+        const existingFd = handle.openAppendFile("existing.log", 0o644);
+        try {
+          fs.writeSync(existingFd, "more\n");
+        } finally {
+          fs.closeSync(existingFd);
+        }
+        expect(fs.statSync(path.join(dir, "existing.log")).mode & 0o777).toBe(0o644);
+        expect(fs.readFileSync(path.join(dir, "existing.log"), "utf-8")).toBe("old\nmore\n");
+      } finally {
+        handle.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it("writes 255-byte filenames atomically without ENAMETOOLONG", () => {
+    const dir = makeDir();
+    const handle = openHandle(dir);
+    const longName = `${"a".repeat(247)}-key.pem`;
+    expect(Buffer.byteLength(longName)).toBe(255);
+    try {
+      handle.writeAtomicFile(longName, "payload", 0o600);
+      expect(handle.readFile(longName)?.toString("utf-8")).toBe("payload");
+    } finally {
+      handle.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it("supports locking, rename, and symlink-safe recursive removal", () => {
     const dir = makeDir();

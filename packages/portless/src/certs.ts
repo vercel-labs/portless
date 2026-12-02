@@ -3,13 +3,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as tls from "node:tls";
-import { execFile as execFileCb, execFileSync } from "node:child_process";
-import { promisify } from "node:util";
+import { execFile as execFileCb, execFileSync, spawn } from "node:child_process";
 import {
   openTrustedStateDir,
   type TrustedStateDir,
   withEnsuredStateDir,
   withTrustedStateDir,
+  withTrustedStateDirAsync,
 } from "./state-dir.js";
 import { fixOwnership, isCleanableStateDir, resolveUserHome } from "./utils.js";
 import {
@@ -189,12 +189,50 @@ function opensslErrorMessage(): string {
  * Check whether a PEM certificate file has expired or will expire soon.
  * Returns true if the cert is still valid, false if it needs regeneration.
  */
-function isCertValid(certPath: string): boolean {
+function isCertValidPem(pem: Buffer | string): boolean {
   try {
-    const pem = fs.readFileSync(certPath, "utf-8");
     const cert = new crypto.X509Certificate(pem);
     const expiry = new Date(cert.validTo).getTime();
     return Date.now() + EXPIRY_BUFFER_MS < expiry;
+  } catch {
+    return false;
+  }
+}
+
+function isCertIssuedByPem(certPem: Buffer | string, caPem: Buffer | string): boolean {
+  try {
+    const cert = new crypto.X509Certificate(certPem);
+    const ca = new crypto.X509Certificate(caPem);
+    return cert.checkIssued(ca) && cert.verify(ca.publicKey);
+  } catch {
+    return false;
+  }
+}
+
+function hasTldWildcardSanPem(pem: Buffer | string): boolean {
+  try {
+    const cert = new crypto.X509Certificate(pem);
+    return /DNS:\*\.[^.,\s]+(,|$)/.test(cert.subjectAltName ?? "");
+  } catch {
+    return true;
+  }
+}
+
+/** Check asynchronously whether a PEM certificate uses a non-SHA-1 signature algorithm. */
+async function isCertSignatureStrongPemAsync(pem: Buffer | string): Promise<boolean> {
+  try {
+    const text = await opensslAsync(["x509", "-noout", "-text"], { input: pem });
+    const match = text.match(/Signature Algorithm:\s*(\S+)/i);
+    if (!match) return false;
+    return !match[1].toLowerCase().includes("sha1");
+  } catch {
+    return false;
+  }
+}
+
+function isCertValid(certPath: string): boolean {
+  try {
+    return isCertValidPem(fs.readFileSync(certPath, "utf-8"));
   } catch {
     return false;
   }
@@ -211,9 +249,7 @@ function isCertKeyPairValid(certPath: string, keyPath: string): boolean {
 
 function isCertIssuedBy(certPath: string, caCertPath: string): boolean {
   try {
-    const cert = new crypto.X509Certificate(fs.readFileSync(certPath));
-    const ca = new crypto.X509Certificate(fs.readFileSync(caCertPath));
-    return cert.verify(ca.publicKey);
+    return isCertIssuedByPem(fs.readFileSync(certPath), fs.readFileSync(caCertPath));
   } catch {
     return false;
   }
@@ -234,19 +270,6 @@ function isCertSansComplete(certPath: string): boolean {
 }
 
 /**
- * Check whether a certificate has a wildcard SAN directly under a bare TLD
- * (such as "*.localhost"). Apple platforms reject such certificates outright.
- */
-function hasTldWildcardSan(certPath: string): boolean {
-  try {
-    const cert = new crypto.X509Certificate(fs.readFileSync(certPath));
-    return /DNS:\*\.[^.,\s]+(,|$)/.test(cert.subjectAltName ?? "");
-  } catch {
-    return true;
-  }
-}
-
-/**
  * Check whether a certificate uses a strong signature algorithm.
  * Reject SHA-1 signatures to avoid OpenSSL "ca md too weak" failures.
  *
@@ -262,18 +285,6 @@ function isCertSignatureStrong(certPath: string): boolean {
     // SHA-1 variants: sha1WithRSAEncryption, ecdsa-with-SHA1, etc.
     // SHA-256+ variants do not contain "sha1" as a substring.
     return !algo.includes("sha1");
-  } catch {
-    return false;
-  }
-}
-
-/** Check asynchronously whether a certificate uses a non-SHA-1 signature algorithm. */
-async function isCertSignatureStrongAsync(certPath: string): Promise<boolean> {
-  try {
-    const text = await opensslAsync(["x509", "-in", certPath, "-noout", "-text"]);
-    const match = text.match(/Signature Algorithm:\s*(\S+)/i);
-    if (!match) return false;
-    return !match[1].toLowerCase().includes("sha1");
   } catch {
     return false;
   }
@@ -366,29 +377,93 @@ function backdatedNotBeforeArgs(): string[] {
   return ["-not_before", start.replace(/[-:T]/g, "").slice(0, 14) + "Z"];
 }
 
-const execFileAsync = promisify(execFileCb);
-
 /**
  * Run openssl asynchronously and return stdout. Throws on non-zero exit.
  * Used for on-demand cert generation in the SNI callback to avoid blocking
  * the event loop.
  */
-async function opensslAsync(args: string[]): Promise<string> {
-  try {
-    const extraEnv = getOpensslEnv();
-    const { stdout } = await execFileAsync("openssl", args, {
-      encoding: "utf-8",
-      timeout: OPENSSL_TIMEOUT_MS,
-      windowsHide: true,
-      ...(extraEnv && Object.keys(extraEnv).length > 0
-        ? { env: { ...process.env, ...extraEnv } }
-        : {}),
+async function opensslAsync(
+  args: string[],
+  options?: { input?: string | Buffer; stdinFd?: number }
+): Promise<string> {
+  const extraEnv = getOpensslEnv();
+  const env =
+    extraEnv && Object.keys(extraEnv).length > 0 ? { ...process.env, ...extraEnv } : undefined;
+  if (options?.stdinFd !== undefined) {
+    const stdinFd = options.stdinFd;
+    return new Promise<string>((resolve, reject) => {
+      const child = spawn("openssl", args, {
+        stdio: [stdinFd, "pipe", "pipe"],
+        windowsHide: true,
+        ...(env ? { env } : {}),
+      });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const finish = (err: Error | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(stdout);
+      };
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          void 0;
+        }
+        finish(
+          new Error(
+            `openssl failed: timed out after ${OPENSSL_TIMEOUT_MS}ms\n\n${opensslErrorMessage()}`
+          )
+        );
+      }, OPENSSL_TIMEOUT_MS);
+      child.stdout?.setEncoding("utf-8");
+      child.stderr?.setEncoding("utf-8");
+      child.stdout?.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr?.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      child.on("error", (err) => {
+        finish(new Error(`openssl failed: ${err.message}\n\n${opensslErrorMessage()}`));
+      });
+      child.on("close", (code, signal) => {
+        if (code === 0) {
+          finish(null);
+          return;
+        }
+        const detail = stderr.trim() || `exit code ${code ?? signal ?? "unknown"}`;
+        finish(new Error(`openssl failed: ${detail}\n\n${opensslErrorMessage()}`));
+      });
     });
-    return stdout;
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`openssl failed: ${message}\n\n${opensslErrorMessage()}`);
   }
+  return new Promise<string>((resolve, reject) => {
+    const child = execFileCb(
+      "openssl",
+      args,
+      {
+        encoding: "utf-8",
+        timeout: OPENSSL_TIMEOUT_MS,
+        windowsHide: true,
+        ...(env ? { env } : {}),
+      },
+      (err, stdout) => {
+        if (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          reject(new Error(`openssl failed: ${message}\n\n${opensslErrorMessage()}`));
+          return;
+        }
+        resolve(stdout);
+      }
+    );
+    if (options?.input !== undefined && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(options.input);
+    }
+  });
 }
 
 /** Async version of backdatedNotBeforeArgs. */
@@ -1414,22 +1489,87 @@ const DYNAMIC_CERT_REFILL_MS = 15_000;
 /** Bound distinct in-flight disk loads and signing jobs, including registered names. */
 const MAX_PENDING_CERTIFICATES = 32;
 
+function randomPositiveSerialHex(): string {
+  const bytes = crypto.randomBytes(16);
+  bytes[0] = (bytes[0] & 0x7f) | 0x01;
+  return `0x${bytes.toString("hex")}`;
+}
+
+type HostCertSignResult =
+  | { rotated: true }
+  | { rotated: false; cert: Buffer; key: Buffer; ca: Buffer };
+
+function readCurrentCAFingerprint(stateDir: string): string | null {
+  try {
+    return withTrustedStateDir(stateDir, (handle) => {
+      const currentCa = handle.readFile(CA_CERT_FILE);
+      return currentCa ? new crypto.X509Certificate(currentCa).fingerprint256 : null;
+    });
+  } catch {
+    return null;
+  }
+}
+
 async function signHostCertAsync(
   stateDir: string,
-  outputDir: string,
   hostname: string,
-  includeWildcard: boolean
-): Promise<{ certPath: string; keyPath: string }> {
-  const caKeyPath = path.join(stateDir, CA_KEY_FILE);
-  const caCertPath = path.join(stateDir, CA_CERT_FILE);
-  const safeName = sanitizeHostForFilename(hostname);
-  const keyPath = path.join(outputDir, `${safeName}-key.pem`);
-  const certPath = path.join(outputDir, `${safeName}.pem`);
-  const csrPath = path.join(outputDir, `${safeName}.csr`);
-  const extPath = path.join(outputDir, `${safeName}-ext.cnf`);
-  const srlPath = path.join(stateDir, "ca.srl");
+  includeWildcard: boolean,
+  persist: boolean
+): Promise<HostCertSignResult> {
+  const useStdinFd = process.platform !== "win32";
+  const snapshot = await withTrustedStateDirAsync(stateDir, (handle) =>
+    handle.withLockAsync(CA_LOCK_DIR, () => {
+      const caCert = handle.readFile(CA_CERT_FILE);
+      if (caCert === null) {
+        throw new Error(`Missing certificate file: ${path.join(stateDir, CA_CERT_FILE)}`);
+      }
+      const caKeyFd = handle.openReadFile(CA_KEY_FILE);
+      if (caKeyFd === null) {
+        throw new Error(`Missing certificate file: ${path.join(stateDir, CA_KEY_FILE)}`);
+      }
+      try {
+        const caFingerprint = new crypto.X509Certificate(caCert).fingerprint256;
+        if (!useStdinFd) {
+          fs.closeSync(caKeyFd);
+          return {
+            caCert,
+            caKeyFd: null as number | null,
+            caFingerprint,
+            caKeyPath: path.join(handle.canonical, CA_KEY_FILE),
+          };
+        }
+        return {
+          caCert,
+          caKeyFd,
+          caFingerprint,
+          caKeyPath: path.join(handle.canonical, CA_KEY_FILE),
+        };
+      } catch (error) {
+        try {
+          fs.closeSync(caKeyFd);
+        } catch {
+          void 0;
+        }
+        throw error;
+      }
+    })
+  );
 
+  let cert: Buffer;
+  let key: Buffer;
+  let stageDir: string | null = null;
   try {
+    stageDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "portless-host-cert-"));
+    if (process.platform !== "win32") {
+      await fs.promises.chmod(stageDir, 0o700);
+    }
+    const keyPath = path.join(stageDir, "leaf-key.pem");
+    const certPath = path.join(stageDir, "leaf.pem");
+    const csrPath = path.join(stageDir, "leaf.csr");
+    const extPath = path.join(stageDir, "leaf-ext.cnf");
+    const stageCaPath = path.join(stageDir, "ca.pem");
+
+    await fs.promises.writeFile(stageCaPath, snapshot.caCert, { mode: 0o600 });
     await withPrivateFileMode(() =>
       opensslAsync(["ecparam", "-genkey", "-name", "prime256v1", "-noout", "-out", keyPath])
     );
@@ -1451,89 +1591,129 @@ async function signHostCertAsync(
         "keyUsage=digitalSignature,keyEncipherment",
         "extendedKeyUsage=serverAuth",
         `subjectAltName=${sans.join(",")}`,
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
+      { mode: 0o600 }
     );
 
-    if (!fs.existsSync(srlPath)) {
-      await fs.promises.writeFile(
-        srlPath,
-        crypto.randomUUID().replace(/-/g, "").slice(0, 16).toUpperCase() + "\n"
+    try {
+      await opensslAsync(
+        [
+          "x509",
+          "-req",
+          "-sha256",
+          "-in",
+          csrPath,
+          "-CA",
+          stageCaPath,
+          "-CAkey",
+          useStdinFd ? "/dev/stdin" : snapshot.caKeyPath,
+          "-set_serial",
+          randomPositiveSerialHex(),
+          "-out",
+          certPath,
+          ...(await backdatedNotBeforeArgsAsync()),
+          "-days",
+          SERVER_VALIDITY_DAYS.toString(),
+          "-extfile",
+          extPath,
+        ],
+        useStdinFd && snapshot.caKeyFd !== null ? { stdinFd: snapshot.caKeyFd } : undefined
       );
+    } catch (error) {
+      if (!useStdinFd) {
+        let currentFingerprint: string | null = null;
+        try {
+          currentFingerprint = await withTrustedStateDirAsync(stateDir, (handle) =>
+            handle.withLockAsync(CA_LOCK_DIR, () => {
+              const currentCa = handle.readFile(CA_CERT_FILE);
+              return currentCa ? new crypto.X509Certificate(currentCa).fingerprint256 : null;
+            })
+          );
+        } catch {
+          currentFingerprint = null;
+        }
+        if (currentFingerprint !== null && currentFingerprint !== snapshot.caFingerprint) {
+          return { rotated: true };
+        }
+      }
+      throw error;
     }
-    await opensslAsync([
-      "x509",
-      "-req",
-      "-sha256",
-      "-in",
-      csrPath,
-      "-CA",
-      caCertPath,
-      "-CAkey",
-      caKeyPath,
-      "-CAserial",
-      srlPath,
-      "-out",
-      certPath,
-      ...(await backdatedNotBeforeArgsAsync()),
-      "-days",
-      SERVER_VALIDITY_DAYS.toString(),
-      "-extfile",
-      extPath,
+    [cert, key] = await Promise.all([
+      fs.promises.readFile(certPath),
+      fs.promises.readFile(keyPath),
     ]);
-    await fs.promises.chmod(keyPath, 0o600);
-    await fs.promises.chmod(certPath, 0o644);
-    fixOwnership(keyPath, certPath, srlPath);
-  } catch (error) {
-    await Promise.all([
-      fs.promises.rm(certPath, { force: true }).catch(() => undefined),
-      fs.promises.rm(keyPath, { force: true }).catch(() => undefined),
-    ]);
-    throw error;
   } finally {
-    await Promise.all([
-      fs.promises.rm(csrPath, { force: true }).catch(() => undefined),
-      fs.promises.rm(extPath, { force: true }).catch(() => undefined),
-    ]);
+    if (snapshot.caKeyFd !== null) {
+      try {
+        fs.closeSync(snapshot.caKeyFd);
+      } catch {
+        void 0;
+      }
+    }
+    if (stageDir !== null) {
+      await fs.promises.rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
-  return { certPath, keyPath };
+  if (!isCertIssuedByPem(cert, snapshot.caCert)) {
+    return { rotated: true };
+  }
+
+  if (persist) {
+    const safeName = sanitizeHostForFilename(hostname);
+    let rotated = false;
+    await withTrustedStateDirAsync(stateDir, (handle) =>
+      handle.withLockAsync(CA_LOCK_DIR, () => {
+        const currentCa = handle.readFile(CA_CERT_FILE);
+        if (!currentCa) {
+          rotated = true;
+          return;
+        }
+        let currentFingerprint: string;
+        try {
+          currentFingerprint = new crypto.X509Certificate(currentCa).fingerprint256;
+        } catch {
+          rotated = true;
+          return;
+        }
+        if (currentFingerprint !== snapshot.caFingerprint) {
+          rotated = true;
+          return;
+        }
+        const host = handle.openSubdir(HOST_CERTS_DIR, { create: true, mode: 0o755 });
+        try {
+          host.writeAtomicFile(`${safeName}-key.pem`, key, 0o600);
+          host.writeAtomicFile(`${safeName}.pem`, cert, 0o644);
+        } finally {
+          host.close();
+        }
+      })
+    );
+    if (rotated) return { rotated: true };
+  } else if (readCurrentCAFingerprint(stateDir) !== snapshot.caFingerprint) {
+    return { rotated: true };
+  }
+
+  return { rotated: false, cert, key, ca: snapshot.caCert };
 }
 
 /**
  * Generate a certificate for a specific hostname, signed by the local CA.
- * Certs are cached on disk in the host-certs subdirectory.
- *
- * Uses async openssl calls to avoid blocking the event loop, since this
- * runs on demand inside the SNI callback during TLS handshakes.
+ * Certs are cached atomically inside the verified host-certs subdirectory.
  */
 async function generateHostCertAsync(
   stateDir: string,
   hostname: string
-): Promise<{ certPath: string; keyPath: string }> {
-  const hostDir = path.join(stateDir, HOST_CERTS_DIR);
-  if (!fs.existsSync(hostDir)) {
-    await fs.promises.mkdir(hostDir, { recursive: true, mode: 0o755 });
-    fixOwnership(hostDir);
-  }
-  return signHostCertAsync(stateDir, hostDir, hostname, true);
+): Promise<HostCertSignResult> {
+  return signHostCertAsync(stateDir, hostname, true, true);
 }
 
 /** Generate an in-memory-only host certificate without persisting anything in host-certs. */
 async function generateEphemeralHostCertAsync(
   stateDir: string,
   hostname: string
-): Promise<{ cert: Buffer; key: Buffer }> {
-  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "portless-ephemeral-cert-"));
-  try {
-    const generated = await signHostCertAsync(stateDir, tmpDir, hostname, false);
-    const [cert, key] = await Promise.all([
-      fs.promises.readFile(generated.certPath),
-      fs.promises.readFile(generated.keyPath),
-    ]);
-    return { cert, key };
-  } finally {
-    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
-  }
+): Promise<HostCertSignResult> {
+  return signHostCertAsync(stateDir, hostname, false, false);
 }
 
 /** Configuration for bounded per-hostname TLS certificate issuance. */
@@ -1596,7 +1776,6 @@ export class CertIssuer {
     const cache = new Map<string, tls.SecureContext>();
     const ephemeralCache = new Map<string, tls.SecureContext>();
     const pending = new Map<string, Promise<tls.SecureContext>>();
-    const hostDir = path.join(stateDir, HOST_CERTS_DIR);
     let dynamicTokens = DYNAMIC_CERT_BURST;
     let lastDynamicRefill = Date.now();
     let signQueue: Promise<void> = Promise.resolve();
@@ -1640,62 +1819,122 @@ export class CertIssuer {
 
     const prune = (safeName: string) => {
       try {
-        const protectedNames = new Set([...pending.keys()].map(sanitizeHostForFilename));
-        protectedNames.add(safeName);
-        const entries = fs
-          .readdirSync(hostDir)
-          .filter((file) => file.endsWith(".pem") && !file.endsWith("-key.pem"))
-          .map((file) => {
-            try {
-              return {
-                base: file.slice(0, -4),
-                mtime: fs.statSync(path.join(hostDir, file)).mtimeMs,
-              };
-            } catch {
-              return undefined;
-            }
-          })
-          .filter((entry): entry is { base: string; mtime: number } => entry !== undefined);
-        let excess = entries.length - maxDiskEntries;
-        for (const entry of entries.sort((a, b) => a.mtime - b.mtime)) {
-          if (excess <= 0) break;
-          if (protectedNames.has(entry.base)) continue;
+        withTrustedStateDir(stateDir, (handle) => {
+          const host = handle.openSubdir(HOST_CERTS_DIR);
+          if (!host) return;
           try {
-            fs.unlinkSync(path.join(hostDir, `${entry.base}.pem`));
-            excess--;
-          } catch {
-            continue;
+            const protectedNames = new Set([...pending.keys()].map(sanitizeHostForFilename));
+            protectedNames.add(safeName);
+            const entries = host
+              .listEntries()
+              .filter((file) => file.endsWith(".pem") && !file.endsWith("-key.pem"))
+              .map((file) => {
+                try {
+                  const stat = fs.lstatSync(host.entryPath(file));
+                  if (!stat.isFile()) return undefined;
+                  return {
+                    base: file.slice(0, -4),
+                    mtime: stat.mtimeMs,
+                  };
+                } catch {
+                  return undefined;
+                }
+              })
+              .filter((entry): entry is { base: string; mtime: number } => entry !== undefined);
+            let excess = entries.length - maxDiskEntries;
+            for (const entry of entries.sort((a, b) => a.mtime - b.mtime)) {
+              if (excess <= 0) break;
+              if (protectedNames.has(entry.base)) continue;
+              try {
+                host.removeFile(`${entry.base}.pem`);
+                excess--;
+              } catch {
+                continue;
+              }
+              try {
+                host.removeFile(`${entry.base}-key.pem`);
+              } catch {
+                void 0;
+              }
+            }
+          } finally {
+            host.close();
           }
-          fs.rmSync(path.join(hostDir, `${entry.base}-key.pem`), { force: true });
-        }
+        });
       } catch {
         return;
       }
     };
 
-    const loadDiskCertAsync = async (
-      certPath: string,
-      keyPath: string
-    ): Promise<tls.SecureContext | null> => {
-      if (!fileExists(certPath) || !fileExists(keyPath)) return null;
+    const loadDiskCertAsync = async (safeName: string): Promise<tls.SecureContext | null> => {
+      let hostCert: Buffer | null = null;
+      let hostKey: Buffer | null = null;
+      let currentCa: Buffer | null = null;
+      try {
+        withTrustedStateDir(stateDir, (handle) => {
+          currentCa = handle.readFile(CA_CERT_FILE);
+          const host = handle.openSubdir(HOST_CERTS_DIR);
+          if (!host) return;
+          try {
+            hostCert = host.readFile(`${safeName}.pem`);
+            hostKey = host.readFile(`${safeName}-key.pem`);
+          } finally {
+            host.close();
+          }
+        });
+      } catch {
+        return null;
+      }
+      if (!hostCert || !hostKey || !currentCa) return null;
+      let expectedFingerprint: string;
+      try {
+        expectedFingerprint = new crypto.X509Certificate(currentCa).fingerprint256;
+      } catch {
+        return null;
+      }
       if (
-        !isCertValid(certPath) ||
-        hasTldWildcardSan(certPath) ||
-        !(await isCertSignatureStrongAsync(certPath))
+        !isCertValidPem(hostCert) ||
+        hasTldWildcardSanPem(hostCert) ||
+        !isCertIssuedByPem(hostCert, currentCa) ||
+        !(await isCertSignatureStrongPemAsync(hostCert))
       ) {
         return null;
       }
+      if (readCurrentCAFingerprint(stateDir) !== expectedFingerprint) {
+        return null;
+      }
       try {
-        const [hostCert, hostKey] = await Promise.all([
-          fs.promises.readFile(certPath),
-          fs.promises.readFile(keyPath),
-        ]);
         const ctx = tls.createSecureContext({
-          cert: ca ? Buffer.concat([hostCert, ca]) : hostCert,
+          cert: Buffer.concat([hostCert, currentCa]),
           key: hostKey,
         });
-        const now = new Date();
-        await fs.promises.utimes(certPath, now, now).catch(() => undefined);
+        try {
+          withTrustedStateDir(stateDir, (handle) => {
+            const host = handle.openSubdir(HOST_CERTS_DIR);
+            if (!host) return;
+            try {
+              const now = new Date();
+              if (process.platform === "win32") {
+                const certPath = host.entryPath(`${safeName}.pem`);
+                if (!fs.lstatSync(certPath).isSymbolicLink()) {
+                  fs.utimesSync(certPath, now, now);
+                }
+              } else {
+                const certFd = host.openReadFile(`${safeName}.pem`);
+                if (certFd === null) return;
+                try {
+                  fs.futimesSync(certFd, now, now);
+                } finally {
+                  fs.closeSync(certFd);
+                }
+              }
+            } finally {
+              host.close();
+            }
+          });
+        } catch {
+          void 0;
+        }
         return ctx;
       } catch {
         return null;
@@ -1771,11 +2010,9 @@ export class CertIssuer {
         return;
       }
       const safeName = sanitizeHostForFilename(name);
-      const certPath = path.join(hostDir, `${safeName}.pem`);
-      const keyPath = path.join(hostDir, `${safeName}-key.pem`);
 
       const promise = (async () => {
-        const diskCtx = await loadDiskCertAsync(certPath, keyPath);
+        const diskCtx = await loadDiskCertAsync(safeName);
         if (diskCtx) {
           rememberIn(cache, name, diskCtx, maxMemoryEntries);
           return diskCtx;
@@ -1790,12 +2027,18 @@ export class CertIssuer {
             );
           }
           try {
-            const { cert: hostCert, key: hostKey } = await enqueueSign(() =>
-              generateEphemeralHostCertAsync(stateDir, name)
-            );
+            let issued = await enqueueSign(() => generateEphemeralHostCertAsync(stateDir, name));
+            if (issued.rotated) {
+              cache.clear();
+              ephemeralCache.clear();
+              issued = await enqueueSign(() => generateEphemeralHostCertAsync(stateDir, name));
+            }
+            if (issued.rotated) {
+              throw new Error("CA certificate rotated during host certificate signing");
+            }
             const ctx = tls.createSecureContext({
-              cert: ca ? Buffer.concat([hostCert, ca]) : hostCert,
-              key: hostKey,
+              cert: Buffer.concat([issued.cert, issued.ca]),
+              key: issued.key,
             });
             rememberIn(ephemeralCache, name, ctx, MAX_EPHEMERAL_MEMORY_ENTRIES);
             return ctx;
@@ -1816,14 +2059,18 @@ export class CertIssuer {
           );
         }
         try {
-          const generated = await enqueueSign(() => generateHostCertAsync(stateDir, name));
-          const [hostCert, hostKey] = await Promise.all([
-            fs.promises.readFile(generated.certPath),
-            fs.promises.readFile(generated.keyPath),
-          ]);
+          let issued = await enqueueSign(() => generateHostCertAsync(stateDir, name));
+          if (issued.rotated) {
+            cache.clear();
+            ephemeralCache.clear();
+            issued = await enqueueSign(() => generateHostCertAsync(stateDir, name));
+          }
+          if (issued.rotated) {
+            throw new Error("CA certificate rotated during host certificate signing");
+          }
           const ctx = tls.createSecureContext({
-            cert: ca ? Buffer.concat([hostCert, ca]) : hostCert,
-            key: hostKey,
+            cert: Buffer.concat([issued.cert, issued.ca]),
+            key: issued.key,
           });
           ephemeralCache.delete(name);
           rememberIn(cache, name, ctx, maxMemoryEntries);
