@@ -112,7 +112,7 @@ an SSH tunnel. Restart the proxy daemon after upgrading portless.
 
 In a monorepo run, whether portless starts the apps directly or through Turbo, every proxied app receives `PORTLESS_URL_<APP>` for every proxied app, including itself. The suffix is the app's base name uppercased with dots and hyphens replaced by underscores, so `api.myrepo` becomes `PORTLESS_URL_API_MYREPO`. The variable name stays the same across git worktrees while the value carries the worktree prefix. If two apps differ only in punctuation, such as `web.api` and `web-api`, the first keeps the variable and portless warns about the second. An app whose dev script invokes `portless` directly registers its own route and gets no variable.
 
-Outside a monorepo run, use `portless get <name>` for a URL, or export it into the variable your code reads with `eval "$(portless env APP_URL=api)"`. Add `--running` to `portless get` when a script should fail instead of using a URL nothing serves: it exits 1 and writes `No active route for <hostname>` to stderr.
+Outside a monorepo run, use `portless get <name>` for a URL, or export it into the variable your code reads with `eval "$(portless env APP_URL=api)"`. Add `--running` to `portless get` when a script should fail instead of using a URL nothing serves: when no live route matches, it exits 1 and writes `No active route for <hostname>` to stderr. A live route whose recorded directory is gone still counts as active, so pass `--json` and check that `state` is not `"live-missing-dir"` when the script needs a working checkout. When routes or config cannot be read, it exits 3 instead of reporting a miss.
 
 ## Configuration
 

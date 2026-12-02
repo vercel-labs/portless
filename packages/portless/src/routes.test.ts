@@ -1732,19 +1732,35 @@ describe("RouteStore", () => {
       expect(store.findActiveRoute("retired.localhost")).toBeUndefined();
     });
 
-    it("returns undefined for a corrupt routes file", () => {
+    it("throws RoutesFileError for a corrupt routes file", () => {
       store.ensureDir();
       fs.writeFileSync(store.getRoutesPath(), "not json");
-      expect(store.findActiveRoute("app.localhost")).toBeUndefined();
+      expect(() => store.findActiveRoute("app.localhost")).toThrow(RoutesFileError);
+      expect(fs.readFileSync(store.getRoutesPath(), "utf-8")).toBe("not json");
+    });
+
+    it("returns undefined when the state directory does not exist", () => {
+      const missingStore = new RouteStore(path.join(tmpDir, "missing", "state"));
+      expect(missingStore.findActiveRoute("app.localhost")).toBeUndefined();
+    });
+
+    it("throws when routes.json is not a regular file", () => {
+      store.ensureDir();
+      fs.mkdirSync(store.getRoutesPath());
+      expect(() => store.findActiveRoute("app.localhost")).toThrow(
+        /Refusing non-regular file|Could not read routes file/
+      );
     });
 
     it.skipIf(process.platform === "win32")(
-      "returns undefined when the state directory cannot be trusted",
+      "throws when the state directory cannot be trusted",
       async () => {
         await store.register({ hostnames: ["app.localhost"], pid: process.pid, port: 4001 });
         fs.chmodSync(tmpDir, 0o777);
         try {
-          expect(store.findActiveRoute("app.localhost")).toBeUndefined();
+          expect(() => store.findActiveRoute("app.localhost")).toThrow(
+            /Cannot use state directory/
+          );
         } finally {
           fs.chmodSync(tmpDir, 0o755);
         }

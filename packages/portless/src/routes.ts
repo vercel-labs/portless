@@ -447,18 +447,12 @@ export class RouteStore {
     return this.loadTrustedRoutes(options);
   }
 
-  /** The live route a hostname resolves to in the trusted table, if any. */
+  /**
+   * The live route a hostname resolves to in the trusted table, if any.
+   * Throws when the state directory cannot be trusted or the routes file cannot be read.
+   */
   findActiveRoute(hostname: string): RouteMapping | undefined {
-    const opened = openTrustedStateDir(this.dir);
-    if (opened.status !== "ok") return undefined;
-    try {
-      return findActiveRouteEntry(this.readRoutesFile(opened.handle).routes, hostname);
-    } catch (err) {
-      if (err instanceof RoutesFileError) return undefined;
-      throw err;
-    } finally {
-      opened.handle.close();
-    }
+    return findActiveRouteEntry(this.loadTrustedRoutes(), hostname);
   }
 
   /**

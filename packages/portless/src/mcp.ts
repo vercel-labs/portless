@@ -148,7 +148,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "get",
     "Get app URL",
-    'Print the URL for an app name using PORTLESS_PREFIX, worktree config, and git worktree detection. In each project directory, config is read from portless.json, then .config/portless.json, then the package.json portless key. Worktree options come from the current directory and workspace root defaults, not the named app; use cwd to select a package. Invalid config fails instead of returning a guessed URL. The hostname layout uses a template, flat name, matching base suffix, or default prefix, in that order. Template and flat labels over 63 characters are shortened with a stable hash. In a linked worktree, worktree.prefix "directory" uses the worktree directory name as the label. The app does not need to be running, unless running is true, which requires an active route and fails with an error and no stdout when nothing serves the resolved hostname. With json, an active route also reports the port and the recorded cwd, worktreeRoot, and branch, plus state "live-missing-dir" when that directory is missing.',
+    'Print the URL for an app name using PORTLESS_PREFIX, worktree config, and git worktree detection. In each project directory, config is read from portless.json, then .config/portless.json, then the package.json portless key. Worktree options come from the current directory and workspace root defaults, not the named app; use cwd to select a package. Invalid config fails instead of returning a guessed URL. The hostname layout uses a template, flat name, matching base suffix, or default prefix, in that order. Template and flat labels over 63 characters are shortened with a stable hash. In a linked worktree, worktree.prefix "directory" uses the worktree directory name as the label. The app does not need to be running, unless running is true, which requires an active route and fails with an error and no stdout when nothing serves the resolved hostname. Under running, a live route whose recorded directory is gone still counts as active, so check state in the JSON result when the checkout matters. Unreadable or corrupt routes, an untrusted state directory, or an invalid config or hostname fail with the read error (CLI exit 3) instead of reporting a miss. With json, an active route also reports the port and the recorded cwd, worktreeRoot, and branch, plus state "live-missing-dir" when that directory is missing.',
     {
       name: NAME_PROPERTY,
       noWorktree: {
@@ -159,7 +159,7 @@ export const TOOLS: ToolDef[] = [
       running: {
         type: "boolean",
         description:
-          "Require an active route; fail with no stdout when nothing serves the resolved hostname.",
+          "Require an active route; fail with no stdout when nothing serves the resolved hostname (CLI exit 1). A live route whose recorded directory is gone still counts as active (check state in the JSON result when that matters). Unreadable or corrupt routes or an untrusted state directory fail with the read error (CLI exit 3) instead of reporting a miss.",
       },
       json: {
         type: "boolean",
@@ -1054,7 +1054,7 @@ export function printMcpHelp(): void {
       "",
       "Common tools:",
       "  list            List active routes (json: true for JSON, origin and live-missing-dir per route).",
-      "  get             Print an app URL (json: true adds port and origin; running: true requires an active route).",
+      "  get             Print an app URL (json: true adds port and origin; running: true requires an active route; a live route with a missing directory counts, read errors exit 3).",
       "  env             Print environment variables for sibling processes.",
       "  alias_add       Register a static route with an optional HTTP or HTTPS upstream.",
       "  tools_profiles  Show active and available profiles.",

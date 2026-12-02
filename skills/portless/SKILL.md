@@ -410,7 +410,7 @@ On macOS, `portless service install` replaces Homebrew `Cellar` paths for Node a
 
 ## CLI Reference
 
-Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcommand, an app flag such as `--cloudflare` or `--script` on a command it does not affect, conflicting flags such as `--https` with `--no-tls`, missing value or argument, extra argument, or a command that needs `--yes` without a terminal). Wrapped commands keep their own exit code. Value flags for `run`, named apps, and `service install` accept either `--flag value` or `--flag=value`.
+Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcommand, an app flag such as `--cloudflare` or `--script` on a command it does not affect, conflicting flags such as `--https` with `--no-tls`, missing value or argument, extra argument, or a command that needs `--yes` without a terminal). Wrapped commands keep their own exit code. `portless get --running` exits `3` when routes or config cannot be read or trusted, so a read failure does not look like an inactive route. Value flags for `run`, named apps, and `service install` accept either `--flag value` or `--flag=value`.
 
 | Command                                           | Description                                                                         |
 | ------------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -426,7 +426,7 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 | `portless <name> <cmd> [args...]`                 | Run app at `https://<name>.localhost` (auto-starts proxy)                           |
 | `portless get <name>`                             | Print URL for a service (for cross-service wiring)                                  |
 | `portless get <name> --no-worktree`               | Print URL without worktree config or naming                                         |
-| `portless get <name> --running`                   | Exit 1 when no active route serves the resolved hostname                            |
+| `portless get <name> --running`                   | Exit 1 when nothing serves the hostname; exit 3 when routes cannot be read          |
 | `portless get <name> --json`                      | Print name, hostname, URL, origin fields, and route state as JSON                   |
 | `portless env`                                    | Print shell exports for sibling processes (CA trust, LAN mode)                      |
 | `portless env <name>`                             | Also export `PORTLESS_URL` for a service                                            |
@@ -489,7 +489,7 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 
 `portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. A live route whose recorded directory no longer exists is reported and kept without signaling its PID; stop the process yourself, or override the route with `portless run --force`. Prune and clean stop recorded ngrok, cloudflared, and NetBird tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
 
-`portless get <name>` prints a composed URL and exits 0 whether or not anything serves that hostname. With `--running`, it requires an active route for the resolved hostname: a match prints the URL (or JSON with `--json`) and exits 0, and a miss prints nothing to stdout, writes `No active route for <hostname>` to stderr, and exits 1. Usage errors exit 2. JSON output includes `cwd`, `worktreeRoot`, and `branch` when the route records them, and `state: "live-missing-dir"` when the owning process is alive but its recorded directory is gone.
+`portless get <name>` prints a composed URL and exits 0 whether or not anything serves that hostname. With `--running`, it requires an active route for the resolved hostname: a match prints the URL (or JSON with `--json`) and exits 0, and a miss prints nothing to stdout, writes `No active route for <hostname>` to stderr, and exits 1. A live route whose owning process is running but whose recorded directory is gone still counts as active, so a script that needs a working checkout should pass `--json` and check that `state` is not `"live-missing-dir"`. When `routes.json` is unreadable or corrupt, the state directory is untrusted, or the config or hostname is invalid, it prints nothing to stdout, writes the error naming the file, directory, or hostname to stderr, and exits 3. Usage errors exit 2. JSON output includes `cwd`, `worktreeRoot`, and `branch` when the route records them.
 
 App ports referenced by stale Tailscale Serve or Funnel records stay reserved, even after the dev server stops. Automatic assignment skips them, and fixed-port registration refuses them even with `--force`. Run `portless prune` to clean up stale shares before reusing their ports.
 

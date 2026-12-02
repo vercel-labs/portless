@@ -3855,7 +3855,7 @@ PORTLESS_PREFIX="" skips worktree naming.
   BACKEND_URL=$(portless get backend)
 
 ${colors.bold("Options:")}
-  --running              Require an active route; exit 1 with no stdout if none matches
+  --running              Require an active route; exit 1 with no stdout if none matches, or exit 3 if routes or config cannot be read. A live route whose recorded directory is gone still counts as active; check state in --json
   --no-worktree          Skip config loading and worktree naming
   --json                 Print name, hostname, URL, and active route details as JSON
   --help, -h             Show this help
@@ -3864,7 +3864,7 @@ ${colors.bold("Examples:")}
   portless get backend                  # -> https://backend.localhost
   portless get backend                  # in worktree -> https://auth.backend.localhost
   portless get backend --no-worktree    # -> https://backend.localhost (skip worktree)
-  portless get backend --running        # exit 1 if backend is not active
+  portless get backend --running        # exit 1 if inactive, 3 if state or config cannot be read
 `);
 }
 
@@ -3883,18 +3883,36 @@ async function handleGet(args: string[]): Promise<void> {
   const skipWorktree = parsed.has("--no-worktree");
   const json = parsed.has("--json");
   const requireRunning = parsed.has("--running");
-  const appConfig = skipWorktree ? null : loadAppConfig();
-  const worktree = resolveWorktreeNaming({
-    config: appConfig?.worktree,
-    override: skipWorktree ? null : undefined,
-  });
-  const { dir, port, tls, tlds } = await discoverState();
-  const hostname = buildHostnames({ baseName: name, naming: worktree }, tlds)[0]!;
-  const url = formatUrl(hostname, port, tls);
-  const activeRoute =
-    json || requireRunning
-      ? new RouteStore(dir, { onWarning: () => {} }).findActiveRoute(hostname)
-      : undefined;
+  let hostname = "";
+  let url = "";
+  let activeRoute: RouteMapping | undefined;
+  try {
+    const appConfig = skipWorktree
+      ? null
+      : loadAppConfig(process.cwd(), { throwOnInvalid: requireRunning });
+    const worktree = resolveWorktreeNaming({
+      config: appConfig?.worktree,
+      override: skipWorktree ? null : undefined,
+    });
+    const { dir, port, tls, tlds } = await discoverState();
+    hostname = buildHostnames({ baseName: name, naming: worktree }, tlds)[0]!;
+    url = formatUrl(hostname, port, tls);
+    if (requireRunning) {
+      activeRoute = new RouteStore(dir).findActiveRoute(hostname);
+    } else if (json) {
+      try {
+        activeRoute = new RouteStore(dir, { onWarning: () => {} }).findActiveRoute(hostname);
+      } catch {
+        activeRoute = undefined;
+      }
+    }
+  } catch (err) {
+    if (requireRunning && !(err instanceof UsageError)) {
+      console.error(colors.red("Error:"), err instanceof Error ? err.message : String(err));
+      process.exit(3);
+    }
+    throw err;
+  }
   if (requireRunning && !activeRoute) {
     console.error(colors.red(`No active route for ${hostname}`));
     process.exit(1);
@@ -5377,9 +5395,13 @@ type AppConfigWithSource = AppConfig & { source: LoadedConfig["source"] };
 
 /**
  * Load the app config for the current directory with workspace worktree and app
- * port defaults. Return the source used for app settings.
+ * port defaults, returning the source used for app settings. Invalid config exits
+ * with an error unless `throwOnInvalid` asks the caller to handle it.
  */
-function loadAppConfig(cwd: string = process.cwd()): AppConfigWithSource | null {
+function loadAppConfig(
+  cwd: string = process.cwd(),
+  options?: { throwOnInvalid?: boolean }
+): AppConfigWithSource | null {
   try {
     const loaded = loadConfig(cwd);
     const root = findWorkspaceRoot(cwd);
@@ -5412,6 +5434,7 @@ function loadAppConfig(cwd: string = process.cwd()): AppConfigWithSource | null 
     return { ...merged, source: loaded.source };
   } catch (err) {
     if (err instanceof ConfigValidationError) {
+      if (options?.throwOnInvalid) throw err;
       console.error(colors.red(`Error: ${err.message}`));
       process.exit(1);
     }

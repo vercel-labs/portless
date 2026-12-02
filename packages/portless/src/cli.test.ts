@@ -6238,6 +6238,52 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(composed.stdout.trim()).toMatch(/^https?:\/\/backend\.localhost(:\d+)?$/);
     });
 
+    it("exits 3 and names the routes file when --running cannot read routes.json", () => {
+      const options = { cwd: tmpDir, env: { ...getEnv(), PORTLESS_PREFIX: "" } };
+      const routePath = path.join(tmpDir, "routes.json");
+      fs.writeFileSync(routePath, "not json");
+
+      const corrupt = run(["get", "backend", "--running"], options);
+      expect(corrupt.status).toBe(3);
+      expect(corrupt.stdout).toBe("");
+      expect(corrupt.stderr).toContain(routePath);
+      expect(corrupt.stderr).not.toContain("No active route");
+      expect(fs.readFileSync(routePath, "utf-8")).toBe("not json");
+
+      const corruptJson = run(["get", "backend", "--running", "--json"], options);
+      expect(corruptJson.status).toBe(3);
+      expect(corruptJson.stdout).toBe("");
+
+      fs.writeFileSync(routePath, "[]");
+      fs.writeFileSync(path.join(tmpDir, "portless.json"), "{ invalid");
+      const badConfig = run(["get", "backend", "--running"], options);
+      expect(badConfig.status).toBe(3);
+      expect(badConfig.stdout).toBe("");
+      expect(badConfig.stderr).toContain("Invalid JSON");
+      fs.rmSync(path.join(tmpDir, "portless.json"));
+
+      if (process.platform !== "win32") {
+        fs.chmodSync(tmpDir, 0o777);
+        try {
+          const untrusted = run(["get", "backend", "--running"], options);
+          expect(untrusted.status).toBe(3);
+          expect(untrusted.stdout).toBe("");
+          expect(untrusted.stderr).toContain("Cannot use state directory");
+          expect(untrusted.stderr).toContain(tmpDir);
+        } finally {
+          fs.chmodSync(tmpDir, 0o755);
+        }
+      }
+
+      const missing = run(["get", "backend", "--running"], {
+        cwd: tmpDir,
+        env: { PORTLESS_STATE_DIR: path.join(tmpDir, "missing-state"), PORTLESS_PREFIX: "" },
+      });
+      expect(missing.status).toBe(1);
+      expect(missing.stdout).toBe("");
+      expect(missing.stderr).toContain("No active route for backend.localhost");
+    });
+
     it.skipIf(!hasGit())(
       "keeps the linked worktree directory label across a branch switch and detached HEAD",
       () => {

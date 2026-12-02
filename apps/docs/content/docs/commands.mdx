@@ -227,12 +227,12 @@ Print the URL for a service. Useful for wiring services together in scripts or e
 
 ```bash
 BACKEND_URL=$(portless get backend)
-portless get backend --running      # exits 1 when nothing serves backend
+portless get backend --running      # exits 1 when nothing serves backend, 3 when routes cannot be read
 ```
 
-Without `--running`, the command composes the URL and exits 0 whether or not anything serves that hostname. Use `portless get <name> --json` to print the input name, hostname, and URL as JSON. The output includes `port` when an active route matches the resolved hostname, plus `cwd`, `worktreeRoot`, and `branch` when the route records them, and `state: "live-missing-dir"` when the owning process is alive but its recorded directory no longer exists.
+Without `--running`, the command composes the URL and exits 0 whether or not anything serves that hostname. Use `portless get <name> --json` to print the input name, hostname, and URL as JSON. The output includes `port` when an active route matches the resolved hostname, plus `cwd`, `worktreeRoot`, and `branch` when the route records them, and `state: "live-missing-dir"` when the owning process is alive but its recorded directory no longer exists. If `routes.json` cannot be read, the JSON omits the route details.
 
-With `--running`, the command checks for an active route that matches the resolved hostname. A match prints the URL (or JSON with `--json`) and exits 0. A miss prints nothing to stdout, writes `No active route for <hostname>` to stderr, and exits 1. Usage errors still exit 2.
+With `--running`, the command checks for an active route that matches the resolved hostname. A match prints the URL (or JSON with `--json`) and exits 0. A live route also counts as active when its owning process is running but its recorded directory no longer exists, so a script that needs a working checkout should pass `--json` and check that `state` is not `"live-missing-dir"`. A miss prints nothing to stdout, writes `No active route for <hostname>` to stderr, and exits 1. When `routes.json` is corrupt or unreadable, the state directory is not trusted, or the config or hostname is invalid, the command prints nothing to stdout, writes the error naming the file, directory, or hostname to stderr, and exits 3, so a corrupt route table does not look like an inactive service. Usage errors still exit 2.
 
 Worktree config is read from the current directory, including workspace root defaults, not from the named service's package; `cd` into a package to use its per-app options. Use `--no-worktree` to skip config loading and all worktree naming, including `PORTLESS_PREFIX`. Without it, an invalid config in the current directory or workspace fails instead of printing a guessed URL.
 
@@ -621,4 +621,4 @@ portless --version
 
 ## Exit codes
 
-`portless` exits with `0` on success, `1` when a command fails, and `2` for a usage error: an unknown flag or subcommand, an app flag such as `--cloudflare` or `--script` on a command it does not affect, conflicting flags such as `--https` with `--no-tls`, a missing flag value or required argument, an extra argument, or a command that needs `--yes` when no terminal is attached. Scripts and CI can check the code to tell a typo from a real failure. `run`, named apps, and `compose` exit with the wrapped command's own code. Value flags for `run`, named apps, and `service install` accept either `--flag value` or `--flag=value`.
+`portless` exits with `0` on success, `1` when a command fails, and `2` for a usage error: an unknown flag or subcommand, an app flag such as `--cloudflare` or `--script` on a command it does not affect, conflicting flags such as `--https` with `--no-tls`, a missing flag value or required argument, an extra argument, or a command that needs `--yes` when no terminal is attached. Scripts and CI can check the code to tell a typo from a real failure. `run`, named apps, and `compose` exit with the wrapped command's own code. Value flags for `run`, named apps, and `service install` accept either `--flag value` or `--flag=value`. `portless get --running` uses `3` when the config or route state cannot be read or trusted, so scripts can tell a read failure from an inactive route (`1`).
