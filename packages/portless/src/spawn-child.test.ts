@@ -118,6 +118,28 @@ describe.skipIf(process.platform === "win32")("spawnChild on POSIX", () => {
     expect(written).toEqual(args);
   });
 
+  it("reports the PID of the command instead of the shell", async () => {
+    const child = spawnChild(
+      [process.execPath, "-e", "process.stdout.write(String(process.pid))"],
+      {
+        cwd: tmpDir,
+        stdio: ["ignore", "pipe", "ignore"],
+      }
+    );
+    let stdout = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (exitCode) => resolve(exitCode));
+    });
+
+    expect(code).toBe(0);
+    expect(stdout).toBe(String(child.pid));
+  });
+
   it("keeps a failed spawn from crashing when no caller listens for errors", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -216,6 +238,18 @@ describe("spawnChild on Windows", () => {
     expect(launchedCalls(calls)[0].command).toBe(path.resolve(binDir, "quoted.exe"));
   });
 
+  it("resolves relative PATH entries from the child working directory", () => {
+    const binDir = path.join(tmpDir, "relative-bin");
+    writeFile(path.join(binDir, "tool.exe"));
+
+    cliUtils.spawnChild(["tool"], {
+      env: { PATH: "relative-bin", PATHEXT: ".EXE" },
+      cwd: tmpDir,
+    });
+
+    expect(launchedCalls(calls)[0].command).toBe(path.join(binDir, "tool.exe"));
+  });
+
   it("routes .cmd and .bat shims through ComSpec with verbatim arguments", () => {
     const binDir = path.join(tmpDir, "space dir");
     const cmdPath = path.join(binDir, "run tool.cmd");
@@ -231,12 +265,12 @@ describe("spawnChild on Windows", () => {
     expect(launches).toHaveLength(2);
     for (const launch of launches) {
       expect(launch.command).toBe("/fake/cmd");
-      expect(launch.args.slice(0, 3)).toEqual(["/d", "/s", "/c"]);
-      expect(launch.args).toHaveLength(4);
+      expect(launch.args.slice(0, 4)).toEqual(["/d", "/v:off", "/s", "/c"]);
+      expect(launch.args).toHaveLength(5);
       expect(launch.options?.windowsVerbatimArguments).toBe(true);
     }
-    expect(firstCommandToken(launches[0].args[3])).toBe(path.resolve(cmdPath));
-    expect(firstCommandToken(launches[1].args[3])).toBe(path.resolve(batPath));
+    expect(firstCommandToken(launches[0].args[4])).toBe(path.resolve(cmdPath));
+    expect(firstCommandToken(launches[1].args[4])).toBe(path.resolve(batPath));
   });
 
   it("falls back to cmd.exe when ComSpec is not set", () => {
@@ -258,25 +292,38 @@ describe("spawnChild on Windows", () => {
     const [launch] = launchedCalls(calls);
     expect(launch.command).toBe("cmd.exe");
     expect(launch.options?.windowsVerbatimArguments).toBe(true);
-    expect(firstCommandToken(launch.args[3])).toBe(path.resolve(binDir, "longcmd.cmd"));
+    expect(firstCommandToken(launch.args[4])).toBe(path.resolve(binDir, "longcmd.cmd"));
   });
 
   it("uses a single cmd.exe quoting dialect that keeps arguments intact", () => {
     const binDir = path.join(tmpDir, "bin");
     const shim = path.join(binDir, "tool.cmd");
     writeFile(shim);
-    const args = ["plain", "hello world", "a&b", "a|b", "a^b", "a(b)", "100%", 'a"b', ""];
+    const trailingPath = "C:\\dir with space\\";
+    const args = [
+      "plain",
+      "hello world",
+      "a&b",
+      "a|b",
+      "a^b",
+      "a(b)",
+      "100%",
+      'a"b',
+      "",
+      trailingPath,
+    ];
 
     cliUtils.spawnChild(["tool", ...args], {
       env: { PATH: binDir, PATHEXT: ".CMD" },
       cwd: tmpDir,
     });
 
-    const commandLine = launchedCalls(calls)[0].args[3];
+    const commandLine = launchedCalls(calls)[0].args[4];
     const resolvedShim = path.resolve(shim);
     const quotedShim = /[\s"&|<>^()%!]/.test(resolvedShim)
       ? `"${resolvedShim.replace(/"/g, '""')}"`
       : resolvedShim;
+    const quotedTrailingPath = '"C:\\dir with space\\\\"';
     const expected = `"${[
       quotedShim,
       "plain",
@@ -288,10 +335,11 @@ describe("spawnChild on Windows", () => {
       '"100%"',
       '"a""b"',
       '""',
+      quotedTrailingPath,
     ].join(" ")}"`;
 
     expect(commandLine).toBe(expected);
-    expect(commandLine).not.toContain('\\"');
+    expect(commandLine.replace(quotedTrailingPath, "")).not.toContain('\\"');
   });
 
   it("prefers a .cmd shim over an extensionless POSIX shim", () => {
@@ -307,7 +355,7 @@ describe("spawnChild on Windows", () => {
     const launches = launchedCalls(calls);
     expect(launches).toHaveLength(1);
     expect(launches[0].command).toBe("cmd.exe");
-    expect(firstCommandToken(launches[0].args[3])).toBe(path.resolve(binDir, "pnpm.cmd"));
+    expect(firstCommandToken(launches[0].args[4])).toBe(path.resolve(binDir, "pnpm.cmd"));
   });
 
   it("never executes an extensionless shim directly", () => {
@@ -318,7 +366,7 @@ describe("spawnChild on Windows", () => {
 
     const [launch] = launchedCalls(calls);
     expect(launch.command).toBe("cmd.exe");
-    expect(firstCommandToken(launch.args[3])).toBe("shim");
+    expect(firstCommandToken(launch.args[4])).toBe("shim");
   });
 
   it("never resolves a directory as the executable", () => {
@@ -350,7 +398,7 @@ describe("spawnChild on Windows", () => {
     const launches = launchedCalls(calls);
     expect(launches[0].command).toBe(path.resolve(binDir, "tool.exe"));
     expect(launches[1].command).toBe("cmd.exe");
-    expect(firstCommandToken(launches[1].args[3])).toBe(path.resolve(binDir, "tool.cmd"));
+    expect(firstCommandToken(launches[1].args[4])).toBe(path.resolve(binDir, "tool.cmd"));
   });
 
   it("uses the default extension order when PATHEXT is missing or empty", () => {
@@ -384,7 +432,17 @@ describe("spawnChild on Windows", () => {
     const launches = launchedCalls(calls);
     expect(launches[0].command).toBe(path.resolve(appDir, "sub", "tool.exe"));
     expect(launches[1].command).toBe("cmd.exe");
-    expect(firstCommandToken(launches[1].args[3])).toBe(path.resolve(appDir, "sub", "runner.cmd"));
+    expect(firstCommandToken(launches[1].args[4])).toBe(path.resolve(appDir, "sub", "runner.cmd"));
+  });
+
+  it("prefers an existing explicit .exe over an appended PATHEXT extension", () => {
+    const executable = path.join(tmpDir, "tool.exe");
+    writeFile(executable);
+    writeFile(path.join(tmpDir, "tool.exe.cmd"));
+
+    cliUtils.spawnChild(["./tool.exe"], { env: { PATH: "", PATHEXT: ".CMD" }, cwd: tmpDir });
+
+    expect(launchedCalls(calls)[0].command).toBe(executable);
   });
 
   it("routes an explicit non-PATHEXT extension through cmd.exe", () => {
@@ -398,7 +456,7 @@ describe("spawnChild on Windows", () => {
 
     const [launch] = launchedCalls(calls);
     expect(launch.command).toBe("cmd.exe");
-    expect(firstCommandToken(launch.args[3])).toBe(path.resolve(binDir, "script.py"));
+    expect(firstCommandToken(launch.args[4])).toBe(path.resolve(binDir, "script.py"));
   });
 
   it("routes unresolved commands such as builtins through cmd.exe", () => {
@@ -412,7 +470,7 @@ describe("spawnChild on Windows", () => {
 
     const [launch] = launchedCalls(calls);
     expect(launch.command).toBe("cmd.exe");
-    expect(launch.args[3]).toBe('"echo "hello world""');
+    expect(launch.args[4]).toBe('"echo "hello world""');
   });
 
   it("normalizes Path and path casing into one PATH without mutating caller env", () => {
@@ -460,6 +518,31 @@ describe("spawnChild on Windows", () => {
     expect(process.listenerCount("exit")).toBe(baseline);
   });
 
+  it("ignores an asynchronous watcher launch error", () => {
+    cliUtils.spawnChild(["echo"], { env: { PATH: "" }, cwd: tmpDir });
+
+    const [watcher] = watcherCalls(calls);
+    expect(() => watcher.child.emit("error", new Error("watcher launch failed"))).not.toThrow();
+  });
+
+  it("stops remaining orphan watchers when an earlier watcher kill throws", () => {
+    const baseline = new Set(process.rawListeners("exit"));
+    const options = { env: { PATH: "" }, cwd: tmpDir };
+    cliUtils.spawnChild(["echo"], options);
+    cliUtils.spawnChild(["echo"], options);
+
+    const [first, second] = watcherCalls(calls);
+    const failKill = vi.spyOn(first.child, "kill").mockImplementationOnce(() => {
+      throw new Error("watcher kill failed");
+    });
+    const [stop] = process.rawListeners("exit").filter((listener) => !baseline.has(listener));
+
+    expect(stop).toBeDefined();
+    expect(() => stop.call(process, 0)).not.toThrow();
+    expect(failKill).toHaveBeenCalledTimes(1);
+    expect(second.child.killCalls).toBe(1);
+  });
+
   it("adds only one process exit listener for many concurrent children", () => {
     const binDir = path.join(tmpDir, "bin");
     writeFile(path.join(binDir, "tool.exe"));
@@ -497,13 +580,24 @@ describe("spawnChild on Windows", () => {
     expect(caller).toHaveBeenCalledTimes(1);
     expect(errorSpy).not.toHaveBeenCalled();
 
-    const prepended = cliUtils.spawnChild(["tool"], { env, cwd: tmpDir });
-    const onceCaller = vi.fn();
-    prepended.prependOnceListener("error", onceCaller);
-    prepended.emit("error", new Error("once handled"));
+    guarded.off("error", caller);
+    guarded.emit("error", new Error("caller removed"));
+    expect(errorSpy).toHaveBeenCalledWith("Failed to run tool: caller removed");
 
-    expect(onceCaller).toHaveBeenCalledTimes(1);
-    expect(errorSpy).not.toHaveBeenCalled();
+    for (const method of ["once", "prependOnceListener"] as const) {
+      errorSpy.mockClear();
+      const child = cliUtils.spawnChild(["tool"], { env, cwd: tmpDir });
+      const onceCaller = vi.fn();
+      child[method]("error", onceCaller);
+      child.emit("error", new Error("once handled"));
+
+      expect(onceCaller).toHaveBeenCalledTimes(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      child.emit("error", new Error("second error"));
+      expect(onceCaller).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledWith("Failed to run tool: second error");
+    }
   });
 
   it("rejects an empty argv", () => {

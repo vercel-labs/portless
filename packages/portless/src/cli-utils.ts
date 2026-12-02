@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import { errorMonitor, type EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
@@ -377,6 +378,7 @@ function watchParentOnWindows(
       ["-e", script, String(process.pid), String(childPid), String(spawnedAt)],
       { cwd: path.dirname(process.execPath), detached: true, stdio: "ignore", windowsHide: true }
     );
+    watcher.on("error", () => {});
     watcher.unref();
     return watcher;
   } catch {
@@ -387,8 +389,16 @@ function watchParentOnWindows(
 
 const orphanWatchers = new Set<ReturnType<typeof spawn>>();
 
+function killWatcher(watcher: ReturnType<typeof spawn>): void {
+  try {
+    watcher.kill();
+  } catch {
+    return;
+  }
+}
+
 function stopOrphanWatchers(): void {
-  for (const watcher of orphanWatchers) watcher.kill();
+  for (const watcher of orphanWatchers) killWatcher(watcher);
   orphanWatchers.clear();
 }
 
@@ -405,7 +415,7 @@ export function guardWindowsOrphans(child: ReturnType<typeof spawn>, spawnedAt: 
     child.removeListener("error", cleanup);
     orphanWatchers.delete(watcher);
     if (orphanWatchers.size === 0) process.removeListener("exit", stopOrphanWatchers);
-    watcher.kill();
+    killWatcher(watcher);
   };
   child.once("exit", cleanup);
   child.once("error", cleanup);
@@ -1404,7 +1414,7 @@ function buildChildEnv(
 function cmdEscape(arg: string): string {
   if (arg === "") return '""';
   if (!/[\s"&|<>^()%!]/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
+  return `"${arg.replace(/"/g, '""').replace(/(\\+)$/, "$1$1")}"`;
 }
 
 function buildCmdCommandLine(args: readonly string[]): string {
@@ -1441,14 +1451,13 @@ function resolveWindowsExecutable(
     if (!name || name === "." || name === "..") return null;
     const ext = path.extname(name).toLowerCase();
     const candidate = path.join(dir, name);
-    if (ext && exts.includes(ext)) {
-      return isExecutableFile(candidate) ? path.resolve(candidate) : null;
-    }
+    if (ext && isExecutableFile(candidate)) return path.resolve(candidate);
+    if (ext && exts.includes(ext)) return null;
     for (const patExt of exts) {
       const file = candidate + patExt;
       if (isExecutableFile(file)) return path.resolve(file);
     }
-    return ext && isExecutableFile(candidate) ? path.resolve(candidate) : null;
+    return null;
   }
 
   if (path.isAbsolute(cmd) || cmd.includes("\\") || cmd.includes("/") || /^[A-Za-z]:/.test(cmd)) {
@@ -1460,7 +1469,8 @@ function resolveWindowsExecutable(
   for (const rawDir of pathValue.split(path.delimiter)) {
     const dir = rawDir.trim().replace(/^"+|"+$/g, "");
     if (!dir) continue;
-    const hit = probeDir(dir, cmd, exts);
+    const resolvedDir = path.resolve(cwd ?? process.cwd(), dir);
+    const hit = probeDir(resolvedDir, cmd, exts);
     if (hit) return hit;
   }
   return null;
@@ -1509,14 +1519,14 @@ export function spawnChild(
     child =
       plan.kind === "direct"
         ? spawn(plan.file, plan.args, { stdio, env, cwd: options?.cwd })
-        : spawn(comSpec, ["/d", "/s", "/c", plan.commandLine], {
+        : spawn(comSpec, ["/d", "/v:off", "/s", "/c", plan.commandLine], {
             stdio,
             env,
             cwd: options?.cwd,
             windowsVerbatimArguments: true,
           });
   } else {
-    child = spawn("/bin/sh", ["-c", argv.map(shellEscape).join(" ")], {
+    child = spawn("/bin/sh", ["-c", `exec ${argv.map(shellEscape).join(" ")}`], {
       stdio,
       env,
       cwd: options?.cwd,
@@ -1525,14 +1535,23 @@ export function spawnChild(
   }
 
   guardWindowsOrphans(child, spawnedAt);
-  let hasCallerErrorListener = false;
-  child.on("error", (err) => {
-    if (!hasCallerErrorListener) {
+  const callerErrorListeners = new Set<unknown>();
+  child.on("error", () => {});
+  const events: EventEmitter = child;
+  events.on(errorMonitor, (err: Error) => {
+    if (callerErrorListeners.size === 0) {
       console.error(`Failed to run ${argv[0]}: ${err.message}`);
     }
   });
-  child.on("newListener", (event) => {
-    if (event === "error") hasCallerErrorListener = true;
+  child.on("newListener", (event, listener) => {
+    if (event === "error") callerErrorListeners.add(listener);
+  });
+  child.on("removeListener", (event) => {
+    if (event !== "error") return;
+    const activeListeners = new Set<unknown>(child.listeners("error"));
+    for (const listener of callerErrorListeners) {
+      if (!activeListeners.has(listener)) callerErrorListeners.delete(listener);
+    }
   });
   return child;
 }
