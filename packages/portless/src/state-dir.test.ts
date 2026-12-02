@@ -14,6 +14,8 @@ vi.mock("node:fs", async (importOriginal) => {
     statSync: vi.fn(actual.statSync),
     lstatSync: vi.fn(actual.lstatSync),
     readFileSync: vi.fn(actual.readFileSync),
+    mkdirSync: vi.fn(actual.mkdirSync),
+    unlinkSync: vi.fn(actual.unlinkSync),
   };
 });
 
@@ -26,6 +28,8 @@ afterEach(() => {
   vi.mocked(fs.statSync).mockImplementation(actualFs.statSync);
   vi.mocked(fs.lstatSync).mockImplementation(actualFs.lstatSync);
   vi.mocked(fs.readFileSync).mockImplementation(actualFs.readFileSync);
+  vi.mocked(fs.mkdirSync).mockImplementation(actualFs.mkdirSync);
+  vi.mocked(fs.unlinkSync).mockImplementation(actualFs.unlinkSync);
 });
 
 function makeDir(): string {
@@ -307,6 +311,97 @@ describe("TrustedStateDir extended operations", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === "win32")(
+    "fails fast instead of spinning when unlinking a stale lock file raises EPERM",
+    () => {
+      const dir = makeDir();
+      const handle = openHandle(dir);
+      const lockFile = path.join(dir, "routes.lock");
+      fs.writeFileSync(lockFile, "leftover");
+      const old = new Date(Date.now() - 20_000);
+      fs.utimesSync(lockFile, old, old);
+
+      let mkdirCalls = 0;
+      vi.mocked(fs.mkdirSync).mockImplementation(((
+        target: fs.PathLike,
+        options?: fs.MakeDirectoryOptions
+      ) => {
+        if (path.basename(String(target)) === "routes.lock") mkdirCalls++;
+        return actualFs.mkdirSync(target, options);
+      }) as typeof fs.mkdirSync);
+      vi.mocked(fs.unlinkSync).mockImplementation((target) => {
+        if (path.basename(String(target)) === "routes.lock") {
+          throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+        }
+        return actualFs.unlinkSync(target);
+      });
+      try {
+        expect(() => handle.withLock("routes.lock", () => "never")).toThrow("EPERM");
+        expect(mkdirCalls).toBe(1);
+      } finally {
+        handle.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "backs off when a stale lock file is replaced by a directory before unlink",
+    () => {
+      const dir = makeDir();
+      const handle = openHandle(dir);
+      const lockPath = path.join(dir, "routes.lock");
+      fs.writeFileSync(lockPath, "leftover");
+      const old = new Date(Date.now() - 20_000);
+      fs.utimesSync(lockPath, old, old);
+
+      let replaced = false;
+      let mkdirCalls = 0;
+      let sleptBeforeSecondMkdir = false;
+      const waitSpy = vi.spyOn(Atomics, "wait").mockImplementation(() => {
+        if (replaced && mkdirCalls === 1) sleptBeforeSecondMkdir = true;
+        return "timed-out";
+      });
+      vi.mocked(fs.mkdirSync).mockImplementation(((
+        target: fs.PathLike,
+        options?: fs.MakeDirectoryOptions
+      ) => {
+        if (path.basename(String(target)) === "routes.lock") {
+          mkdirCalls++;
+          if (replaced && mkdirCalls >= 2) {
+            fs.rmSync(lockPath, { recursive: true, force: true });
+          }
+        }
+        return actualFs.mkdirSync(target, options);
+      }) as typeof fs.mkdirSync);
+      vi.mocked(fs.unlinkSync).mockImplementation((target) => {
+        if (!replaced && path.basename(String(target)) === "routes.lock") {
+          replaced = true;
+          actualFs.unlinkSync(lockPath);
+          actualFs.mkdirSync(lockPath, { mode: 0o700 });
+          actualFs.writeFileSync(
+            path.join(lockPath, "owner"),
+            JSON.stringify({ pid: process.pid, token: "live" }),
+            { mode: 0o600 }
+          );
+          throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+        }
+        return actualFs.unlinkSync(target);
+      });
+      try {
+        expect(handle.withLock("routes.lock", () => "acquired")).toBe("acquired");
+        expect(replaced).toBe(true);
+        expect(sleptBeforeSecondMkdir).toBe(true);
+        expect(waitSpy).toHaveBeenCalledTimes(1);
+        expect(mkdirCalls).toBe(2);
+      } finally {
+        waitSpy.mockRestore();
+        handle.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
 
   it("writes JSON pid metadata for routes.lock and recovers a stale regular file at the lock path", () => {
     const dir = makeDir();

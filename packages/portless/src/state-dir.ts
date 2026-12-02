@@ -796,7 +796,16 @@ function createHandle(
         return "reclaimed";
       } catch (error) {
         const code = errnoCode(error);
-        if (code === "ENOENT" || code === "EISDIR" || code === "EPERM") return "gone";
+        if (code === "ENOENT") return "gone";
+        if (code === "EISDIR") return "held";
+        if (code === "EPERM") {
+          if (process.platform === "win32") return "held";
+          try {
+            if (fs.lstatSync(lockPath).isDirectory()) return "held";
+          } catch (statError) {
+            if (errnoCode(statError) === "ENOENT") return "gone";
+          }
+        }
         throw error;
       }
     }
@@ -1120,11 +1129,16 @@ function createHandle(
       const token = crypto.randomUUID();
       const deadline = Date.now() + LOCK_TIMEOUT_MS;
       let delay = LOCK_RETRY_BASE_MS;
+      let immediateRetries = 0;
 
       while (Date.now() < deadline) {
         const attempt = tryAcquireLock(name, token);
-        if (attempt.status === "retry-immediate") continue;
-        if (attempt.status === "retry-backoff") {
+        if (attempt.status === "retry-immediate" && immediateRetries < 1) {
+          immediateRetries++;
+          continue;
+        }
+        if (attempt.status !== "acquired") {
+          immediateRetries = 0;
           const jitter = Math.floor(Math.random() * delay);
           syncSleep(delay + jitter);
           delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
@@ -1144,11 +1158,16 @@ function createHandle(
       const token = crypto.randomUUID();
       const deadline = Date.now() + LOCK_TIMEOUT_MS;
       let delay = LOCK_RETRY_BASE_MS;
+      let immediateRetries = 0;
 
       while (Date.now() < deadline) {
         const attempt = tryAcquireLock(name, token);
-        if (attempt.status === "retry-immediate") continue;
-        if (attempt.status === "retry-backoff") {
+        if (attempt.status === "retry-immediate" && immediateRetries < 1) {
+          immediateRetries++;
+          continue;
+        }
+        if (attempt.status !== "acquired") {
+          immediateRetries = 0;
           const jitter = Math.floor(Math.random() * delay);
           await new Promise<void>((resolve) => setTimeout(resolve, delay + jitter));
           delay = Math.min(delay * 2, LOCK_RETRY_CAP_MS);
