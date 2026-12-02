@@ -36,6 +36,9 @@ export const FILE_MODE = 0o644;
 
 const RANDOM_PORT_ATTEMPTS = 50;
 
+const PORT_RELEASE_POLL_MS = 50;
+const PORT_RELEASE_TIMEOUT_MS = 2000;
+
 const BLOCKED_PORTS: ReadonlySet<number> = new Set([
   0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
   103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465,
@@ -135,6 +138,18 @@ type RouteMetadataPatch = {
   netbirdPid?: number | null;
 };
 
+/** A live route that holds a port in the range a forced registration wants. */
+interface ConflictingOwner {
+  pid: number;
+  port: number;
+}
+
+/** The owners a forced registration can reclaim from, plus the pids it already signaled. */
+type ReclaimedRange = {
+  owners: ConflictingOwner[];
+  preKilledPids: number[];
+};
+
 /** A routes file that exists but cannot be read or parsed, so it is not an empty table. */
 export class RoutesFileError extends Error {
   constructor(
@@ -215,8 +230,7 @@ export type RouteState = "active" | "live-missing-dir" | "dead" | "stale-with-sh
 function isRouteCwdMissing(route: RouteMapping): boolean {
   if (route.pid === 0 || !route.cwd) return false;
   try {
-    fs.statSync(route.cwd);
-    return false;
+    return !fs.statSync(route.cwd).isDirectory();
   } catch (err) {
     return isErrnoException(err) && (err.code === "ENOENT" || err.code === "ENOTDIR");
   }
@@ -654,8 +668,12 @@ export class RouteStore {
     if (upstream !== undefined && !isValidUpstream(upstream)) {
       throw new Error("Invalid upstream configuration");
     }
-    const registerPort = (port: number): { port: number; killedPids: number[] } | undefined =>
-      this.mutateRoutes(
+    const registerPort = (
+      port: number,
+      options: { preKilledPids?: readonly number[] } = {}
+    ): { port: number; killedPids: number[] } | undefined => {
+      const preKilledPids = options.preKilledPids ?? [];
+      return this.mutateRoutes(
         (routes) => {
           const targets = new Set<number>();
           for (const hostname of hostnames) {
@@ -691,12 +709,18 @@ export class RouteStore {
           }
           if (
             input.port === undefined &&
-            routes.some((route) => route.port === port && !isOwnerStale(route))
+            routes.some(
+              (route) =>
+                route.port === port &&
+                !isOwnerStale(route) &&
+                !preKilledPids.includes(route.pid)
+            )
           ) {
             return { value: undefined, changed: false };
           }
           const killedPids: number[] = [];
           for (const target of targets) {
+            if (preKilledPids.includes(target)) continue;
             try {
               process.kill(target, "SIGTERM");
               killedPids.push(target);
@@ -721,10 +745,14 @@ export class RouteStore {
           }
           routes.length = 0;
           routes.push(...kept);
-          return { value: { port, killedPids }, changed: true };
+          return {
+            value: { port, killedPids: [...new Set([...killedPids, ...preKilledPids])] },
+            changed: true,
+          };
         },
         force ? hostnames : undefined
       );
+    };
 
     if (input.port !== undefined) return registerPort(input.port)!;
     const strategy = input.strategy ?? "random";
@@ -735,7 +763,76 @@ export class RouteStore {
       const result = registerPort(port);
       if (result) return result;
     }
+    const reclaimed = this.reclaimFullRange(hostnames, pid, force === true, range);
+    if (reclaimed.owners.length > 0) {
+      const freedPort = await this.waitForReleasedPort(
+        reclaimed.owners.map((owner) => owner.port)
+      );
+      if (freedPort !== undefined) {
+        const result = registerPort(freedPort, { preKilledPids: reclaimed.preKilledPids });
+        if (result) return result;
+      }
+    }
     throw new Error(`No free port found in range ${range[0]}-${range[1]}`);
+  }
+
+  /**
+   * Explain why the port scan found nothing: a hostname conflict to report, or
+   * the live owners holding ports in the range that a forced takeover can reclaim.
+   */
+  private reclaimFullRange(
+    hostnames: readonly string[],
+    pid: number,
+    force: boolean,
+    range: readonly [number, number]
+  ): ReclaimedRange {
+    return this.withLock(() => {
+      const routes = this.readRouteFile(this.routesPath);
+      const owners: ConflictingOwner[] = [];
+      for (const hostname of hostnames) {
+        if (!force && this.hasSkippedRoute(hostname)) {
+          throw new Error(
+            `"${hostname}" has an invalid or unsupported stored route. Use --force to replace it.`
+          );
+        }
+        const existing = findActiveRouteEntry(routes, hostname);
+        if (!existing || existing.pid === pid) continue;
+        if (!force) throw new RouteConflictError(hostname, existing);
+        if (
+          existing.pid !== 0 &&
+          existing.port >= range[0] &&
+          existing.port <= range[1] &&
+          !BLOCKED_PORTS.has(existing.port) &&
+          !hasTailscaleShare(existing) &&
+          !owners.some((owner) => owner.pid === existing.pid && owner.port === existing.port)
+        ) {
+          owners.push({ pid: existing.pid, port: existing.port });
+        }
+      }
+      const preKilledPids: number[] = [];
+      for (const ownerPid of new Set(owners.map((owner) => owner.pid))) {
+        try {
+          process.kill(ownerPid, "SIGTERM");
+          preKilledPids.push(ownerPid);
+        } catch {
+          void 0;
+        }
+      }
+      return { owners, preKilledPids };
+    });
+  }
+
+  /** Poll until a signaled owner releases one of its ports, or the budget runs out. */
+  private async waitForReleasedPort(ports: readonly number[]): Promise<number | undefined> {
+    const deadline = Date.now() + PORT_RELEASE_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      for (const port of ports) {
+        if (await isPortFree(port)) return port;
+        if (Date.now() >= deadline) return undefined;
+      }
+      await new Promise((resolve) => setTimeout(resolve, PORT_RELEASE_POLL_MS));
+    }
+    return undefined;
   }
 
   /** Split stored routes into dead records and live routes whose directory is gone. */

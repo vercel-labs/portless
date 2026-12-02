@@ -8439,6 +8439,75 @@ describe("CLI", { timeout: 15_000 }, () => {
       }
     }, 30_000);
 
+    it.skipIf(process.platform === "win32")(
+      "stops the app it already started when a later app finds no free port",
+      async () => {
+        const [min, max] = await freeConsecutiveRange(1);
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-multi-rollback-"));
+        const serverScript = [
+          'const http = require("node:http");',
+          'http.createServer((req, res) => res.end("ok")).listen(Number(process.env.PORT), "127.0.0.1");',
+        ].join("\n");
+        const portIsFree = (port: number) =>
+          new Promise<boolean>((resolve) => {
+            const server = net.createServer();
+            server.once("error", () => resolve(false));
+            server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
+          });
+        try {
+          fs.writeFileSync(
+            path.join(root, "package.json"),
+            JSON.stringify({
+              name: "rollback-workspace",
+              private: true,
+              packageManager: "npm@10.0.0",
+              workspaces: ["packages/*"],
+            })
+          );
+          fs.writeFileSync(
+            path.join(root, "portless.json"),
+            JSON.stringify({
+              turbo: false,
+              appPortStrategy: "sequential",
+              appPortRange: [min, max],
+            })
+          );
+          for (const name of ["api", "web"]) {
+            const dir = path.join(root, "packages", name);
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(
+              path.join(dir, "package.json"),
+              JSON.stringify({
+                name,
+                version: "0.0.0",
+                scripts: { dev: "node server.cjs" },
+                portless: { proxy: true },
+              })
+            );
+            fs.writeFileSync(path.join(dir, "server.cjs"), `${serverScript}\n`);
+          }
+
+          const result = spawnSync(process.execPath, [CLI_PATH], {
+            encoding: "utf-8",
+            timeout: 20_000,
+            cwd: root,
+            env: appEnv(),
+          });
+
+          expect(result.status, result.stderr).toBe(1);
+          expect(result.stderr).toContain(`No free port found in range ${min}-${max}`);
+          const routes = JSON.parse(
+            fs.readFileSync(path.join(stateDir, "routes.json"), "utf-8")
+          ) as unknown[];
+          expect(routes).toEqual([]);
+          await expect(portIsFree(min)).resolves.toBe(true);
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      },
+      30_000
+    );
+
     it("rejects a config that sets both appPort and appPortStrategy", () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-app-port-invalid-"));
       try {

@@ -5811,6 +5811,17 @@ function resolveTurboRootStarter(
   };
 }
 
+/** True when a directory between `pkgDir` and `wsRoot` holds its own `.git` entry. */
+function hasNestedGitBoundary(pkgDir: string, wsRoot: string): boolean {
+  const root = path.resolve(wsRoot);
+  let dir = path.resolve(pkgDir);
+  while (dir !== root && dir !== path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, ".git"))) return true;
+    dir = path.dirname(dir);
+  }
+  return false;
+}
+
 async function handleDefaultMulti(
   wsRoot: string,
   globalScript: string | undefined,
@@ -5938,7 +5949,10 @@ async function handleDefaultMulti(
       override: worktreeOverride,
       identity,
     });
-    const origin = routeOriginFromIdentity(pkg.dir, identity);
+    const originIdentity = hasNestedGitBoundary(pkg.dir, wsRoot)
+      ? resolveWorktreeIdentity(pkg.dir, appOverride.worktree)
+      : identity;
+    const origin = routeOriginFromIdentity(pkg.dir, originIdentity);
     const envVarNaming = resolveNamingOrThrow(envVarOverrides, {
       portVar: appOverride.portVar,
       hostVar: appOverride.hostVar,
@@ -6054,6 +6068,51 @@ async function handleDefaultMulti(
   }
 }
 
+const STOP_GRACE_MS = 1_000;
+
+/** Remove the routes a multi-app run registered before it failed to start every app. */
+function removeRegisteredRoutes(
+  entries: readonly { store: RouteStore; hostnames: string[] }[]
+): void {
+  for (const { store, hostnames } of entries) {
+    try {
+      store.remove(hostnames, process.pid);
+    } catch {
+      continue;
+    }
+  }
+}
+
+/** Stop spawned app children and wait for them to exit so their ports come back. */
+async function stopSpawnedChildren(
+  children: ReturnType<typeof spawn>[],
+  settlements: readonly Promise<void>[]
+): Promise<void> {
+  for (const child of children) {
+    killTree(child, "SIGTERM");
+  }
+  const settled = Promise.allSettled(settlements);
+  if (await settlesWithin(settled, STOP_GRACE_MS)) return;
+  for (const child of children) {
+    if (child.exitCode === null && child.signalCode === null) {
+      killTree(child, "SIGKILL");
+    }
+  }
+  await settlesWithin(settled, STOP_GRACE_MS);
+}
+
+/** Resolve true when `promise` settles within `ms`. */
+function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    timer.unref();
+    void promise.then(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
+
 async function runWithTurbo(
   wsRoot: string,
   stateDir: string,
@@ -6078,58 +6137,63 @@ async function runWithTurbo(
   const routes: { hostnames: string[] }[] = [];
   const appUrls: { label: string; url: string }[] = [];
 
-  for (const app of proxiedApps) {
-    if (app.usesPortless) {
-      appUrls.push({ label: app.label, url: "(managed by portless)" });
-      const entry = childEnv({ lan: lanMode }, { peers, caPath }).env;
-      if (Object.keys(entry).length > 0) manifest[app.pkg.dir] = entry;
-      continue;
-    }
-
-    const hostnames = buildHostnames(app, tlds);
-    store.recoverCorruptRoutesFile();
-    const appPort = (
-      await store.register({
-        hostnames,
-        pid: process.pid,
-        port: app.allocation.port,
-        strategy: app.allocation.strategy,
-        range: app.allocation.range,
-        ...app.origin,
-      })
-    ).port;
-    const urls = formatUrls(hostnames, proxyPort, tls);
-    const url = urls[0]!;
-    appUrls.push({ label: app.label, url });
-
-    await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
-    routes.push({ hostnames });
-
-    const hostBind = bindHostFor({
-      framework: resolveFrameworkBasename(app.commandArgs, app.pkg.dir),
-      runtime: resolveCommandRuntime(app.commandArgs, app.pkg.dir),
-      lanMode: lanMode || isLanEnvEnabled(),
-    });
-    manifest[app.pkg.dir] = childEnv(
-      { port: appPort, host: hostBind, url, tlds, lan: lanMode },
-      {
-        peers,
-        naming: app.envVarNaming,
-        caPath,
-        onWarning:
-          app === peerWarner
-            ? (msg: string) => console.warn(colors.yellow(`[${app.label}] ${msg}`))
-            : undefined,
+  try {
+    for (const app of proxiedApps) {
+      if (app.usesPortless) {
+        appUrls.push({ label: app.label, url: "(managed by portless)" });
+        const entry = childEnv({ lan: lanMode }, { peers, caPath }).env;
+        if (Object.keys(entry).length > 0) manifest[app.pkg.dir] = entry;
+        continue;
       }
-    ).env;
-    if (hostBind === undefined) {
-      Object.defineProperty(manifest[app.pkg.dir], app.envVarNaming.hostVar, {
-        value: null,
-        enumerable: true,
-        writable: true,
-        configurable: true,
+
+      const hostnames = buildHostnames(app, tlds);
+      store.recoverCorruptRoutesFile();
+      const appPort = (
+        await store.register({
+          hostnames,
+          pid: process.pid,
+          port: app.allocation.port,
+          strategy: app.allocation.strategy,
+          range: app.allocation.range,
+          ...app.origin,
+        })
+      ).port;
+      routes.push({ hostnames });
+      const urls = formatUrls(hostnames, proxyPort, tls);
+      const url = urls[0]!;
+      appUrls.push({ label: app.label, url });
+
+      await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
+
+      const hostBind = bindHostFor({
+        framework: resolveFrameworkBasename(app.commandArgs, app.pkg.dir),
+        runtime: resolveCommandRuntime(app.commandArgs, app.pkg.dir),
+        lanMode: lanMode || isLanEnvEnabled(),
       });
+      manifest[app.pkg.dir] = childEnv(
+        { port: appPort, host: hostBind, url, tlds, lan: lanMode },
+        {
+          peers,
+          naming: app.envVarNaming,
+          caPath,
+          onWarning:
+            app === peerWarner
+              ? (msg: string) => console.warn(colors.yellow(`[${app.label}] ${msg}`))
+              : undefined,
+        }
+      ).env;
+      if (hostBind === undefined) {
+        Object.defineProperty(manifest[app.pkg.dir], app.envVarNaming.hostVar, {
+          value: null,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
     }
+  } catch (err) {
+    removeRegisteredRoutes(routes.map((entry) => ({ store, ...entry })));
+    throw err;
   }
 
   const sharedEnv = childEnv({ lan: lanMode }, { peers, caPath }).env;
@@ -6247,22 +6311,28 @@ async function runWithDirectSpawn(
   const peers = collectPeerApps(proxiedApps, tlds, proxyPort, tls);
   const peerWarner = proxiedApps.find((app) => !app.usesPortless);
 
-  for (const app of proxiedApps) {
-    const { child, displayUrl, route, settled } = await spawnProxiedApp(
-      app,
-      stateDir,
-      proxyPort,
-      tls,
-      tlds,
-      lanMode,
-      peers,
-      app === peerWarner,
-      exitCodes
-    );
-    children.push(child);
-    settlements.push(settled);
-    if (route) routeEntries.push(route);
-    appUrls.push({ label: app.label, url: displayUrl });
+  try {
+    for (const app of proxiedApps) {
+      const { child, displayUrl, route, settled } = await spawnProxiedApp(
+        app,
+        stateDir,
+        proxyPort,
+        tls,
+        tlds,
+        lanMode,
+        peers,
+        app === peerWarner,
+        exitCodes
+      );
+      children.push(child);
+      settlements.push(settled);
+      if (route) routeEntries.push(route);
+      appUrls.push({ label: app.label, url: displayUrl });
+    }
+  } catch (err) {
+    await stopSpawnedChildren(children, settlements);
+    removeRegisteredRoutes(routeEntries);
+    throw err;
   }
 
   const taskLabels: string[] = [];

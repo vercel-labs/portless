@@ -1790,6 +1790,91 @@ describe("RouteStore", () => {
       expect(store.loadRoutes()).toEqual(held);
     });
   });
+
+  describe("single-port range held by a live owner", () => {
+    function isAlive(pid: number): boolean {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    async function spawnListener(
+      listenPort: number
+    ): Promise<{ pid: number; stop: () => Promise<void> }> {
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          [
+            'const net = require("node:net");',
+            "const server = net.createServer();",
+            'process.on("SIGTERM", () => server.close(() => process.exit(0)));',
+            `server.listen(${listenPort}, "127.0.0.1", () => process.stdout.write("ready"));`,
+          ].join("\n"),
+        ],
+        { stdio: ["ignore", "pipe", "ignore"] }
+      );
+      await new Promise<void>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", (code) => reject(new Error(`listener exited with code ${code}`)));
+        child.stdout!.once("data", () => resolve());
+      });
+      return {
+        pid: child.pid!,
+        stop: async () => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          child.kill("SIGTERM");
+          await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+        },
+      };
+    }
+
+    it("reports the hostname conflict instead of an exhausted range", async () => {
+      const owner = await spawnListener(42760);
+      try {
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42760 });
+        await expect(
+          store.register({
+            hostnames: ["app.localhost"],
+            pid: process.pid,
+            strategy: "sequential",
+            range: [42760, 42760],
+          })
+        ).rejects.toThrow(RouteConflictError);
+        expect(store.loadRoutes()).toMatchObject([
+          { hostname: "app.localhost", port: 42760, pid: owner.pid },
+        ]);
+      } finally {
+        await owner.stop();
+      }
+    });
+
+    it("stops the owner and reclaims its port with force", async () => {
+      const owner = await spawnListener(42761);
+      try {
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42761 });
+        const taken = await store.register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          strategy: "sequential",
+          range: [42761, 42761],
+          force: true,
+        });
+        expect(taken.port).toBe(42761);
+        expect(taken.killedPids).toContain(owner.pid);
+        expect(store.loadRoutes()).toEqual([
+          expect.objectContaining({ hostname: "app.localhost", port: 42761, pid: process.pid }),
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(isAlive(owner.pid)).toBe(false);
+      } finally {
+        await owner.stop();
+      }
+    });
+  });
 });
 
 describe("classifyRoute", () => {
@@ -1843,6 +1928,15 @@ describe("classifyRoute", () => {
     const file = path.join(workDir, "file");
     fs.writeFileSync(file, "");
     expect(classifyRoute(route({ cwd: path.join(file, "app") }))).toBe("live-missing-dir");
+  });
+
+  it("returns live-missing-dir when a file replaces the recorded directory", () => {
+    const appDir = path.join(workDir, "app");
+    fs.mkdirSync(appDir);
+    expect(classifyRoute(route({ cwd: appDir }))).toBe("active");
+    fs.rmSync(appDir, { recursive: true });
+    fs.writeFileSync(appDir, "");
+    expect(classifyRoute(route({ cwd: appDir }))).toBe("live-missing-dir");
   });
 
   it("returns dead for a dead or retired owner without a share", () => {
