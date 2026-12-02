@@ -1550,6 +1550,49 @@ describe("macOS CA trust", () => {
     expect(keychain.fingerprints(customKeychain)).toEqual([]);
   });
 
+  it("checks the conventional login keychain even with a custom default and no sudo", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const stale = readCert(caPath);
+    replaceCA(tmpDir);
+    const keychain = simulateKeychain(false);
+    const { exec, systemKeychain } = keychain;
+    const home = "/Users/bob";
+    const loginKeychain = `${home}/Library/Keychains/login.keychain-db`;
+    const customKeychain = `${home}/Library/Keychains/custom.keychain-db`;
+    keychain.seed(loginKeychain, stale);
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      if (command === "security" && args[0] === "default-keychain") {
+        return `"${customKeychain}"\n`;
+      }
+      if (args[0] === "find-certificate" || args[0] === "delete-certificate") {
+        args = [...args.slice(0, -1), args.at(-1)!.replaceAll("\\", "/")];
+      }
+      return run(command, args, options);
+    });
+
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    try {
+      const result = withDarwin(() =>
+        untrustCAMacOS(caPath, { exec, isRoot: false, systemKeychain })
+      );
+      expect(result).toEqual({ removed: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    const inspected = keychain
+      .callsFor("find-certificate")
+      .map((call) => call.at(-1)?.replaceAll("\\", "/"));
+    expect(new Set(inspected)).toEqual(new Set([customKeychain, loginKeychain, systemKeychain]));
+    const deleted = keychain.callsFor("delete-certificate");
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0]?.slice(0, -1)).toEqual(["security", "delete-certificate", "-Z", sha1(stale)]);
+    expect(deleted[0]?.at(-1)?.replaceAll("\\", "/")).toBe(loginKeychain);
+    expect(keychain.fingerprints(loginKeychain)).toEqual([]);
+  });
+
   it("removes a valid CA after an unterminated PEM block", () => {
     const { caPath } = ensureCerts(tmpDir);
     const cert = readCert(caPath);
@@ -1693,6 +1736,51 @@ describe("macOS CA trust", () => {
       );
     }
   );
+
+  it("installs the new CA if it rotates after the initial macOS trust check", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const first = readCert(caPath);
+    const rotated = ensureCerts(fs.mkdtempSync(path.join(tmpDir, "rotated-ca-")));
+    const second = readCert(rotated.caPath);
+    const keychain = simulateKeychain(false);
+    const { exec, loginKeychain, macos, trust } = keychain;
+    keychain.seed(loginKeychain, first);
+    const firstHash = sha1(first);
+    const secondHash = sha1(second);
+    const actions: string[] = [];
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      if (args[0] === "verify-cert") {
+        const fingerprint = sha1(readCert(args[args.indexOf("-c") + 1]));
+        let output: string;
+        try {
+          output = run(command, args, options);
+        } catch (error) {
+          actions.push(`untrusted:${fingerprint}`);
+          throw error;
+        }
+        actions.push(`trusted:${fingerprint}`);
+        if (fingerprint === firstHash) fs.copyFileSync(rotated.caPath, caPath);
+        return output;
+      }
+      if (args[0] === "delete-certificate") actions.push(`delete:${args[2]}`);
+      if (args[0] === "add-trusted-cert") actions.push(`add:${sha1(readCert(args.at(-1)!))}`);
+      return run(command, args, options);
+    });
+
+    const result = withDarwin(() => ensureTrust(tmpDir, { macos }));
+
+    expect(result.state).toBe("installed");
+    expect(actions).toEqual([
+      `trusted:${firstHash}`,
+      `delete:${firstHash}`,
+      `untrusted:${secondHash}`,
+      `add:${secondHash}`,
+      `trusted:${secondHash}`,
+    ]);
+    expect(keychain.fingerprints(loginKeychain)).toEqual([secondHash]);
+    expect([...trust.alice]).toEqual([secondHash]);
+  });
 
   it("does not install trust when Keychain enumeration reports an invalid keychain file", () => {
     ensureCerts(tmpDir);

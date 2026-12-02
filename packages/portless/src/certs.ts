@@ -10,7 +10,6 @@ import {
   fixOwnership,
   isCleanableStateDir,
   isErrnoException,
-  isProcessAlive,
   resolveUserHome,
 } from "./utils.js";
 import {
@@ -90,19 +89,59 @@ function fileExists(filePath: string): boolean {
   }
 }
 
-function isCALockOwnerAlive(ownerPath: string): boolean {
+function readCALockOwner(ownerPath: string): string | undefined {
   try {
-    const pid = Number(fs.readFileSync(ownerPath, "utf-8"));
-    return Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff && isProcessAlive(pid);
+    return fs.readFileSync(ownerPath, "utf-8").trim();
   } catch (err: unknown) {
-    if (isErrnoException(err) && err.code === "ENOENT") return false;
+    if (isErrnoException(err) && err.code === "ENOENT") return undefined;
     throw err;
   }
+}
+
+function isCALockStale(owner: string | undefined, mtimeMs: number): boolean {
+  const age = Date.now() - mtimeMs;
+  const pid = Number(/^([1-9]\d*)(?::\S+)?$/.exec(owner ?? "")?.[1]);
+  if (!Number.isInteger(pid) || pid > 0x7fffffff) return age > CA_LOCK_STALE_MS;
+
+  try {
+    process.kill(pid, 0);
+  } catch (err: unknown) {
+    if (isErrnoException(err) && err.code === "ESRCH") return true;
+  }
+  return age > CA_LOCK_STALE_MS * 2;
+}
+
+function isSameCALock(a: fs.Stats, b: fs.Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function evictStaleCALock(stateDir: string, lockPath: string, ownerPath: string): boolean {
+  const stalePath = path.join(
+    stateDir,
+    `${CA_LOCK_DIR}.stale.${process.pid}.${crypto.randomUUID()}`
+  );
+  try {
+    const lock = fs.lstatSync(lockPath);
+    if (!lock.isDirectory()) throw new Error(`CA lock path is not a directory: ${lockPath}`);
+    const owner = readCALockOwner(ownerPath);
+    if (!isCALockStale(owner, lock.mtimeMs) || readCALockOwner(ownerPath) !== owner) return false;
+
+    const current = fs.lstatSync(lockPath);
+    if (!isSameCALock(lock, current) || lock.mtimeMs !== current.mtimeMs) return false;
+    fs.renameSync(lockPath, stalePath);
+  } catch (err: unknown) {
+    if (isErrnoException(err) && err.code === "ENOENT") return true;
+    if (isErrnoException(err) && err.code === "EBUSY") return false;
+    throw err;
+  }
+  fs.rmSync(stalePath, { recursive: true, force: true });
+  return true;
 }
 
 function withCALock<T>(stateDir: string, fn: () => T): T {
   const lockPath = path.join(stateDir, CA_LOCK_DIR);
   const ownerPath = path.join(lockPath, "owner");
+  const ownerToken = `${process.pid}:${crypto.randomUUID()}`;
   const deadline = Date.now() + 10_000;
   const sleep = new Int32Array(new SharedArrayBuffer(4));
 
@@ -111,34 +150,25 @@ function withCALock<T>(stateDir: string, fn: () => T): T {
       fs.mkdirSync(lockPath, { mode: 0o700 });
     } catch (err: unknown) {
       if (!isErrnoException(err) || err.code !== "EEXIST") throw err;
-      try {
-        const lock = fs.lstatSync(lockPath);
-        if (!lock.isDirectory()) throw new Error(`CA lock path is not a directory: ${lockPath}`);
-        if (Date.now() - lock.mtimeMs > CA_LOCK_STALE_MS && !isCALockOwnerAlive(ownerPath)) {
-          const current = fs.lstatSync(lockPath);
-          if (
-            current.dev === lock.dev &&
-            current.ino === lock.ino &&
-            current.mtimeMs === lock.mtimeMs
-          ) {
-            fs.rmSync(lockPath, { recursive: true, force: true });
-            continue;
-          }
-        }
-      } catch (statErr: unknown) {
-        if (isErrnoException(statErr) && statErr.code === "ENOENT") continue;
-        throw statErr;
-      }
-      Atomics.wait(sleep, 0, 0, 25);
+      if (!evictStaleCALock(stateDir, lockPath, ownerPath)) Atomics.wait(sleep, 0, 0, 25);
       continue;
     }
 
+    const lock = fs.lstatSync(lockPath);
+    let ownerWritten = false;
     try {
-      fs.writeFileSync(ownerPath, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
+      fs.writeFileSync(ownerPath, `${ownerToken}\n`, { flag: "wx", mode: 0o600 });
+      ownerWritten = true;
       fixOwnership(lockPath, ownerPath);
       return fn();
     } finally {
-      fs.rmSync(lockPath, { recursive: true, force: true });
+      const owner = readCALockOwner(ownerPath);
+      if (owner === ownerToken || (!ownerWritten && owner === undefined)) {
+        const current = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+        if (current && isSameCALock(lock, current)) {
+          fs.rmSync(lockPath, { recursive: true, force: true });
+        }
+      }
     }
   } while (Date.now() < deadline);
 
@@ -982,16 +1012,17 @@ function defaultMacOSKeychainPath(
   }
 }
 
-/**
- * Return the path to the current user's login keychain.
- */
-function loginKeychainPath(options?: MacOSKeychainOptions): string {
-  if (options?.loginKeychain) return options.loginKeychain;
+/** Return the user's default and conventional login keychains, in that order. */
+function loginKeychainPaths(options?: MacOSKeychainOptions): [string, ...string[]] {
+  if (options?.loginKeychain) return [options.loginKeychain];
 
   const sudoUser = getMacOSSudoUser(options);
   const home = resolveUserHome({ env: { ...process.env, SUDO_USER: sudoUser } });
   const conventionalPath = path.join(home, "Library", "Keychains", "login.keychain-db");
-  return sudoUser ? conventionalPath : (defaultMacOSKeychainPath(options) ?? conventionalPath);
+  const defaultPath = defaultMacOSKeychainPath(options, sudoUser);
+  return defaultPath && defaultPath !== conventionalPath
+    ? [defaultPath, conventionalPath]
+    : [conventionalPath];
 }
 
 export interface LinuxCATrustConfig {
@@ -1955,11 +1986,9 @@ type MacOSKeychainCert = {
 };
 
 function resolveMacOSKeychains(options?: MacOSKeychainOptions): string[] {
-  const sudoUser = options?.loginKeychain ? undefined : getMacOSSudoUser(options);
-  const customKeychain = sudoUser ? defaultMacOSKeychainPath(options, sudoUser) : undefined;
-  const keychains = [loginKeychainPath(options), options?.systemKeychain ?? SYSTEM_KEYCHAIN_PATH];
-  if (customKeychain) keychains.unshift(customKeychain);
-  return [...new Set(keychains)];
+  return [
+    ...new Set([...loginKeychainPaths(options), options?.systemKeychain ?? SYSTEM_KEYCHAIN_PATH]),
+  ];
 }
 
 function isMacOSNotFoundError(err: unknown): boolean {
@@ -2102,7 +2131,15 @@ function removeMacOSKeychainCerts(
   return errors;
 }
 
-function pruneStaleMacOSCAs(caCertPath: string, options?: MacOSKeychainOptions): void {
+function pruneStaleMacOSCAs(
+  stateDir: string,
+  caCertPath: string,
+  options?: MacOSKeychainOptions
+): void {
+  withCALock(stateDir, () => pruneStaleMacOSCAsUnlocked(caCertPath, options));
+}
+
+function pruneStaleMacOSCAsUnlocked(caCertPath: string, options?: MacOSKeychainOptions): void {
   const currentSha256 = readCertificateSha256(caCertPath);
   const initial = listMacOSKeychainCAs(options);
   if (initial.errors.length > 0) throw new Error(initial.errors.join("; "));
@@ -2140,12 +2177,16 @@ function pruneStaleMacOSCAs(caCertPath: string, options?: MacOSKeychainOptions):
   }
 }
 
-function addCATrustedMacOS(caCertPath: string, options?: MacOSKeychainOptions): void {
-  pruneStaleMacOSCAs(caCertPath, options);
+function addCATrustedMacOS(
+  stateDir: string,
+  caCertPath: string,
+  options?: MacOSKeychainOptions
+): void {
+  pruneStaleMacOSCAs(stateDir, caCertPath, options);
   const isRoot = isMacOSRoot(options);
   const keychain = isRoot
     ? (options?.systemKeychain ?? SYSTEM_KEYCHAIN_PATH)
-    : loginKeychainPath(options);
+    : loginKeychainPaths(options)[0];
   execMacOSSecurity(
     "security",
     [
@@ -2344,17 +2385,20 @@ export function ensureTrust(
   const stateDir = fs.realpathSync(configuredStateDir);
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
   const initial = inspectTrust(stateDir, options);
+  let stores = { ...initial.stores };
   if (initial.state === "trusted") {
-    if (process.platform === "darwin") {
-      try {
-        pruneStaleMacOSCAs(caCertPath, options?.macos);
-      } catch (err: unknown) {
-        return trustInstallFailure(err, initial.stores, options?.macos);
-      }
+    if (process.platform !== "darwin") return { state: "trusted", stores: initial.stores };
+    try {
+      pruneStaleMacOSCAs(stateDir, caCertPath, options?.macos);
+    } catch (err: unknown) {
+      return trustInstallFailure(err, initial.stores, options?.macos);
     }
-    return { state: "trusted", stores: initial.stores };
+    if (isCATrustedMacOS(caCertPath, options?.macos)) {
+      return { state: "trusted", stores: initial.stores };
+    }
+    stores.system = "untrusted";
   }
-  if (initial.stores.system === "unavailable") {
+  if (stores.system === "unavailable") {
     return {
       state: "unavailable",
       stores: initial.stores,
@@ -2364,14 +2408,13 @@ export function ensureTrust(
   }
 
   const linux = options?.linux;
-  let stores = { ...initial.stores };
   let hint: string | undefined;
   let installed = false;
 
   if (stores.system === "untrusted") {
     try {
       if (process.platform === "darwin") {
-        addCATrustedMacOS(caCertPath, options?.macos);
+        addCATrustedMacOS(stateDir, caCertPath, options?.macos);
         if (!isCATrustedMacOS(caCertPath, options?.macos)) {
           return {
             state: "unavailable",

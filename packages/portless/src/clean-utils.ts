@@ -25,7 +25,7 @@ const PORTLESS_STATE_FILES = [
 
 const CA_BUNDLE_FILE_PATTERN = /^ca-bundle-[0-9a-f]{16}\.pem(?:\.\d+\.[0-9a-f]+\.tmp)?$/;
 const HOST_CERTS_DIR = "host-certs";
-const CA_IDENTITY_FILES = new Set(["ca-key.pem", "ca.pem", "ca.trust-refresh-pending"]);
+const CA_IDENTITY_FILES = new Set(["ca-key.pem", "ca.pem", "ca.trust-refresh-pending", "ca.lock"]);
 const PROXY_RUNTIME_FILES = new Set(PROXY_FILES);
 const ROUTE_FILES = new Set(["routes.json", "routes.json.tmp", "routes.lock"]);
 
@@ -131,6 +131,30 @@ function removeCABundleFiles(dir: string): string[] {
   return failures;
 }
 
+const CA_LOCK_STALE_MS = 60_000;
+
+/** Return whether a ca.lock directory is actively held by a live process. */
+function isLiveCALock(lockDir: string): boolean {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(lockDir);
+  } catch {
+    return false;
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+  if (Date.now() - stat.mtimeMs > CA_LOCK_STALE_MS) return false;
+  try {
+    const owner = fs.readFileSync(path.join(lockDir, "owner"), "utf-8").trim();
+    const pid = Number(owner.split(":")[0]);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "EPERM";
+  }
+}
+
 /**
  * Best-effort removal of portless state files under dir. Only known filenames
  * are deleted; other files in the directory are left intact.
@@ -154,8 +178,14 @@ export function removePortlessStateFiles(
     if (options.preserveRoutes && ROUTE_FILES.has(f)) continue;
     const file = path.join(dir, f);
     try {
-      if (f === "routes.lock" || f === "ca.lock") fs.rmSync(file, { recursive: true, force: true });
-      else fs.unlinkSync(file);
+      if (f === "routes.lock") {
+        fs.rmSync(file, { recursive: true, force: true });
+      } else if (f === "ca.lock") {
+        if (isLiveCALock(file)) failures.push(file);
+        else fs.rmSync(file, { recursive: true, force: true });
+      } else {
+        fs.unlinkSync(file);
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(file);
     }

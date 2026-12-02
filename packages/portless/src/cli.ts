@@ -2996,13 +2996,6 @@ async function trustProxyCaIfAllowed(dir: string, tls: boolean): Promise<void> {
 
 async function handleTrust(args: string[] = []): Promise<void> {
   const parsed = parseCommandArgs("trust", args.slice(1), TRUST_FLAG_SPEC, 0);
-  let defaultTlds: string[];
-  try {
-    defaultTlds = getDefaultTlds();
-  } catch (err) {
-    console.error(colors.red(`Error: ${(err as Error).message}`));
-    process.exit(1);
-  }
   const { dir, port, tls, tlds } = await discoverState();
   if (!fs.existsSync(dir)) ensureStateDir(dir);
   const unsafe = explainUnsafeStateDir(dir);
@@ -3011,9 +3004,16 @@ async function handleTrust(args: string[] = []): Promise<void> {
     process.exit(1);
   }
   const proxyRunning = await isProxyRunning(port, tls);
-  const { caGenerated } = proxyRunning
-    ? ensureCerts(dir, { tlds })
-    : ensureCerts(dir, { tlds: [...tlds, ...defaultTlds] });
+  let trustTlds = tlds;
+  if (!proxyRunning) {
+    try {
+      trustTlds = [...tlds, ...getDefaultTlds()];
+    } catch (err) {
+      console.error(colors.red(`Error: ${(err as Error).message}`));
+      process.exit(1);
+    }
+  }
+  const { caGenerated } = ensureCerts(dir, { tlds: trustTlds });
   if (caGenerated) {
     console.error(colors.gray("Generated local CA certificate."));
   }
