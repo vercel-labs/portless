@@ -308,6 +308,16 @@ describe("removePortlessStateFiles", () => {
     }
   });
 
+  it("cleans the bind-all and redirect-port markers", () => {
+    fs.writeFileSync(path.join(tmpDir, "proxy.bind-all"), "1");
+    fs.writeFileSync(path.join(tmpDir, "proxy.redirect-port"), "8080");
+
+    removePortlessStateFiles(tmpDir);
+
+    expect(fs.existsSync(path.join(tmpDir, "proxy.bind-all"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "proxy.redirect-port"))).toBe(false);
+  });
+
   it.skipIf(process.platform === "win32")("refuses a symlinked state directory", () => {
     const target = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-target-"));
     const link = path.join(tmpDir, "state-link");

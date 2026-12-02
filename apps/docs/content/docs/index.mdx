@@ -144,7 +144,7 @@ portless myapp next dev
 
 This gives local URLs the same structure as production, which keeps OAuth redirect URIs, cross-subdomain cookies, and host-based routing working the same way in both environments. Strict OAuth providers such as Google and Apple reject `.localhost` and `.test` redirect URIs but accept a real domain, so `https://myapp.dev.example.com/api/auth/callback/google` works as a redirect URI. Each label must follow DNS rules: lowercase letters, digits, and interior hyphens, with at most 63 characters per label and 253 characters total. The full hostname (`app.TLD`) is also subject to the 253-character limit.
 
-A custom TLD is reachable only from the machine running the proxy, because outside LAN mode the proxy binds only to loopback. LAN mode serves apps under `.local` and ignores a custom `--tld`, so the two can't be combined.
+A custom TLD is reachable only from the machine running the proxy, because outside LAN mode the proxy binds only to loopback. `--bind-all` widens that: it keeps the TLD and serves it to any machine that can reach the host. LAN mode keeps a custom TLD too. `portless proxy start --lan --tld com` serves `.com` and `.local`, announces only the `.local` names over mDNS, and resolves the `.com` names on this machine through the hosts file.
 
 Recommended: `.test` (IANA-reserved, no collision risk). Avoid `.local` (conflicts with mDNS/Bonjour) and `.dev` (Google-owned, forces HTTPS via HSTS).
 
@@ -152,7 +152,7 @@ Recommended: `.test` (IANA-reserved, no collision risk). Avoid `.local` (conflic
 
 Portless runs an HTTPS reverse proxy on port 443 by default. Each app registers a route mapping its hostname to an assigned port. Requests to `https://<name>.localhost` are proxied to the app.
 
-The proxy listens only on the IPv4 and IPv6 loopback addresses, `127.0.0.1` and `::1`, by default. Network interfaces are exposed only when LAN mode is explicitly enabled.
+The proxy listens only on the IPv4 and IPv6 loopback addresses, `127.0.0.1` and `::1`, by default. `--bind-all` binds `0.0.0.0` and `::` and accepts peers that are not this machine, such as Docker containers reaching the host through `host-gateway`, without enabling LAN mode or mDNS. LAN mode binds the same wildcard addresses and adds mDNS announcements.
 
 ```
 Browser (myapp.localhost) -> proxy (port 443) -> App (random port)
