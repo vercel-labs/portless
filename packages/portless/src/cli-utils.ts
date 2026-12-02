@@ -292,7 +292,7 @@ export function listenOnProxyInterface(
  * groups, and child.kill() only terminates the cmd.exe wrapper, which leaves
  * the dev server running and attached to the console.
  */
-function killWindowsTree(pid: number): void {
+export function killWindowsTree(pid: number): void {
   try {
     execFileSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
       stdio: "ignore",
@@ -1258,34 +1258,117 @@ function findScriptArgument(tokens: readonly string[]): string | undefined {
   return undefined;
 }
 
-/**
- * Whether a process runs `binary`. A CLI installed as a script shows up as its
- * interpreter, so the script argument is matched by basename as well.
- */
-export function matchesProcessCommand(pid: number, binary: string): boolean {
-  const command = getProcessCommand(pid);
-  if (!command) return false;
-  if (command === binary) return true;
-  if (isWindows) return false;
+/** Outcome of checking what a pid runs: a confirmed match, a mismatch, or an unreadable command. */
+export type ProcessCommandVerdict = "match" | "mismatch" | "unreadable";
+
+function isRegularFile(filePath: string): boolean {
   try {
-    const output = execFileSync("ps", ["-o", "args=", "-p", String(pid)], {
-      encoding: "utf-8",
-      timeout: PID_LOOKUP_TIMEOUT_MS,
-    });
-    const tokens = output.trim().split(/\s+/);
-    const [argv0 = ""] = tokens;
-    const interpreter = path.basename(argv0);
-    if (!isScriptInterpreter(interpreter)) return false;
-    const script = findScriptArgument(tokens.slice(1));
-    if (script === undefined) return false;
-    const base = path.basename(script);
-    if (base === binary) return true;
-    return (
-      isJsInterpreter(interpreter) && SCRIPT_EXTENSIONS.some((ext) => base === `${binary}${ext}`)
-    );
+    return fs.statSync(filePath).isFile();
   } catch {
     return false;
   }
+}
+
+/** Whether `script` is `binary`, or `binary` plus a JS extension for a JS interpreter. */
+function matchesScriptBasename(script: string, interpreter: string, binary: string): boolean {
+  const base = path.basename(script);
+  return (
+    base === binary ||
+    (isJsInterpreter(interpreter) && SCRIPT_EXTENSIONS.some((ext) => base === `${binary}${ext}`))
+  );
+}
+
+/** Exact argv tokens of a live process from procfs, or null when the cmdline cannot be read. */
+function readProcCmdlineTokens(pid: number): string[] | null {
+  try {
+    const tokens = fs.readFileSync(`/proc/${pid}/cmdline`, "utf-8").split("\0");
+    if (tokens.at(-1) === "") tokens.pop();
+    return tokens;
+  } catch {
+    return null;
+  }
+}
+
+function readPsField(pid: number, field: string): string | null {
+  try {
+    const output = execFileSync("ps", ["-ww", "-o", field, "-p", String(pid)], {
+      encoding: "utf-8",
+      timeout: PID_LOOKUP_TIMEOUT_MS,
+    }).trim();
+    return output || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Match a script CLI on Linux from the exact argv the kernel reports, so a path
+ * with spaces needs no re-parsing and a real mismatch is never a guess.
+ */
+function inspectLinuxProcessCommand(pid: number, binary: string): ProcessCommandVerdict {
+  const tokens = readProcCmdlineTokens(pid);
+  if (!tokens || tokens.length === 0) return "unreadable";
+  const interpreter = path.basename(tokens[0] ?? "");
+  if (!isScriptInterpreter(interpreter)) return "mismatch";
+  const script = findScriptArgument(tokens.slice(1));
+  if (script === undefined) return "mismatch";
+  return matchesScriptBasename(script, interpreter, binary) ? "match" : "mismatch";
+}
+
+/**
+ * Match a script CLI on other POSIX systems, where ps prints one command line as
+ * a whitespace-joined string. Interpreter flags are skipped and the script path
+ * is the first whitespace prefix that exists on disk, so spaces survive.
+ */
+function inspectPosixProcessCommand(pid: number, binary: string): ProcessCommandVerdict {
+  const commFull = readPsField(pid, "comm=");
+  const argsLine = readPsField(pid, "args=");
+  if (!commFull || !argsLine) return "unreadable";
+  const argv0 = argsLine.match(/^(\S+)/)?.[1] ?? "";
+  if (argsLine === commFull) return "mismatch";
+  let rest = argsLine.startsWith(`${commFull} `)
+    ? argsLine.slice(commFull.length).trimStart()
+    : argsLine.slice(argv0.length).trimStart();
+  const commInterpreter = path.basename(commFull);
+  const interpreter = isScriptInterpreter(commInterpreter) ? commInterpreter : path.basename(argv0);
+  if (!isScriptInterpreter(interpreter)) return "mismatch";
+  while (rest.startsWith("-")) {
+    const token = rest.match(/^(\S+)/)?.[1] ?? "";
+    if (isInlineCodeOption(token)) return "mismatch";
+    rest = rest.slice(token.length).trimStart();
+    if (isInterpreterOptionWithArgument(token)) rest = rest.replace(/^\S+\s*/, "");
+  }
+  if (!rest) return "mismatch";
+  const ends: number[] = [rest.length];
+  for (let index = 0; index < rest.length; index += 1) {
+    if (/\s/.test(rest[index]!)) ends.push(index);
+  }
+  ends.sort((a, b) => a - b);
+  for (const end of ends) {
+    const candidate = rest.slice(0, end);
+    if (isRegularFile(candidate)) {
+      return matchesScriptBasename(candidate, interpreter, binary) ? "match" : "mismatch";
+    }
+  }
+  const flagBoundary = rest.search(/\s-/);
+  const fallback = (flagBoundary === -1 ? rest : rest.slice(0, flagBoundary)).trim();
+  return matchesScriptBasename(fallback, interpreter, binary) ? "match" : "mismatch";
+}
+
+/**
+ * Check whether a process runs `binary`, distinguishing a confirmed mismatch
+ * from an unreadable process. Script CLIs are matched by script basename using
+ * boundary-preserving kernel arguments on Linux and space-aware path resolution
+ * on other POSIX platforms.
+ */
+export function inspectProcessCommand(pid: number, binary: string): ProcessCommandVerdict {
+  const command = getProcessCommand(pid);
+  if (!command) return "unreadable";
+  if (command === binary) return "match";
+  if (isWindows) return "mismatch";
+  return process.platform === "linux"
+    ? inspectLinuxProcessCommand(pid, binary)
+    : inspectPosixProcessCommand(pid, binary);
 }
 
 /**
@@ -1540,6 +1623,40 @@ function resolveWindowsExecutable(
     if (hit) return hit;
   }
   return null;
+}
+
+/** The command, args, and verbatim flag to hand to spawn on Windows. */
+export interface WindowsSpawnCommand {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * Resolve a command for Windows execution, routing `.cmd`/`.bat` shims through
+ * `ComSpec` while leaving direct executables and missing commands unchanged so
+ * missing binaries still report `ENOENT`.
+ */
+export function resolveWindowsSpawn(
+  binary: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env
+): WindowsSpawnCommand {
+  if (process.platform !== "win32") return { command: binary, args: [...args] };
+  const pathValue = getEnvCaseInsensitive(env, "PATH") ?? "";
+  const pathextValue = getEnvCaseInsensitive(env, "PATHEXT");
+  const resolved = resolveWindowsExecutable(binary, pathValue, undefined, pathextValue);
+  if (!resolved) return { command: binary, args: [...args] };
+  const ext = path.extname(resolved).toLowerCase();
+  if (ext === ".exe" || ext === ".com") {
+    return { command: resolved, args: [...args] };
+  }
+  const comSpec = getEnvCaseInsensitive(env, "ComSpec") || "cmd.exe";
+  return {
+    command: comSpec,
+    args: ["/d", "/v:off", "/s", "/c", buildCmdCommandLine([resolved, ...args])],
+    windowsVerbatimArguments: true,
+  };
 }
 
 function planWindowsLaunch(

@@ -577,6 +577,35 @@ describe("netbird", () => {
     ]);
   });
 
+  it("waits for the newline before extracting a URL split across chunks", async () => {
+    const child = new MockChild(67890);
+    const promise = startTunnel(netbird, 4123, {
+      spawner: createSpawner(child),
+      timeoutMs: 1000,
+    });
+    let settled = false;
+    const tracked = promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+
+    child.stdout.write("URL: https://abc123.netbird");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(settled).toBe(false);
+
+    child.stdout.write(".cloud/\n");
+    await expect(promise).resolves.toMatchObject({
+      url: "https://abc123.netbird.cloud",
+      pid: 67890,
+    });
+    await tracked;
+    expect(settled).toBe(true);
+  });
+
   it("throws when netbird exits before printing a URL", async () => {
     const child = new MockChild(67890);
     const promise = startTunnel(netbird, 4123, {
@@ -644,6 +673,32 @@ describe("localtunnel", () => {
 
     await expect(promise).resolves.toMatchObject({ url: "https://demo.loca.lt", pid: 24680 });
     expect(spawned).toEqual([{ args: ["--port", "4123"] }]);
+  });
+
+  it("waits for the printed line to end before extracting the public URL", async () => {
+    const child = new MockChild(24680);
+    const promise = startTunnel(localtunnel, 4123, {
+      spawner: createSpawner(child),
+      timeoutMs: 1000,
+    });
+    let settled = false;
+    const tracked = promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+
+    child.stdout.write("your url is: https://demo.loca");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(settled).toBe(false);
+
+    child.stdout.write(".lt\n");
+    await expect(promise).resolves.toMatchObject({ url: "https://demo.loca.lt", pid: 24680 });
+    await tracked;
+    expect(settled).toBe(true);
   });
 
   it("throws when lt exits before printing a URL", async () => {
@@ -750,6 +805,36 @@ describe("datum", () => {
       pid: 13579,
     });
     expect(spawned).toEqual([{ args: ["tunnel", "listen", "--endpoint", "127.0.0.1:4123"] }]);
+  });
+
+  it("joins a URL split across stdout chunks while stderr keeps printing", async () => {
+    const child = new MockChild(13579);
+    const promise = startTunnel(datum, 4123, {
+      spawner: createSpawner(child),
+      timeoutMs: 1000,
+    });
+    let settled = false;
+    const tracked = promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+
+    child.stdout.write("Tunnel ready after 8 sec: https://feast-large-ytc91.datum");
+    child.stderr.write("Setting up...\n");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(settled).toBe(false);
+
+    child.stdout.write("proxy.net\n");
+    await expect(promise).resolves.toMatchObject({
+      url: "https://feast-large-ytc91.datumproxy.net",
+      pid: 13579,
+    });
+    await tracked;
+    expect(settled).toBe(true);
   });
 
   it("throws when datum-connect exits before printing a URL", async () => {

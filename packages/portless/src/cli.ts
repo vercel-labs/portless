@@ -147,7 +147,7 @@ import {
   type ProcessGroupStop,
   getProcessGroupId,
   getProcessStartTime,
-  matchesProcessCommand,
+  inspectProcessCommand,
   getDefaultPort,
   getDefaultTlds,
   getProxyBindTargets,
@@ -777,8 +777,8 @@ function keepsStaleRecordAfterRecovery(route: RouteMapping): boolean {
  * the stored process group is the only remaining link to the orphaned tree.
  * Shares stay while the group is still running, and a member that outlived
  * SIGTERM is recorded so `prune --force` can retry it. A record whose group is
- * verified gone and whose tunnels were stopped is removed, so later runs do not
- * signal the same tunnel PIDs again.
+ * verified gone and whose tunnels are all accounted for is removed, so later
+ * runs do not signal the same tunnel PIDs again.
  */
 async function stopOrphanedProcessGroups(store: RouteStore): Promise<void> {
   if (store.untrustedReason()) return;
@@ -803,25 +803,54 @@ async function stopOrphanedProcessGroups(store: RouteStore): Promise<void> {
         colors.yellow(`Stopped orphaned dev server from a previous session (process group ${pgid})`)
       );
     }
-    for (const t of stopRecordedTunnels(route, true)) {
-      const pid = route.tunnels?.[t.id]?.pid;
-      const message = `Stopped orphaned ${t.label} tunnel from a previous session (pid ${pid})`;
-      console.error(colors.yellow(message));
+    const inspected = inspectRecordedTunnels(route);
+    for (const { spec, pid } of inspected.matched) {
+      stopTunnelPid(pid);
+      console.error(
+        colors.yellow(`Stopped orphaned ${spec.label} tunnel from a previous session (pid ${pid})`)
+      );
     }
-    if (!keepsStaleRecordAfterRecovery(route)) {
+    for (const { spec, pid } of inspected.unverified) {
+      console.error(
+        colors.yellow(
+          `Orphaned ${spec.label} tunnel (pid ${pid}) could not be verified; nothing was stopped. Run: portless prune`
+        )
+      );
+    }
+    if (inspected.unverified.length === 0 && !keepsStaleRecordAfterRecovery(route)) {
       store.removeStaleRoute(route.hostname, route.pid);
     }
   }
 }
 
-/** Stop the tunnel processes recorded on a route; `verify` skips pids not running the tunnel binary. */
-function stopRecordedTunnels(route: RouteMapping, verify = false): ProcessTunnelSpec[] {
-  return PROCESS_TUNNELS.filter((t) => {
-    const pid = route.tunnels?.[t.id]?.pid;
-    if (!pid || (verify && !matchesProcessCommand(pid, t.binary))) return false;
-    stopTunnelPid(pid);
-    return true;
-  });
+interface RecordedTunnelTarget {
+  spec: ProcessTunnelSpec;
+  pid: number;
+}
+
+interface InspectedRecordedTunnels {
+  matched: RecordedTunnelTarget[];
+  unverified: RecordedTunnelTarget[];
+}
+
+/**
+ * Inspect each tunnel PID on a route once, separating confirmed matches from
+ * live PIDs whose command cannot be read.
+ */
+function inspectRecordedTunnels(route: RouteMapping): InspectedRecordedTunnels {
+  const matched: RecordedTunnelTarget[] = [];
+  const unverified: RecordedTunnelTarget[] = [];
+  for (const spec of PROCESS_TUNNELS) {
+    const pid = route.tunnels?.[spec.id]?.pid;
+    if (!pid) continue;
+    const verdict = inspectProcessCommand(pid, spec.binary);
+    if (verdict === "match") {
+      matched.push({ spec, pid });
+    } else if (verdict === "unreadable" && isPidAlive(pid)) {
+      unverified.push({ spec, pid });
+    }
+  }
+  return { matched, unverified };
 }
 
 /** Print the install or auth hint that matches a tunnel error message. */
@@ -3315,8 +3344,19 @@ async function handleClean(args: string[]): Promise<void> {
         problems++;
       }
     }
-    for (const t of stopRecordedTunnels(route, true)) {
-      console.log(colors.green(`Stopped ${t.label} tunnel for ${route.hostname}.`));
+    const inspected = inspectRecordedTunnels(route);
+    for (const { spec, pid } of inspected.matched) {
+      stopTunnelPid(pid);
+      console.log(colors.green(`Stopped ${spec.label} tunnel for ${route.hostname}.`));
+    }
+    for (const { spec, pid } of inspected.unverified) {
+      console.warn(
+        colors.yellow(
+          `Could not verify ${spec.label} tunnel (pid ${pid}) for ${route.hostname}; kept routes.json and did not stop it.`
+        )
+      );
+      preserveRoutes = true;
+      problems++;
     }
   }
 
@@ -3514,6 +3554,16 @@ async function handlePrune(args: string[]): Promise<void> {
       );
       continue;
     }
+    const inspected = inspectRecordedTunnels(route);
+    if (inspected.unverified.length > 0) {
+      for (const { spec, pid } of inspected.unverified) {
+        console.log(
+          `  ${route.hostname} :${route.port} - ${spec.label} tunnel (pid ${pid}) could not be verified; route kept and nothing was killed`
+        );
+      }
+      skipped++;
+      continue;
+    }
     const holders = findPidsOnPort(route.port);
     const held = holders.length > 0 || (await isPortListening(route.port));
     const tsRecord = tailscaleShareFromRoute(route);
@@ -3551,8 +3601,9 @@ async function handlePrune(args: string[]): Promise<void> {
     );
     if (removal.unshared)
       console.log(`  ${route.hostname} - removed ${describeTailscaleShare(removal.unshared)}`);
-    for (const t of stopRecordedTunnels(route, true)) {
-      console.log(`  ${route.hostname} - stopped ${t.label} tunnel`);
+    for (const { spec, pid } of inspected.matched) {
+      stopTunnelPid(pid);
+      console.log(`  ${route.hostname} - stopped ${spec.label} tunnel`);
     }
   }
 

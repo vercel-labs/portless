@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { guardWindowsOrphans } from "./cli-utils.js";
+import { guardWindowsOrphans, killWindowsTree, resolveWindowsSpawn } from "./cli-utils.js";
 
 const START_TIMEOUT_MS = 30_000;
 const COMMAND_TIMEOUT_MS = 10_000;
@@ -126,23 +126,27 @@ function defaultSpawner(
   extraEnv?: Record<string, string>
 ): TunnelChildProcess {
   const spawnedAt = Date.now();
-  const child = spawn(binary, args, {
+  const mergedEnv =
+    extraEnv && Object.keys(extraEnv).length > 0 ? { ...process.env, ...extraEnv } : undefined;
+  const launch = resolveWindowsSpawn(binary, args, mergedEnv ?? process.env);
+  const child = spawn(launch.command, launch.args, {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
-    ...(extraEnv && Object.keys(extraEnv).length > 0
-      ? { env: { ...process.env, ...extraEnv } }
-      : {}),
+    ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    ...(mergedEnv ? { env: mergedEnv } : {}),
   });
   guardWindowsOrphans(child, spawnedAt);
   return child as TunnelChildProcess;
 }
 
 function defaultRunner(binary: string, args: string[]): TunnelCommandResult {
-  const result = spawnSync(binary, args, {
+  const launch = resolveWindowsSpawn(binary, args);
+  const result = spawnSync(launch.command, launch.args, {
     encoding: "utf-8",
     killSignal: "SIGKILL",
     timeout: COMMAND_TIMEOUT_MS,
     windowsHide: true,
+    ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
   return {
     status: result.status,
@@ -205,6 +209,7 @@ export async function startTunnel(
     let settled = false;
     let started = false;
     let output = "";
+    let completedOutput = "";
 
     const settle = (fn: () => void) => {
       if (settled) return;
@@ -213,13 +218,13 @@ export async function startTunnel(
       fn();
     };
 
-    const appendOutput = (chunk: Buffer | string) => {
+    const scanLine = (line: string) => {
       if (settled) return;
-      output += chunk.toString();
-      if (output.length > OUTPUT_BUFFER_LIMIT) {
-        output = output.slice(-OUTPUT_BUFFER_LIMIT);
+      completedOutput += line;
+      if (completedOutput.length > OUTPUT_BUFFER_LIMIT) {
+        completedOutput = completedOutput.slice(-OUTPUT_BUFFER_LIMIT);
       }
-      const url = spec.extractUrl(output);
+      const url = spec.extractUrl(completedOutput);
       if (url) {
         settle(() => {
           started = true;
@@ -228,13 +233,45 @@ export async function startTunnel(
       }
     };
 
+    const consume = (stream: { pending: string }, chunk: Buffer | string) => {
+      if (settled) return;
+      const text = chunk.toString();
+      output += text;
+      if (output.length > OUTPUT_BUFFER_LIMIT) {
+        output = output.slice(-OUTPUT_BUFFER_LIMIT);
+      }
+      stream.pending += text;
+      if (stream.pending.length > OUTPUT_BUFFER_LIMIT) {
+        stream.pending = stream.pending.slice(-OUTPUT_BUFFER_LIMIT);
+      }
+      for (;;) {
+        const newline = stream.pending.indexOf("\n");
+        if (newline === -1) break;
+        const line = stream.pending.slice(0, newline + 1);
+        stream.pending = stream.pending.slice(newline + 1);
+        scanLine(line);
+        if (settled) return;
+      }
+    };
+
+    const flushPending = (stream: { pending: string }) => {
+      if (settled || !stream.pending) return;
+      const tail = stream.pending;
+      stream.pending = "";
+      scanLine(tail);
+    };
+
     const timer = setTimeout(() => {
       settle(() => reject(new Error(spec.timeout)));
       stopTunnelProcess(child);
     }, timeoutMs);
 
-    child.stdout?.on("data", appendOutput);
-    child.stderr?.on("data", appendOutput);
+    const stdoutStream = { pending: "" };
+    const stderrStream = { pending: "" };
+    child.stdout?.on("data", (chunk: Buffer | string) => consume(stdoutStream, chunk));
+    child.stdout?.on("end", () => flushPending(stdoutStream));
+    child.stderr?.on("data", (chunk: Buffer | string) => consume(stderrStream, chunk));
+    child.stderr?.on("end", () => flushPending(stderrStream));
     child.on("error", (err) => {
       settle(() => reject(formatSpawnError(spec, err)));
     });
@@ -254,6 +291,10 @@ export async function startTunnel(
 
 export function stopTunnelProcess(child: TunnelChildProcess | undefined): void {
   if (!child) return;
+  if (process.platform === "win32" && child.pid) {
+    killWindowsTree(child.pid);
+    return;
+  }
   try {
     child.kill("SIGTERM");
   } catch {
