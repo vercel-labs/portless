@@ -3367,7 +3367,7 @@ async function handleClean(args: string[]): Promise<void> {
   let routesForClean: ReturnType<RouteStore["loadRoutes"]> = [];
   let preserveRoutes = false;
   try {
-    routesForClean = store.untrustedReason() ? [] : store.loadRoutes({ includeStale: true });
+    routesForClean = store.untrustedReason() ? [] : store.loadTrustedRoutes({ includeStale: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(colors.yellow(`Could not read routes for tunnel cleanup: ${message}`));
@@ -4087,7 +4087,7 @@ async function handleHosts(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const routes = store.loadRoutes();
+  const routes = store.loadTrustedRoutes();
   const hostnames = routes.map((r) => r.hostname);
   const hostsResult = syncHostsFile(hostnames);
   if (hostsResult.action !== "failed") {
