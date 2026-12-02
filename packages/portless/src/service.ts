@@ -59,6 +59,19 @@ type UserContext = {
   xdgConfigHome?: string;
 };
 
+type ServiceNodeContext = {
+  platform: SupportedPlatform;
+  nodePath: string;
+  entryScript: string;
+  user: Pick<UserContext, "home" | "uid" | "username">;
+  pathEnv: string;
+};
+
+type ResolvedServiceNode = {
+  argv: string[];
+  env: Record<string, string>;
+};
+
 type ServiceContext = {
   platform: SupportedPlatform;
   nodePath: string;
@@ -458,7 +471,7 @@ function resolveUserContext(platform: SupportedPlatform): UserContext {
   };
 }
 
-function buildProxyCommand(entryScript: string, serviceConfig: ServiceInstallConfig): string[] {
+function buildProxyCommand(serviceConfig: ServiceInstallConfig): string[] {
   const proxyConfig = buildProxyStartConfig({
     useHttps: serviceConfig.useHttps,
     customCertPath: serviceConfig.customCertPath,
@@ -475,7 +488,7 @@ function buildProxyCommand(entryScript: string, serviceConfig: ServiceInstallCon
     proxyPort: serviceConfig.proxyPort,
     skipTrust: true,
   });
-  return [entryScript, "proxy", "start", ...proxyConfig.args];
+  return ["proxy", "start", ...proxyConfig.args];
 }
 
 function realPathOrNull(value: string): string | null {
@@ -545,7 +558,7 @@ function warnAboutLinuxUnit(scope: LinuxServiceScope, unitPath: string): void {
   console.warn(colors.yellow(message));
 }
 
-function userServicePathEnv(ctx: ServiceContext): string {
+function userServicePathEnv(ctx: Pick<ServiceNodeContext, "nodePath" | "pathEnv">): string {
   const normalize = (entry: string): string =>
     entry.replace(/\/+$/, "") || path.posix.parse(entry).root;
   const entries: string[] = [];
@@ -600,6 +613,49 @@ function windowsSystemPathEnv(pathEnv: string): string {
   return entries.join(";");
 }
 
+/** Uses a Homebrew opt path when the matching file exists. */
+function resolveHomebrewStablePath(targetPath: string): string {
+  if (!path.posix.isAbsolute(targetPath)) return targetPath;
+  const resolved = path.posix.resolve(targetPath);
+  const match = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/(.+)$/.exec(resolved);
+  if (!match) return targetPath;
+  const optPath = path.posix.join(match[1] || "/", "opt", match[2], match[3]);
+  return fs.existsSync(optPath) ? optPath : targetPath;
+}
+
+/** Resolves the Node command and PATH for the service platform. */
+function resolveServiceNodePath(ctx: ServiceNodeContext): ResolvedServiceNode {
+  if (ctx.platform === "darwin") {
+    return {
+      argv: [resolveHomebrewStablePath(ctx.nodePath), resolveHomebrewStablePath(ctx.entryScript)],
+      env: {},
+    };
+  }
+  if (ctx.platform === "linux") {
+    const scope = selectLinuxServiceScope({
+      nodePath: ctx.nodePath,
+      userHome: ctx.user.home,
+      uid: ctx.user.uid,
+      username: ctx.user.username,
+    });
+    if (scope === "user") {
+      return {
+        argv: ["/usr/bin/env", "node", ctx.entryScript],
+        env: { PATH: userServicePathEnv(ctx) },
+      };
+    }
+    return {
+      argv: [ctx.nodePath, ctx.entryScript],
+      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+    };
+  }
+  const winPath = windowsSystemPathEnv(ctx.pathEnv);
+  return {
+    argv: [windowsQuote(ctx.nodePath), windowsQuote(ctx.entryScript)],
+    env: winPath ? { PATH: winPath } : {},
+  };
+}
+
 function buildServiceEnv(ctx: ServiceContext, scope?: LinuxServiceScope): Record<string, string> {
   const env: Record<string, string> = {
     PORTLESS_STATE_DIR: ctx.stateDir,
@@ -623,8 +679,6 @@ function buildServiceEnv(ctx: ServiceContext, scope?: LinuxServiceScope): Record
 
   if (ctx.platform === "win32") {
     env.USERPROFILE = ctx.user.home;
-    const winPath = windowsSystemPathEnv(ctx.pathEnv);
-    if (winPath) env.PATH = winPath;
   } else {
     env.HOME = ctx.user.home;
     if (ctx.platform === "linux" && scope === "user") {
@@ -647,8 +701,12 @@ function defaultStateDir(platform: SupportedPlatform, userHome: string): string 
     : path.posix.join(userHome, ".portless");
 }
 
-function buildLaunchdPlist(ctx: ServiceContext, programArguments: string[]): string {
-  const env = buildServiceEnv(ctx);
+function buildLaunchdPlist(
+  ctx: ServiceContext,
+  programArguments: string[],
+  nodeEnv: Record<string, string>
+): string {
+  const env = { ...buildServiceEnv(ctx), ...nodeEnv };
   const envEntries = Object.entries(env)
     .map(
       ([key, value]) => `    <key>${xmlEscape(key)}</key>
@@ -687,13 +745,13 @@ ${envEntries}
 function buildSystemdUnit(
   ctx: ServiceContext,
   scope: LinuxServiceScope,
-  execStart: string[]
+  execStart: string[],
+  nodeEnv: Record<string, string>
 ): string {
-  const env = buildServiceEnv(ctx, scope);
+  const env = { ...buildServiceEnv(ctx, scope), ...nodeEnv };
   const envLines = Object.entries(env)
     .map(([key, value]) => `Environment=${key}=${systemdEscape(value)}`)
     .join("\n");
-  const pathEnv = scope === "user" ? userServicePathEnv(ctx) : "/usr/bin:/bin:/usr/sbin:/sbin";
   const networkTargets =
     scope === "system" ? "After=network-online.target\nWants=network-online.target\n" : "";
   const wantedBy = scope === "user" ? "default.target" : "multi-user.target";
@@ -706,7 +764,6 @@ StartLimitBurst=5
 [Service]
 Type=simple
 ${envLines}
-Environment=PATH=${systemdEscape(pathEnv)}
 ExecStart=${execStart.map(systemdEscape).join(" ")}
 Restart=on-failure
 RestartSec=2
@@ -718,12 +775,16 @@ WantedBy=${wantedBy}
 `;
 }
 
-function buildWindowsScript(ctx: ServiceContext, command: string[]): string {
-  const env = buildServiceEnv(ctx);
+function buildWindowsScript(
+  ctx: ServiceContext,
+  nodeInvocation: ResolvedServiceNode,
+  proxyArgs: string[]
+): string {
+  const env = { ...buildServiceEnv(ctx), ...nodeInvocation.env };
   const setEnv = Object.entries(env)
     .map(([key, value]) => `set "${key}=${value.replace(/"/g, "").replace(/%/g, "%%")}"`)
     .join("\r\n");
-  const proxyCommand = [windowsQuote(ctx.nodePath), ...command.map(windowsQuote)].join(" ");
+  const proxyCommand = [...nodeInvocation.argv, ...proxyArgs.map(windowsQuote)].join(" ");
   return `@echo off\r\n${setEnv}\r\n${proxyCommand}\r\n`;
 }
 
@@ -820,15 +881,17 @@ export function buildServiceSpec(options: {
     programData: options.programData || "C:\\ProgramData",
     config: normalizedConfig,
   };
-  const proxyCommand = buildProxyCommand(ctx.entryScript, ctx.config);
+  const nodeInvocation = resolveServiceNodePath(ctx);
+  const proxyArgs = buildProxyCommand(ctx.config);
 
   if (ctx.platform === "darwin") {
-    const programArguments = [ctx.nodePath, ...proxyCommand];
+    const programArguments = [...nodeInvocation.argv, ...proxyArgs];
+    const plist = buildLaunchdPlist(ctx, programArguments, nodeInvocation.env);
     return {
       platform: "darwin",
       label: SERVICE_LABEL,
       plistPath: `/Library/LaunchDaemons/${SERVICE_LABEL}.plist`,
-      plist: buildLaunchdPlist(ctx, programArguments),
+      plist,
       stateDir: ctx.stateDir,
       config: ctx.config,
       programArguments,
@@ -842,16 +905,14 @@ export function buildServiceSpec(options: {
       uid: ctx.user.uid,
       username: ctx.user.username,
     });
-    const execStart =
-      scope === "user"
-        ? ["/usr/bin/env", "node", ...proxyCommand]
-        : [ctx.nodePath, ...proxyCommand];
+    const execStart = [...nodeInvocation.argv, ...proxyArgs];
+    const unit = buildSystemdUnit(ctx, scope, execStart, nodeInvocation.env);
     return {
       platform: "linux",
       scope,
       serviceName: SYSTEMD_SERVICE,
       unitPath: linuxUnitPath(scope, ctx.user.home, ctx.user.xdgConfigHome),
-      unit: buildSystemdUnit(ctx, scope, execStart),
+      unit,
       stateDir: ctx.stateDir,
       config: ctx.config,
       execStart,
@@ -861,7 +922,7 @@ export function buildServiceSpec(options: {
   const scriptDir = path.win32.join(ctx.programData, "portless", "service");
   const scriptPath = path.win32.join(scriptDir, "portless-service.cmd");
   const taskXmlPath = path.win32.join(scriptDir, "portless-task.xml");
-  const script = buildWindowsScript(ctx, proxyCommand);
+  const script = buildWindowsScript(ctx, nodeInvocation, proxyArgs);
   const taskXml = buildWindowsTaskXml(scriptPath);
   return {
     platform: "win32",
@@ -1074,20 +1135,39 @@ function readInstalledServiceConfig(spec: ServiceSpec): NormalizedServiceConfig 
   return installedConfigFromSnapshot(snapshot, spec.config);
 }
 
-function buildElevatedEnvArgs(options: {
-  home: string;
-  stateDir: string;
+function buildElevatedServiceArgs(options: {
+  entryScript: string;
+  args: string[];
+  nodePath?: string;
+  home?: string;
+  stateDir?: string;
   env?: NodeJS.ProcessEnv;
   extraEnv?: Record<string, string>;
 }): string[] {
+  const { entryScript, args, nodePath = process.execPath, env = process.env } = options;
+  const home = options.home ?? os.homedir();
+  const stateDir = options.stateDir || env.PORTLESS_STATE_DIR || path.join(home, ".portless");
   const extraEnv = options.extraEnv ?? {};
   const overrideKeys = new Set(["PORTLESS_STATE_DIR", ...Object.keys(extraEnv)]);
+  const platform = process.platform;
+  const argv =
+    platform === "darwin" || platform === "linux"
+      ? resolveServiceNodePath({
+          platform,
+          nodePath,
+          entryScript,
+          user: { home, uid: "0", username: "root" },
+          pathEnv: env.PATH ?? "",
+        }).argv
+      : [nodePath, entryScript];
   return [
     "env",
-    ...collectPortlessEnvArgs(options.env, overrideKeys),
+    ...collectPortlessEnvArgs(env, overrideKeys),
     ...Object.entries(extraEnv).map(([key, value]) => `${key}=${value}`),
-    `HOME=${options.home}`,
-    `PORTLESS_STATE_DIR=${options.stateDir}`,
+    `HOME=${home}`,
+    `PORTLESS_STATE_DIR=${stateDir}`,
+    ...argv,
+    ...args,
   ];
 }
 
@@ -1100,37 +1180,17 @@ export function buildServiceUninstallSudoArgs(
     env?: NodeJS.ProcessEnv;
   } = {}
 ): string[] {
-  const env = options.env ?? process.env;
-  const home = options.home ?? os.homedir();
-  const stateDir = options.stateDir ?? env.PORTLESS_STATE_DIR ?? path.join(home, ".portless");
-  return [
-    ...buildElevatedEnvArgs({ home, stateDir, env }),
-    options.nodePath ?? process.execPath,
-    entryScript,
-    "service",
-    "uninstall",
-  ];
+  return buildElevatedServiceArgs({ entryScript, args: ["service", "uninstall"], ...options });
 }
 
-function requireUnixElevation(args: string[], runner: CommandRunner): void {
+function requireUnixElevation(entryScript: string, args: string[], runner: CommandRunner): void {
   if (process.platform !== "darwin" && process.platform !== "linux") return;
   if ((process.getuid?.() ?? -1) === 0) return;
   if (process.env[INTERNAL_ELEVATED_ENV] === "1") return;
 
-  const home = os.homedir();
-  const stateDir = process.env.PORTLESS_STATE_DIR || path.join(home, ".portless");
   const result = runner(
     "sudo",
-    [
-      ...buildElevatedEnvArgs({
-        home,
-        stateDir,
-        extraEnv: { [INTERNAL_ELEVATED_ENV]: "1" },
-      }),
-      process.execPath,
-      args[0],
-      ...args.slice(1),
-    ],
+    buildElevatedServiceArgs({ entryScript, args, extraEnv: { [INTERNAL_ELEVATED_ENV]: "1" } }),
     { stdio: "inherit" }
   );
 
@@ -1289,7 +1349,7 @@ async function installService(
       );
     }
   } else {
-    requireUnixElevation([entryScript, ...args], runner);
+    requireUnixElevation(entryScript, args, runner);
   }
   prepareServiceState(spec.stateDir);
 
@@ -1353,7 +1413,7 @@ async function uninstallService(entryScript: string, runner: CommandRunner): Pro
   const spec = currentServiceSpec(entryScript);
 
   if (spec.platform === "darwin") {
-    requireUnixElevation([entryScript, "service", "uninstall"], runner);
+    requireUnixElevation(entryScript, ["service", "uninstall"], runner);
     runRemovalStep(runner, "launchctl", ["bootout", `system/${spec.label}`]);
     fs.rmSync(spec.plistPath, { force: true });
   } else if (spec.platform === "linux") {
@@ -1362,7 +1422,7 @@ async function uninstallService(entryScript: string, runner: CommandRunner): Pro
     const scope =
       findInstalledLinuxScopes(preferred, user.home, user.xdgConfigHome)[0] ?? preferred;
     if (scope === "system") {
-      requireUnixElevation([entryScript, "service", "uninstall"], runner);
+      requireUnixElevation(entryScript, ["service", "uninstall"], runner);
     } else if ((process.getuid?.() ?? -1) === 0) {
       throw new Error(
         "The installed service is a systemd user service. Re-run `portless service uninstall` without sudo."
@@ -1572,8 +1632,10 @@ ${colors.bold("Notes:")}
   require unprivileged port access or --port 1024 or higher.
   Linux systemd units allow 5 starts per 60 seconds
   (StartLimitIntervalSec=60, StartLimitBurst=5).
-  macOS, Windows, and other Linux installs use a root or SYSTEM service with
-  the install-time Node path so port 443 can bind at boot.
+  macOS, Windows, and Linux system services run as root or SYSTEM so port 443
+  can bind at boot. On macOS, Homebrew Cellar paths use version-stable opt links
+  when available, with the install-time path as a fallback. Windows and Linux
+  system services use the install-time Node path.
 `);
 }
 
