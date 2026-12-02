@@ -147,11 +147,6 @@ import {
   collectPortlessEnvArgs,
   isUnprivilegedEnvEnabled,
   getRiskyTldReason,
-  injectFrameworkFlags,
-  injectPackageScriptFrameworkFlags,
-  resolveFrameworkBasename,
-  resolveScriptArgForwarding,
-  resolveTurboRootForwarding,
   isHttpsEnvDisabled,
   isPortListening,
   isWildcardEnvEnabled,
@@ -168,6 +163,15 @@ import {
   augmentedPath,
   waitForProxy,
 } from "./cli-utils.js";
+import {
+  bindHostFor,
+  prepareCommandForPort,
+  resolveCommandRuntime,
+  resolveFrameworkBasename,
+  resolveScriptArgForwarding,
+  resolveTurboRootForwarding,
+  scriptUsesPortless,
+} from "./frameworks.js";
 import { ProxyState, DEFAULT_TLD, parseTldList, readProxyStateFile } from "./proxy-state.js";
 import {
   attemptCATrustRemovalForCleanup,
@@ -2261,21 +2265,18 @@ async function runApp(
     }
   }
 
-  // Child servers always bind to localhost; the proxy handles cross-device LAN access.
-  // Exception: Expo in LAN mode — Metro defaults to LAN and setting HOST=127.0.0.1
-  // conflicts with its internal networking, causing HMR WebSocket degradation.
-  // Resolve the framework the same way the flag injectors do, through package
-  // runners and package scripts: `bun run dev` with `"dev": "expo start"` is
-  // still Expo, and reading commandArgs[0] here would see only `bun`.
-  const framework = resolveFrameworkBasename(commandArgs);
-  const isExpoLan = framework === "expo" && (lanMode || isLanEnvEnabled());
-  const hostBind = isExpoLan ? undefined : "127.0.0.1";
-
-  if (lanMode && !process.env.PORTLESS_LAN) {
-    process.env.PORTLESS_LAN = "1";
-  }
-  injectPackageScriptFrameworkFlags(commandArgs, port);
-  injectFrameworkFlags(commandArgs, port);
+  const effectiveLan = lanMode || isLanEnvEnabled();
+  const hostBind = bindHostFor({
+    framework: resolveFrameworkBasename(commandArgs),
+    runtime: resolveCommandRuntime(commandArgs),
+    lanMode: effectiveLan,
+  });
+  const prepared = prepareCommandForPort(commandArgs, {
+    port,
+    host: "127.0.0.1",
+    url: finalUrl,
+    lanMode: effectiveLan,
+  });
 
   const shareEnv: Record<string, string> = {};
   if (tailscaleUrl) shareEnv.PORTLESS_TAILSCALE_URL = tailscaleUrl;
@@ -2295,7 +2296,7 @@ async function runApp(
     },
     { naming: envVarNaming, shareUrl: tailscaleUrl, caPath }
   );
-  reporter.status(chalk.gray(`Running: ${built.display} ${commandArgs.join(" ")}\n`));
+  reporter.status(chalk.gray(`Running: ${built.display} ${prepared.args.join(" ")}\n`));
 
   const preexistingListener = await findPreexistingListener(port);
 
@@ -2324,7 +2325,7 @@ async function runApp(
     delete childBaseEnv[key];
   }
 
-  spawnCommand(commandArgs, {
+  spawnCommand(prepared.args, {
     noStdin,
     env: { ...childBaseEnv, ...built.env },
     onExit: (childPid, code) =>
@@ -2674,6 +2675,14 @@ ${colors.bold("Options:")}
   --netbird-pin <code>   Protect the NetBird share with a PIN
   --netbird-groups <csv> Restrict the NetBird share to user groups
   --help, -h             Show this help
+
+${colors.bold("Placeholders:")}
+  Use {PORT} for the app port, {HOST} for the bind address, and {PORTLESS_URL}
+  for the proxied URL. You can use them on their own or within an argument.
+  Portless still adds missing framework flags such as --strictPort and --host
+  when they apply.
+
+  portless run my-server --port {PORT} --host {HOST}
 
 ${colors.bold("Name inference (in order):")}
   1. Config "name" field (portless.json, .config/portless.json, or package.json portless)
@@ -5498,6 +5507,7 @@ async function spawnProxiedApp(
   let hostnames: string[] = [];
   let displayUrl: string;
   let appPort: number | undefined;
+  let spawnArgs = app.commandArgs;
   const caPath = tls ? path.join(stateDir, "ca.pem") : undefined;
 
   if (app.usesPortless) {
@@ -5517,13 +5527,23 @@ async function spawnProxiedApp(
     displayUrl = url;
 
     await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
-    if (lanMode && !process.env.PORTLESS_LAN) {
-      process.env.PORTLESS_LAN = "1";
-    }
-    injectPackageScriptFrameworkFlags(app.commandArgs, appPort, app.pkg.dir);
+    const effectiveLan = lanMode || isLanEnvEnabled();
+    const hostBind = bindHostFor({
+      framework: resolveFrameworkBasename(app.commandArgs, app.pkg.dir),
+      runtime: resolveCommandRuntime(app.commandArgs, app.pkg.dir),
+      lanMode: effectiveLan,
+    });
+    const prepared = prepareCommandForPort(app.commandArgs, {
+      port: appPort,
+      host: "127.0.0.1",
+      url,
+      packageDir: app.pkg.dir,
+      lanMode: effectiveLan,
+    });
+    spawnArgs = prepared.args;
 
     const built = childEnv(
-      { port: appPort, host: "127.0.0.1", url, tlds, lan: lanMode },
+      { port: appPort, host: hostBind, url, tlds, lan: lanMode },
       {
         peers,
         naming: app.envVarNaming,
@@ -5537,7 +5557,7 @@ async function spawnProxiedApp(
   }
 
   const preexistingListener = appPort === undefined ? null : await findPreexistingListener(appPort);
-  const child = spawnChildProcess(app.commandArgs, env, app.pkg.dir);
+  const child = spawnChildProcess(spawnArgs, env, app.pkg.dir);
   pipeOutput(child, chalk.cyan(`[${name}]`));
 
   const capturedStore = store;
@@ -5614,6 +5634,46 @@ function spawnTaskApp(
   return child;
 }
 
+type TurboRootStarter = { kind: "direct-turbo" } | { kind: "root-script"; separators: number };
+
+function resolveTurboRootStarter(
+  scriptName: string,
+  wsRoot: string,
+  extraArgs: readonly string[]
+): TurboRootStarter {
+  if (!hasScript(scriptName, wsRoot) || scriptUsesPortless(scriptName, wsRoot)) {
+    return { kind: "direct-turbo" };
+  }
+  const forwarding = resolveTurboRootForwarding(scriptName, wsRoot);
+  if (extraArgs.length > 0) {
+    if (forwarding.kind === "unsafe") {
+      const forwarded = extraArgs.join(" ");
+      const hints = forwarding.turbo
+        ? [
+            `  Change the root "${scriptName}" script to a single command, such as "turbo ${scriptName}".`,
+          ]
+        : [
+            `  Run the command directly: portless run <command> ${forwarded}`,
+            `  Or change the root "${scriptName}" script to a single command.`,
+          ];
+      throw new UsageError(
+        `Cannot forward arguments through the "${scriptName}" root script. It has shell operators or a comment.`,
+        hints
+      );
+    }
+    if (forwarding.kind === "too-deep") {
+      throw new UsageError(
+        `Cannot forward arguments through the "${scriptName}" script. It runs through too many package scripts, or the scripts call each other in a loop.`,
+        [`Run the command directly: portless run <command> ${extraArgs.join(" ")}`]
+      );
+    }
+  }
+  return {
+    kind: "root-script",
+    separators: forwarding.kind === "forward" ? forwarding.separators : 0,
+  };
+}
+
 async function handleDefaultMulti(
   wsRoot: string,
   globalScript: string | undefined,
@@ -5642,32 +5702,10 @@ async function handleDefaultMulti(
 
   const configScript = loaded?.config.script ?? "dev";
   const scriptName = globalScript ?? configScript;
-  const useTurbo = loaded?.config.turbo !== false && hasTurboConfig(wsRoot);
-
-  if (useTurbo && extraArgs.length > 0 && hasScript(scriptName, wsRoot)) {
-    const forwarding = resolveTurboRootForwarding(scriptName, wsRoot);
-    if (forwarding.kind === "unsafe") {
-      const forwarded = extraArgs.join(" ");
-      const hints = forwarding.turbo
-        ? [
-            `  Change the root "${scriptName}" script to a single command, such as "turbo ${scriptName}".`,
-          ]
-        : [
-            `  Run the command directly: portless run <command> ${forwarded}`,
-            `  Or change the root "${scriptName}" script to a single command.`,
-          ];
-      throw new UsageError(
-        `Cannot forward arguments through the "${scriptName}" root script. It has shell operators or a comment.`,
-        hints
-      );
-    }
-    if (forwarding.kind === "too-deep") {
-      throw new UsageError(
-        `Cannot forward arguments through the "${scriptName}" script. It runs through too many package scripts, or the scripts call each other in a loop.`,
-        [`Run the command directly: portless run <command> ${extraArgs.join(" ")}`]
-      );
-    }
-  }
+  const turboStarter =
+    loaded?.config.turbo !== false && hasTurboConfig(wsRoot)
+      ? resolveTurboRootStarter(scriptName, wsRoot, extraArgs)
+      : null;
 
   // Infer the monorepo project name for use as the base domain.
   // Config name > common npm scope > workspace root inference.
@@ -5726,7 +5764,7 @@ async function handleDefaultMulti(
     if (rawScript.length === 0) continue;
 
     const pm = detectPackageManager(pkg.dir);
-    const forwardedArgs = useTurbo
+    const forwardedArgs = turboStarter
       ? []
       : forwardScriptExtraArgs(effectiveScript, pkg.dir, extraArgs);
     const commandArgs = scriptRunCommand(pm, effectiveScript, pkg.dir, forwardedArgs);
@@ -5767,7 +5805,7 @@ async function handleDefaultMulti(
       commandArgs,
       appPort: envAppPort ?? appOverride.appPort,
       proxied,
-      usesPortless: rawScript[0] === "portless",
+      usesPortless: scriptUsesPortless(effectiveScript, pkg.dir),
       envVarNaming,
     });
   }
@@ -5848,7 +5886,7 @@ async function handleDefaultMulti(
     await trustProxyCaIfAllowed(dir, tls);
   }
 
-  if (useTurbo) {
+  if (turboStarter) {
     await runWithTurbo(
       wsRoot,
       dir,
@@ -5857,6 +5895,7 @@ async function handleDefaultMulti(
       tlds,
       lanMode,
       scriptName,
+      turboStarter,
       proxiedApps,
       taskApps,
       extraArgs,
@@ -5876,6 +5915,7 @@ async function runWithTurbo(
   tlds: string[],
   lanMode: boolean,
   scriptName: string,
+  turboStarter: TurboRootStarter,
   proxiedApps: MultiAppEntry[],
   taskApps: MultiAppEntry[],
   extraArgs: string[],
@@ -5909,8 +5949,13 @@ async function runWithTurbo(
     await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
     routes.push({ hostnames });
 
+    const hostBind = bindHostFor({
+      framework: resolveFrameworkBasename(app.commandArgs, app.pkg.dir),
+      runtime: resolveCommandRuntime(app.commandArgs, app.pkg.dir),
+      lanMode: lanMode || isLanEnvEnabled(),
+    });
     manifest[app.pkg.dir] = childEnv(
-      { port: appPort, host: "127.0.0.1", url, tlds, lan: lanMode },
+      { port: appPort, host: hostBind, url, tlds, lan: lanMode },
       {
         peers,
         naming: app.envVarNaming,
@@ -5946,20 +5991,19 @@ async function runWithTurbo(
   reporter.tableEnd();
 
   const pm = detectPackageManager(wsRoot);
-  const useRootScript = hasScript(scriptName, wsRoot);
-  const forwarding = useRootScript ? resolveTurboRootForwarding(scriptName, wsRoot) : null;
-  const turboSeparators = useRootScript
-    ? forwarding?.kind === "forward"
-      ? forwarding.separators
-      : 0
-    : 1;
-  const turboPassThrough =
-    extraArgs.length > 0 && turboSeparators > 0
-      ? [...Array.from({ length: turboSeparators }, () => "--"), ...extraArgs]
+  const passThrough = (separators: number) =>
+    extraArgs.length > 0 && separators > 0
+      ? [...Array.from({ length: separators }, () => "--"), ...extraArgs]
       : extraArgs;
-  const turboArgs = useRootScript
-    ? scriptRunCommand(pm, scriptName, wsRoot, turboPassThrough)
-    : packageManagerExec(pm, ["turbo", "run", scriptName, ...turboPassThrough]);
+  let turboArgs: string[];
+  switch (turboStarter.kind) {
+    case "root-script":
+      turboArgs = scriptRunCommand(pm, scriptName, wsRoot, passThrough(turboStarter.separators));
+      break;
+    case "direct-turbo":
+      turboArgs = packageManagerExec(pm, ["turbo", "run", scriptName, ...passThrough(1)]);
+      break;
+  }
 
   const turboSpawnedAt = Date.now();
   const turboChild = spawn(turboArgs[0], turboArgs.slice(1), {
