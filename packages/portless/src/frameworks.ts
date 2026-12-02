@@ -1264,10 +1264,9 @@ function findWranglerConfig(cwd: string): string | undefined {
 
 type WranglerConfig = {
   dev?: { inspector_port?: unknown };
-  env?: Record<string, Pick<WranglerConfig, "dev">>;
 };
 
-function jsonSetsInspectorPort(content: string, envName?: string): boolean {
+function jsonSetsInspectorPort(content: string): boolean {
   const withoutComments = content.replace(
     /"(?:\\[\s\S]|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g,
     (token) => (token.startsWith('"') ? token : " ")
@@ -1277,13 +1276,7 @@ function jsonSetsInspectorPort(content: string, envName?: string): boolean {
   );
   try {
     const config = JSON.parse(json) as WranglerConfig | null;
-    const envConfig =
-      envName !== undefined && config?.env && Object.hasOwn(config.env, envName)
-        ? config.env[envName]
-        : undefined;
-    return (
-      config?.dev?.inspector_port !== undefined || envConfig?.dev?.inspector_port !== undefined
-    );
+    return config?.dev?.inspector_port !== undefined;
   } catch {
     return /(?:^|[\s{,"'.])inspector_port["']?\s*[:=]/m.test(withoutComments);
   }
@@ -1300,15 +1293,8 @@ function tomlKeyParts(key: string): string[] {
   );
 }
 
-function isWranglerDevPath(parts: readonly string[], envName?: string): boolean {
-  return (
-    (parts.length === 1 && parts[0] === "dev") ||
-    (envName !== undefined &&
-      parts.length === 3 &&
-      parts[0] === "env" &&
-      parts[1] === envName &&
-      parts[2] === "dev")
-  );
+function isWranglerDevPath(parts: readonly string[]): boolean {
+  return parts.length === 1 && parts[0] === "dev";
 }
 
 function inlineDevTableSetsInspectorPort(value: string): boolean {
@@ -1326,7 +1312,7 @@ function inlineDevTableSetsInspectorPort(value: string): boolean {
   return false;
 }
 
-function tomlSetsInspectorPort(content: string, envName?: string): boolean {
+function tomlSetsInspectorPort(content: string): boolean {
   const source = content.replace(
     /"""(?:\\[\s\S]|(?!""")[^\\])*(?:"""|$)|'{3}(?:(?!'{3})[\s\S])*(?:'{3}|$)|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*/g,
     (token) =>
@@ -1344,10 +1330,9 @@ function tomlSetsInspectorPort(content: string, envName?: string): boolean {
     const assignment = TOML_ASSIGNMENT.exec(line);
     if (!assignment) continue;
     const parts = [...section, ...tomlKeyParts(assignment[1])];
-    if (parts.at(-1) === "inspector_port" && isWranglerDevPath(parts.slice(0, -1), envName))
-      return true;
+    if (parts.at(-1) === "inspector_port" && isWranglerDevPath(parts.slice(0, -1))) return true;
     if (
-      isWranglerDevPath(parts, envName) &&
+      isWranglerDevPath(parts) &&
       inlineDevTableSetsInspectorPort(line.slice(assignment[0].length).trimStart())
     )
       return true;
@@ -1359,18 +1344,10 @@ function wranglerConfigSetsInspectorPort(frameworkArgs: readonly string[], cwd: 
   let explicitConfig = false;
   let configPath: string | undefined;
   let wranglerCwd: string | undefined;
-  let wranglerEnv: string | undefined;
   for (let i = 0; i < frameworkArgs.length; i++) {
     const token = frameworkArgs[i];
     const option = optionName(token);
-    if (
-      option !== "-c" &&
-      option !== "--config" &&
-      option !== "--cwd" &&
-      option !== "-e" &&
-      option !== "--env"
-    )
-      continue;
+    if (option !== "-c" && option !== "--config" && option !== "--cwd") continue;
     let value = optionInlineValue(token);
     if (
       value === undefined &&
@@ -1381,8 +1358,6 @@ function wranglerConfigSetsInspectorPort(frameworkArgs: readonly string[], cwd: 
     }
     if (option === "--cwd") {
       wranglerCwd = value;
-    } else if (option === "-e" || option === "--env") {
-      wranglerEnv = value;
     } else {
       explicitConfig = true;
       configPath = value;
@@ -1400,8 +1375,8 @@ function wranglerConfigSetsInspectorPort(frameworkArgs: readonly string[], cwd: 
     const content = fs.readFileSync(config, "utf8");
     const ext = path.extname(config).toLowerCase();
     return ext === ".json" || ext === ".jsonc"
-      ? jsonSetsInspectorPort(content, wranglerEnv)
-      : tomlSetsInspectorPort(content, wranglerEnv);
+      ? jsonSetsInspectorPort(content)
+      : tomlSetsInspectorPort(content);
   } catch {
     return false;
   }

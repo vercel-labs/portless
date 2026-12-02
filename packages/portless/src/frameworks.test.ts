@@ -1519,7 +1519,7 @@ describe("wrangler default flags (#643)", () => {
     ["wrangler.toml", "[env.staging.dev]\ninspector_port = 9231\n"],
     ["wrangler.toml", "[env.staging]\ndev.inspector_port = 9231\n"],
     ["wrangler.jsonc", '{ "env": { "staging": { "dev": { "inspector_port": 9231 } } } }\n'],
-  ])("scopes env inspector_port in %s to the selected --env", (filename, content) => {
+  ])("ignores env-nested dev.inspector_port in %s", (filename, content) => {
     fs.writeFileSync(path.join(configDir, filename), content);
     expect(wranglerArgs(["wrangler", "dev", "--env", "staging"])).toEqual([
       "wrangler",
@@ -1527,26 +1527,12 @@ describe("wrangler default flags (#643)", () => {
       "--env",
       "staging",
       ...flagsWithoutInspector,
-    ]);
-    expect(wranglerArgs(["wrangler", "dev", "-e", "staging"])).toEqual([
-      "wrangler",
-      "dev",
-      "-e",
-      "staging",
-      ...flagsWithoutInspector,
+      "--inspector-port",
+      "0",
     ]);
     expect(wranglerArgs(["wrangler", "dev"])).toEqual([
       "wrangler",
       "dev",
-      ...flagsWithoutInspector,
-      "--inspector-port",
-      "0",
-    ]);
-    expect(wranglerArgs(["wrangler", "dev", "--env", "production"])).toEqual([
-      "wrangler",
-      "dev",
-      "--env",
-      "production",
       ...flagsWithoutInspector,
       "--inspector-port",
       "0",
