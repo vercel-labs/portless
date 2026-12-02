@@ -70,6 +70,7 @@ type ServiceNodeContext = {
 type ResolvedServiceNode = {
   argv: string[];
   env: Record<string, string>;
+  linuxScope?: LinuxServiceScope;
 };
 
 type ServiceContext = {
@@ -613,14 +614,20 @@ function windowsSystemPathEnv(pathEnv: string): string {
   return entries.join(";");
 }
 
-/** Uses a Homebrew opt path when the matching file exists. */
+/** Uses an existing Homebrew opt path unless it points to a different keg. */
 function resolveHomebrewStablePath(targetPath: string): string {
   if (!path.posix.isAbsolute(targetPath)) return targetPath;
   const resolved = path.posix.resolve(targetPath);
   const match = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/(.+)$/.exec(resolved);
   if (!match) return targetPath;
   const optPath = path.posix.join(match[1] || "/", "opt", match[2], match[3]);
-  return fs.existsSync(optPath) ? optPath : targetPath;
+  if (!fs.existsSync(optPath)) return targetPath;
+  const optReal = realPathOrNull(optPath);
+  const targetReal = realPathOrNull(resolved);
+  if (optReal !== null && targetReal !== null && optReal !== targetReal) {
+    return targetPath;
+  }
+  return optPath;
 }
 
 /** Resolves the Node command and PATH for the service platform. */
@@ -642,11 +649,13 @@ function resolveServiceNodePath(ctx: ServiceNodeContext): ResolvedServiceNode {
       return {
         argv: ["/usr/bin/env", "node", ctx.entryScript],
         env: { PATH: userServicePathEnv(ctx) },
+        linuxScope: scope,
       };
     }
     return {
       argv: [ctx.nodePath, ctx.entryScript],
       env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+      linuxScope: scope,
     };
   }
   const winPath = windowsSystemPathEnv(ctx.pathEnv);
@@ -899,12 +908,7 @@ export function buildServiceSpec(options: {
   }
 
   if (ctx.platform === "linux") {
-    const scope = selectLinuxServiceScope({
-      nodePath: ctx.nodePath,
-      userHome: ctx.user.home,
-      uid: ctx.user.uid,
-      username: ctx.user.username,
-    });
+    const scope = nodeInvocation.linuxScope ?? "system";
     const execStart = [...nodeInvocation.argv, ...proxyArgs];
     const unit = buildSystemdUnit(ctx, scope, execStart, nodeInvocation.env);
     return {

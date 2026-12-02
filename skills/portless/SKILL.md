@@ -394,7 +394,7 @@ The chosen service configuration is written into launchd, systemd, or Task Sched
 
 On Linux with Node under your home directory (nvm, fnm, volta, or mise), `portless service install` writes a systemd user service at `~/.config/systemd/user/portless.service` (or `$XDG_CONFIG_HOME/systemd/user/portless.service` when set), avoiding SELinux denials on home-directory executables. It runs as you, finds `node` at startup with `/usr/bin/env node` from your captured `PATH` (install-time Node directory as fallback), and starts at login; run `loginctl enable-linger <user>` to start at boot. Port 443 needs unprivileged port access (`net.ipv4.ip_unprivileged_port_start`) or `--port` 1024 or higher, and units retry at most 5 starts per 60 seconds.
 
-On macOS, `portless service install` replaces Homebrew `Cellar` paths for Node and portless with version-stable `opt` links such as `/opt/homebrew/opt/node/bin/node` when those links exist, so the LaunchDaemon keeps working after `brew upgrade` and `brew cleanup`. macOS LaunchDaemons without a matching Node `opt` link, Linux system services, and Windows tasks keep the install-time Node path; re-run `portless service install` if that path changes.
+On macOS, `portless service install` replaces Homebrew `Cellar` paths for Node and portless with version-stable `opt` links such as `/opt/homebrew/opt/node/bin/node` when those links exist, so the LaunchDaemon keeps working after `brew upgrade` and `brew cleanup`. macOS LaunchDaemons without a matching `opt` link, Linux system services, and Windows tasks keep the install-time path; re-run `portless service install` if that path changes.
 
 ## CLI Reference
 

@@ -185,6 +185,11 @@ describe("buildServiceSpec", () => {
     "uses Homebrew opt links in the macOS LaunchDaemon for $label Node",
     ({ nodeCellar, nodeOpt, entryCellar, entryOpt }) => {
       vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt || file === entryOpt);
+      vi.mocked(realpathSync).mockImplementation((value) => {
+        if (value === nodeOpt || value === nodeCellar) return nodeCellar;
+        if (value === entryOpt || value === entryCellar) return entryCellar;
+        throw new Error("missing path");
+      });
       const spec = buildServiceSpec({
         platform: "darwin",
         nodePath: nodeCellar,
@@ -228,6 +233,53 @@ describe("buildServiceSpec", () => {
     expect(spec.programArguments.slice(0, 2)).toEqual([nodeCellar, entryCellar]);
     expect(spec.plist).toContain(`<string>${nodeCellar}</string>`);
     expect(spec.plist).toContain(`<string>${entryCellar}</string>`);
+  });
+
+  it("rewrites only the Node path when the Portless opt link is missing", () => {
+    const { nodeCellar, nodeOpt, entryCellar } = HOMEBREW_LAYOUTS[0];
+    vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt);
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === nodeOpt || value === nodeCellar) return nodeCellar;
+      throw new Error("missing path");
+    });
+    const spec = buildServiceSpec({
+      platform: "darwin",
+      nodePath: nodeCellar,
+      entryScript: entryCellar,
+      userHome: "/Users/alice",
+      uid: "501",
+      gid: "20",
+    });
+
+    if (spec.platform !== "darwin") throw new Error("Expected macOS service spec");
+    expect(spec.programArguments.slice(0, 2)).toEqual([nodeOpt, entryCellar]);
+    expect(spec.plist).toContain(`<string>${nodeOpt}</string>`);
+    expect(spec.plist).toContain(`<string>${entryCellar}</string>`);
+    expect(spec.plist).not.toContain(`<string>${nodeCellar}</string>`);
+  });
+
+  it("keeps the Cellar Node path when its Homebrew opt link resolves to a different keg", () => {
+    const { nodeCellar, nodeOpt, entryCellar, entryOpt } = HOMEBREW_LAYOUTS[0];
+    vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt || file === entryOpt);
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === nodeOpt) return "/opt/homebrew/Cellar/node/25.0.0/bin/node";
+      if (value === nodeCellar) return nodeCellar;
+      if (value === entryOpt || value === entryCellar) return entryCellar;
+      throw new Error("missing path");
+    });
+    const spec = buildServiceSpec({
+      platform: "darwin",
+      nodePath: nodeCellar,
+      entryScript: entryCellar,
+      userHome: "/Users/alice",
+      uid: "501",
+      gid: "20",
+    });
+
+    if (spec.platform !== "darwin") throw new Error("Expected macOS service spec");
+    expect(spec.programArguments[0]).toBe(nodeCellar);
+    expect(spec.plist).toContain(`<string>${nodeCellar}</string>`);
+    expect(spec.plist).not.toContain(`<string>${nodeOpt}</string>`);
   });
 
   it("builds a Linux systemd unit for the HTTPS proxy", () => {
@@ -655,6 +707,11 @@ describe("buildServiceUninstallSudoArgs", () => {
     setPlatform("darwin");
     const { nodeCellar, nodeOpt, entryCellar, entryOpt } = HOMEBREW_LAYOUTS[0];
     vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt || file === entryOpt);
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === nodeOpt || value === nodeCellar) return nodeCellar;
+      if (value === entryOpt || value === entryCellar) return entryCellar;
+      throw new Error("missing path");
+    });
 
     const args = buildServiceUninstallSudoArgs(entryCellar, {
       nodePath: nodeCellar,
@@ -948,6 +1005,11 @@ describe("handleService", () => {
     vi.stubEnv("PORTLESS_INTERNAL_SERVICE_ELEVATED", undefined);
     const { nodeCellar, nodeOpt, entryCellar, entryOpt } = HOMEBREW_LAYOUTS[0];
     vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt || file === entryOpt);
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === nodeOpt || value === nodeCellar) return nodeCellar;
+      if (value === entryOpt || value === entryCellar) return entryCellar;
+      throw new Error("missing path");
+    });
     const restoreExecPath = setExecPath(nodeCellar);
     const runner = vi.fn(
       (_command: string, _args: string[], _options?: { stdio?: "pipe" | "inherit" }) => ({
