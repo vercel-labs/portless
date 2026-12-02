@@ -1174,6 +1174,95 @@ describe("Linux CA trust", () => {
   );
 
   it.skipIf(process.platform !== "linux")(
+    "keeps the original CA and refresh marker when the state directory is renamed",
+    () => {
+      const victimDir = fs.mkdtempSync(path.join(tmpDir, "victim-"));
+      const attackerDir = fs.mkdtempSync(path.join(tmpDir, "attacker-"));
+      const movedDir = path.join(tmpDir, "moved");
+      const victimCA = fs.readFileSync(ensureCerts(victimDir).caPath, "utf-8");
+      const attackerCA = fs.readFileSync(ensureCerts(attackerDir).caPath, "utf-8");
+      expect(victimCA).not.toBe(attackerCA);
+
+      const { certDir, bundlePath, config } = createTrustConfig();
+      const installedCA = path.join(certDir, "portless-ca.crt");
+      const pending = "ca.trust-refresh-pending";
+      const nssdb = path.join(homeDir, ".pki", "nssdb");
+      fs.mkdirSync(nssdb, { recursive: true });
+      installFakeCertutil();
+      const runUpdate = vi.fn(() => {
+        expect(fs.readFileSync(path.join(victimDir, pending), "utf-8")).toBe("1\n");
+        fs.renameSync(victimDir, movedDir);
+        fs.renameSync(attackerDir, victimDir);
+        fs.copyFileSync(installedCA, bundlePath);
+      });
+
+      const result = ensureTrust(victimDir, {
+        linux: { activeConfig: config, envPath: fakePath(), runUpdate },
+      });
+
+      expect(result).toEqual({
+        state: "installed",
+        stores: { system: "trusted", browser: "trusted" },
+      });
+      expect(runUpdate).toHaveBeenCalledOnce();
+      expect(fs.readFileSync(installedCA, "utf-8")).toBe(victimCA);
+      expect(fs.readFileSync(path.join(nssdb, ".stub-nss-store.pem"), "utf-8").trim()).toBe(
+        victimCA.trim()
+      );
+      expect(fs.readFileSync(path.join(victimDir, "ca.pem"), "utf-8")).toBe(attackerCA);
+      expect(fs.existsSync(path.join(movedDir, pending))).toBe(false);
+      expect(fs.existsSync(path.join(victimDir, pending))).toBe(false);
+    }
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "installs portless-ca.crt with mode 0644 even under umask 077",
+    () => {
+      ensureCerts(tmpDir);
+      const { certDir, bundlePath, config } = createTrustConfig();
+      const installedCA = path.join(certDir, "portless-ca.crt");
+      const previousUmask = process.umask(0o077);
+      try {
+        const result = ensureTrust(tmpDir, {
+          linux: {
+            activeConfig: config,
+            envPath: "",
+            runUpdate: () => fs.copyFileSync(installedCA, bundlePath),
+          },
+        });
+        expect(result.state).toBe("installed");
+        expect(fs.statSync(installedCA).mode & 0o777).toBe(0o644);
+      } finally {
+        process.umask(previousUmask);
+      }
+    }
+  );
+
+  it.skipIf(process.platform !== "linux").each([
+    { kind: "symlinked", reason: "Refusing symlinked file" },
+    { kind: "world-writable", reason: "Refusing file writable by others" },
+  ])("refuses a $kind CA before changing Linux trust", ({ kind, reason }) => {
+    const { caPath } = ensureCerts(tmpDir);
+    if (kind === "symlinked") {
+      const target = path.join(tmpDir, "original-ca.pem");
+      fs.renameSync(caPath, target);
+      fs.symlinkSync(target, caPath);
+    } else {
+      fs.chmodSync(caPath, 0o666);
+    }
+
+    const { certDir, config } = createTrustConfig();
+    const runUpdate = vi.fn();
+    const result = ensureTrust(tmpDir, { linux: { activeConfig: config, runUpdate } });
+
+    expect(result.state).toBe("unavailable");
+    expect(result.stores).toEqual({ system: "untrusted", browser: "not-applicable" });
+    expect(result.error).toContain(`Refusing to trust the CA in ${tmpDir}: ${reason}`);
+    expect(fs.existsSync(path.join(certDir, "portless-ca.crt"))).toBe(false);
+    expect(runUpdate).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform !== "linux")(
     "reports NixOS as unavailable with a certificateFiles hint (#336)",
     () => {
       ensureCerts(tmpDir);

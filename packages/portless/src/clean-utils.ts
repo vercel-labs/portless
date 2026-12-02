@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { LEGACY_SYSTEM_STATE_DIR, USER_STATE_DIR } from "./cli-utils.js";
+import { openTrustedStateDir } from "./state-dir.js";
 import { explainUnsafeStateDir, isCleanableStateDir } from "./utils.js";
 import { PROXY_FILES } from "./proxy-state.js";
 
@@ -108,28 +109,6 @@ export function attemptCATrustRemovalForCleanup(
   return results;
 }
 
-/** Remove generated CA bundle files. fs.unlinkSync removes a symlink itself and never follows it. */
-function removeCABundleFiles(dir: string): string[] {
-  let names: string[];
-  try {
-    names = fs.readdirSync(dir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    return [dir];
-  }
-  const failures: string[] = [];
-  for (const name of names) {
-    if (!CA_BUNDLE_FILE_PATTERN.test(name)) continue;
-    const file = path.join(dir, name);
-    try {
-      fs.unlinkSync(file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(file);
-    }
-  }
-  return failures;
-}
-
 /**
  * Best-effort removal of portless state files under dir. Only known filenames
  * are deleted; other files in the directory are left intact.
@@ -144,30 +123,54 @@ export function removePortlessStateFiles(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     return [dir];
   }
-  if (!isCleanableStateDir(dir)) return [dir];
+  const opened = openTrustedStateDir(dir, { followSymlinks: false });
+  if (opened.handle === null) return [dir];
 
   const failures: string[] = [];
-  for (const f of PORTLESS_STATE_FILES) {
-    if (options.preserveCAIdentity && CA_IDENTITY_FILES.has(f)) continue;
-    if (options.preserveProxyRuntime && PROXY_RUNTIME_FILES.has(f)) continue;
-    if (options.preserveRoutes && ROUTE_FILES.has(f)) continue;
-    const file = path.join(dir, f);
-    try {
-      if (f === "routes.lock") fs.rmSync(file, { recursive: true, force: true });
-      else fs.unlinkSync(file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(file);
-    }
-  }
-  failures.push(...removeCABundleFiles(dir));
-  if (options.preserveProxyRuntime) return failures;
-  const hostCerts = path.join(dir, HOST_CERTS_DIR);
   try {
-    const stat = fs.lstatSync(hostCerts);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) fs.unlinkSync(hostCerts);
-    else fs.rmSync(hostCerts, { recursive: true, force: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(hostCerts);
+    for (const f of PORTLESS_STATE_FILES) {
+      if (options.preserveCAIdentity && CA_IDENTITY_FILES.has(f)) continue;
+      if (options.preserveProxyRuntime && PROXY_RUNTIME_FILES.has(f)) continue;
+      if (options.preserveRoutes && ROUTE_FILES.has(f)) continue;
+      try {
+        if (f === "routes.lock") {
+          fs.rmSync(opened.handle.entryPath(f), { recursive: true, force: true });
+        } else {
+          opened.handle.removeFile(f);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(path.join(dir, f));
+      }
+    }
+    let entries: string[] = [];
+    try {
+      entries = opened.handle.listEntries();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(dir);
+    }
+    for (const entry of entries) {
+      if (!CA_BUNDLE_FILE_PATTERN.test(entry)) continue;
+      try {
+        opened.handle.removeFile(entry);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          failures.push(path.join(dir, entry));
+        }
+      }
+    }
+    if (options.preserveProxyRuntime) return failures;
+    const hostCerts = opened.handle.entryPath(HOST_CERTS_DIR);
+    try {
+      const stat = fs.lstatSync(hostCerts);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) fs.unlinkSync(hostCerts);
+      else fs.rmSync(hostCerts, { recursive: true, force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        failures.push(path.join(dir, HOST_CERTS_DIR));
+      }
+    }
+    return failures;
+  } finally {
+    opened.handle.close();
   }
-  return failures;
 }

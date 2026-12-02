@@ -99,6 +99,30 @@ function setLinuxUser(): string {
   return "/home/alice";
 }
 
+const HOMEBREW_LAYOUTS = [
+  {
+    label: "Apple Silicon",
+    nodeCellar: "/opt/homebrew/Cellar/node/24.1.0/bin/node",
+    nodeOpt: "/opt/homebrew/opt/node/bin/node",
+    entryCellar: "/opt/homebrew/Cellar/portless/1.2.3/libexec/dist/cli.js",
+    entryOpt: "/opt/homebrew/opt/portless/libexec/dist/cli.js",
+  },
+  {
+    label: "Intel",
+    nodeCellar: "/usr/local/Cellar/node/24.1.0/bin/node",
+    nodeOpt: "/usr/local/opt/node/bin/node",
+    entryCellar: "/usr/local/Cellar/portless/1.2.3/libexec/dist/cli.js",
+    entryOpt: "/usr/local/opt/portless/libexec/dist/cli.js",
+  },
+  {
+    label: "versioned node@24",
+    nodeCellar: "/opt/homebrew/Cellar/node@24/24.1.0/bin/node",
+    nodeOpt: "/opt/homebrew/opt/node@24/bin/node",
+    entryCellar: "/opt/homebrew/Cellar/portless/1.2.3/libexec/dist/cli.js",
+    entryOpt: "/opt/homebrew/opt/portless/libexec/dist/cli.js",
+  },
+] as const;
+
 afterEach(() => {
   Object.defineProperty(process, "platform", {
     configurable: true,
@@ -155,6 +179,107 @@ describe("buildServiceSpec", () => {
     expect(spec.plist).toContain("<string>/Users/alice/.portless</string>");
     expect(spec.plist).toContain("<key>SUDO_UID</key>");
     expect(spec.plist).toContain("<string>501</string>");
+  });
+
+  it.each(HOMEBREW_LAYOUTS)(
+    "uses Homebrew opt links in the macOS LaunchDaemon for $label Node",
+    ({ nodeCellar, nodeOpt, entryCellar, entryOpt }) => {
+      vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt || file === entryOpt);
+      vi.mocked(realpathSync).mockImplementation((value) => {
+        if (value === nodeOpt || value === nodeCellar) return nodeCellar;
+        if (value === entryOpt || value === entryCellar) return entryCellar;
+        throw new Error("missing path");
+      });
+      const spec = buildServiceSpec({
+        platform: "darwin",
+        nodePath: nodeCellar,
+        entryScript: entryCellar,
+        userHome: "/Users/alice",
+        uid: "501",
+        gid: "20",
+      });
+
+      if (spec.platform !== "darwin") throw new Error("Expected macOS service spec");
+      expect(spec.programArguments).toEqual([
+        nodeOpt,
+        entryOpt,
+        "proxy",
+        "start",
+        "--foreground",
+        "--port",
+        "443",
+        "--https",
+        "--skip-trust",
+      ]);
+      expect(spec.plist).toContain(`<string>${nodeOpt}</string>`);
+      expect(spec.plist).toContain(`<string>${entryOpt}</string>`);
+      expect(spec.plist).not.toContain("/Cellar/");
+    }
+  );
+
+  it("keeps the install-time macOS Node and entry paths in the plist when Homebrew opt links are absent", () => {
+    const { nodeCellar, entryCellar } = HOMEBREW_LAYOUTS[0];
+    vi.mocked(existsSync).mockReturnValue(false);
+    const spec = buildServiceSpec({
+      platform: "darwin",
+      nodePath: nodeCellar,
+      entryScript: entryCellar,
+      userHome: "/Users/alice",
+      uid: "501",
+      gid: "20",
+    });
+
+    if (spec.platform !== "darwin") throw new Error("Expected macOS service spec");
+    expect(spec.programArguments.slice(0, 2)).toEqual([nodeCellar, entryCellar]);
+    expect(spec.plist).toContain(`<string>${nodeCellar}</string>`);
+    expect(spec.plist).toContain(`<string>${entryCellar}</string>`);
+  });
+
+  it("rewrites only the Node path when the Portless opt link is missing", () => {
+    const { nodeCellar, nodeOpt, entryCellar } = HOMEBREW_LAYOUTS[0];
+    vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt);
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === nodeOpt || value === nodeCellar) return nodeCellar;
+      throw new Error("missing path");
+    });
+    const spec = buildServiceSpec({
+      platform: "darwin",
+      nodePath: nodeCellar,
+      entryScript: entryCellar,
+      userHome: "/Users/alice",
+      uid: "501",
+      gid: "20",
+    });
+
+    if (spec.platform !== "darwin") throw new Error("Expected macOS service spec");
+    expect(spec.programArguments.slice(0, 2)).toEqual([nodeOpt, entryCellar]);
+    expect(spec.plist).toContain(`<string>${nodeOpt}</string>`);
+    expect(spec.plist).toContain(`<string>${entryCellar}</string>`);
+    expect(spec.plist).not.toContain(`<string>${nodeCellar}</string>`);
+  });
+
+  it("keeps the Cellar Node path when its Homebrew opt link resolves to a different keg", () => {
+    const { nodeCellar, nodeOpt, entryCellar, entryOpt } = HOMEBREW_LAYOUTS[0];
+    vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt || file === entryOpt);
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === nodeOpt) return "/opt/homebrew/Cellar/node/25.0.0/bin/node";
+      if (value === nodeCellar) return nodeCellar;
+      if (value === entryOpt || value === entryCellar) return entryCellar;
+      throw new Error("missing path");
+    });
+    const spec = buildServiceSpec({
+      platform: "darwin",
+      nodePath: nodeCellar,
+      entryScript: entryCellar,
+      userHome: "/Users/alice",
+      uid: "501",
+      gid: "20",
+    });
+
+    if (spec.platform !== "darwin") throw new Error("Expected macOS service spec");
+    expect(spec.programArguments[0]).toBe(nodeCellar);
+    expect(spec.plist).toContain(`<string>${nodeCellar}</string>`);
+    expect(spec.plist).not.toContain(`<string>${nodeOpt}</string>`);
   });
 
   it("builds a Linux systemd unit for the HTTPS proxy", () => {
@@ -577,6 +702,39 @@ describe("buildServiceUninstallSudoArgs", () => {
     ]);
     expect(args).not.toContain("clean");
   });
+
+  it("rewrites the sudo Node and entry paths to Homebrew opt links on macOS", () => {
+    setPlatform("darwin");
+    const { nodeCellar, nodeOpt, entryCellar, entryOpt } = HOMEBREW_LAYOUTS[0];
+    vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt || file === entryOpt);
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === nodeOpt || value === nodeCellar) return nodeCellar;
+      if (value === entryOpt || value === entryCellar) return entryCellar;
+      throw new Error("missing path");
+    });
+
+    const args = buildServiceUninstallSudoArgs(entryCellar, {
+      nodePath: nodeCellar,
+      home: "/Users/alice",
+      env: {},
+    });
+
+    expect(args.slice(-4)).toEqual([nodeOpt, entryOpt, "service", "uninstall"]);
+  });
+
+  it("keeps the install-time sudo Node and entry paths when Homebrew opt links are absent", () => {
+    setPlatform("darwin");
+    const { nodeCellar, entryCellar } = HOMEBREW_LAYOUTS[0];
+    vi.mocked(existsSync).mockReturnValue(false);
+
+    const args = buildServiceUninstallSudoArgs(entryCellar, {
+      nodePath: nodeCellar,
+      home: "/Users/alice",
+      env: {},
+    });
+
+    expect(args.slice(-4)).toEqual([nodeCellar, entryCellar, "service", "uninstall"]);
+  });
 });
 
 describe("unloaded macOS service removal", () => {
@@ -836,6 +994,43 @@ describe("handleService", () => {
     expect(output).toContain("service install");
     expect(output).toContain("service uninstall");
     expect(output).toContain("service status");
+    expect(output).toMatch(
+      /On macOS, Homebrew Cellar paths use version-stable opt links\s+when available, with the install-time path as a fallback/
+    );
+  });
+
+  it("elevates a non-root macOS install with the Homebrew opt Node and entry paths", async () => {
+    setPlatform("darwin");
+    setGetuid(501);
+    vi.stubEnv("PORTLESS_INTERNAL_SERVICE_ELEVATED", undefined);
+    const { nodeCellar, nodeOpt, entryCellar, entryOpt } = HOMEBREW_LAYOUTS[0];
+    vi.mocked(existsSync).mockImplementation((file) => file === nodeOpt || file === entryOpt);
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === nodeOpt || value === nodeCellar) return nodeCellar;
+      if (value === entryOpt || value === entryCellar) return entryCellar;
+      throw new Error("missing path");
+    });
+    const restoreExecPath = setExecPath(nodeCellar);
+    const runner = vi.fn(
+      (_command: string, _args: string[], _options?: { stdio?: "pipe" | "inherit" }) => ({
+        status: 0,
+        stdout: "",
+        stderr: "",
+      })
+    );
+
+    try {
+      await expect(
+        handleService(["service", "install"], { entryScript: entryCellar, runner })
+      ).rejects.toThrow("process.exit");
+    } finally {
+      restoreExecPath();
+    }
+
+    expect(exitSpy).toHaveBeenCalledWith(0);
+    expect(runner).toHaveBeenCalledWith("sudo", expect.any(Array), { stdio: "inherit" });
+    const sudoArgs = runner.mock.calls[0]?.[1] ?? [];
+    expect(sudoArgs.slice(-4)).toEqual([nodeOpt, entryOpt, "service", "install"]);
   });
 
   it("throws a usage error for an unknown subcommand", async () => {

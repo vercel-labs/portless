@@ -132,7 +132,6 @@ import {
   WAIT_FOR_PROXY_MAX_ATTEMPTS,
   discoverState,
   findPidOnPort,
-  guardWindowsOrphans,
   findPidsOnPort,
   findSelfDaemonizedListener,
   stopProcessGroup,
@@ -157,10 +156,10 @@ import {
   listenOnProxyInterface,
   prompt,
   resolveStateDir,
+  spawnChild,
   spawnCommand,
   reportHostsSync,
   syncHostsWithWarning,
-  augmentedPath,
   waitForProxy,
 } from "./cli-utils.js";
 import {
@@ -3388,7 +3387,7 @@ async function handleClean(args: string[]): Promise<void> {
   let routesForClean: ReturnType<RouteStore["loadRoutes"]> = [];
   let preserveRoutes = false;
   try {
-    routesForClean = store.untrustedReason() ? [] : store.loadRoutes({ includeStale: true });
+    routesForClean = store.untrustedReason() ? [] : store.loadTrustedRoutes({ includeStale: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(colors.yellow(`Could not read routes for tunnel cleanup: ${message}`));
@@ -4108,7 +4107,7 @@ async function handleHosts(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const routes = store.loadRoutes();
+  const routes = store.loadTrustedRoutes();
   const hostnames = routes.map((r) => r.hostname);
   const hostsResult = syncHostsFile(hostnames);
   if (hostsResult.action !== "failed") {
@@ -5437,19 +5436,6 @@ interface MultiAppEntry extends WorktreeHostnameInput {
   envVarNaming: EnvVarNaming;
 }
 
-function spawnChildProcess(
-  commandArgs: string[],
-  env: Record<string, string | undefined>,
-  cwd: string
-): ReturnType<typeof spawn> {
-  return spawn(commandArgs[0], commandArgs.slice(1), {
-    stdio: ["ignore", "pipe", "pipe"],
-    env,
-    cwd,
-    ...(isWindows ? {} : { detached: true }),
-  });
-}
-
 function collectPeerApps(
   apps: readonly MultiAppEntry[],
   tlds: readonly string[],
@@ -5511,9 +5497,6 @@ async function spawnProxiedApp(
 }> {
   const name = composeHostname(app.baseName, app.naming);
 
-  const pkgEnv: Record<string, string | undefined> = { ...process.env };
-  pkgEnv.PATH = augmentedPath(pkgEnv, app.pkg.dir);
-
   let env: Record<string, string | undefined>;
   let store: RouteStore | null = null;
   let hostnames: string[] = [];
@@ -5524,7 +5507,7 @@ async function spawnProxiedApp(
 
   if (app.usesPortless) {
     const built = childEnv({ lan: lanMode }, { peers, caPath });
-    env = { ...pkgEnv, ...built.env };
+    env = { ...process.env, ...built.env };
     displayUrl = "(managed by portless)";
   } else {
     store = new RouteStore(stateDir, {
@@ -5553,7 +5536,6 @@ async function spawnProxiedApp(
       lanMode: effectiveLan,
     });
     spawnArgs = prepared.args;
-    if (hostBind === undefined) deleteEnvVar(pkgEnv, app.envVarNaming.hostVar);
 
     const built = childEnv(
       { port: appPort, host: hostBind, url, tlds, lan: lanMode },
@@ -5566,51 +5548,66 @@ async function spawnProxiedApp(
           : undefined,
       }
     );
-    env = { ...pkgEnv, ...built.env };
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env };
+    if (hostBind === undefined) deleteEnvVar(baseEnv, app.envVarNaming.hostVar);
+    env = { ...baseEnv, ...built.env };
   }
 
   const preexistingListener = appPort === undefined ? null : await findPreexistingListener(appPort);
-  const child = spawnChildProcess(spawnArgs, env, app.pkg.dir);
+  const child = spawnChild(spawnArgs, {
+    env,
+    cwd: app.pkg.dir,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   pipeOutput(child, chalk.cyan(`[${name}]`));
 
-  const capturedStore = store;
-  const capturedHostnames = hostnames;
-  const capturedPort = appPort;
+  const cleanupRoute = () => {
+    if (!store || hostnames.length === 0) return;
+    try {
+      store.remove(hostnames, process.pid);
+    } catch {
+      return;
+    }
+  };
   const settled = new Promise<void>((resolve) => {
-    child.on("exit", (code, signal) => {
-      exitCodes.set(app, code);
-      if (code !== 0 && code !== null) {
-        console.error(colors.red(`[${name}] exited with code ${code}`));
-      } else if (signal) {
-        console.error(colors.yellow(`[${name}] killed by ${signal}`));
-      }
-      if (!capturedStore || capturedHostnames.length === 0 || capturedPort === undefined) {
+    let settling = false;
+    const finishSettle = (onSettle: () => Promise<void> | void) => {
+      if (settling) return;
+      settling = true;
+      const finish = () => {
+        cleanupRoute();
         resolve();
-        return;
-      }
-      const transfer = signal
-        ? Promise.resolve()
-        : transferRoutesToDaemon(
-            capturedStore,
-            capturedHostnames,
-            capturedPort,
-            child.pid,
-            preexistingListener,
-            code === 0
-          );
-      transfer
-        .catch(() => {
-          // Best-effort; the routes are removed below.
-        })
-        .finally(() => {
-          try {
-            capturedStore.remove(capturedHostnames, process.pid);
-          } catch {
-            resolve();
-            return;
-          }
-          resolve();
-        });
+      };
+      const transfer = onSettle();
+      if (transfer) void transfer.then(finish, finish);
+      else finish();
+    };
+    child.on("error", (err) => {
+      finishSettle(() => {
+        exitCodes.set(app, 1);
+        console.error(
+          colors.red(`[${name}] failed to start ${app.commandArgs[0]}: ${err.message}`)
+        );
+      });
+    });
+    child.on("exit", (code, signal) => {
+      finishSettle(() => {
+        exitCodes.set(app, code);
+        if (code !== 0 && code !== null) {
+          console.error(colors.red(`[${name}] exited with code ${code}`));
+        } else if (signal) {
+          console.error(colors.yellow(`[${name}] killed by ${signal}`));
+        }
+        if (!store || hostnames.length === 0 || appPort === undefined || signal) return;
+        return transferRoutesToDaemon(
+          store,
+          hostnames,
+          appPort,
+          child.pid,
+          preexistingListener,
+          code === 0
+        );
+      });
     });
   });
 
@@ -5625,26 +5622,45 @@ function spawnTaskApp(
   lanMode: boolean,
   peers: readonly PeerApp[],
   exitCodes: Map<MultiAppEntry, number | null>
-): ReturnType<typeof spawn> {
+): { child: ReturnType<typeof spawn>; settled: Promise<void> } {
   const name = composeHostname(app.baseName, app.naming);
-  const pkgEnv: Record<string, string | undefined> = { ...process.env };
-  pkgEnv.PATH = augmentedPath(pkgEnv, app.pkg.dir);
-
   const caPath = tls ? path.join(stateDir, "ca.pem") : undefined;
   const built = childEnv({ lan: lanMode }, { peers, naming: app.envVarNaming, caPath });
-  const child = spawnChildProcess(app.commandArgs, { ...pkgEnv, ...built.env }, app.pkg.dir);
+  const child = spawnChild(app.commandArgs, {
+    env: { ...process.env, ...built.env },
+    cwd: app.pkg.dir,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   pipeOutput(child, chalk.gray(`[${name}]`));
 
-  child.on("exit", (code, signal) => {
-    exitCodes.set(app, code);
-    if (code !== 0 && code !== null) {
-      console.error(colors.red(`[${name}] exited with code ${code}`));
-    } else if (signal) {
-      console.error(colors.yellow(`[${name}] killed by ${signal}`));
-    }
+  const settled = new Promise<void>((resolve) => {
+    let finished = false;
+    const finishSettle = (code: number | null, onSettle: () => void) => {
+      if (finished) return;
+      finished = true;
+      exitCodes.set(app, code);
+      onSettle();
+      resolve();
+    };
+    child.on("error", (err) => {
+      finishSettle(1, () => {
+        console.error(
+          colors.red(`[${name}] failed to start ${app.commandArgs[0]}: ${err.message}`)
+        );
+      });
+    });
+    child.on("exit", (code, signal) => {
+      finishSettle(code, () => {
+        if (code !== 0 && code !== null) {
+          console.error(colors.red(`[${name}] exited with code ${code}`));
+        } else if (signal) {
+          console.error(colors.yellow(`[${name}] killed by ${signal}`));
+        }
+      });
+    });
   });
 
-  return child;
+  return { child, settled };
 }
 
 type TurboRootStarter = { kind: "direct-turbo" } | { kind: "root-script"; separators: number };
@@ -6026,8 +6042,7 @@ async function runWithTurbo(
       break;
   }
 
-  const turboSpawnedAt = Date.now();
-  const turboChild = spawn(turboArgs[0], turboArgs.slice(1), {
+  const turboChild = spawnChild(turboArgs, {
     stdio: noStdin ? ["ignore", "inherit", "inherit"] : "inherit",
     cwd: wsRoot,
     env: {
@@ -6035,9 +6050,7 @@ async function runWithTurbo(
       ...sharedEnv,
       NODE_OPTIONS: buildNodeOptions(stateDir),
     },
-    ...(isWindows ? {} : { detached: true }),
   });
-  guardWindowsOrphans(turboChild, turboSpawnedAt);
 
   const SIGKILL_TIMEOUT_MS = 5_000;
 
@@ -6067,9 +6080,20 @@ async function runWithTurbo(
   process.on("SIGHUP", cleanup);
 
   const exitCode = await new Promise<number | null>((resolve) => {
-    turboChild.on("exit", (code) => resolve(code));
+    let finished = false;
+    const finishSettle = (code: number | null, error?: Error) => {
+      if (finished) return;
+      finished = true;
+      if (error) console.error(colors.red(`Failed to run ${turboArgs[0]}: ${error.message}`));
+      resolve(code);
+    };
+    turboChild.on("error", (err) => finishSettle(1, err));
+    turboChild.on("exit", (code) => finishSettle(code));
   });
 
+  process.removeListener("SIGINT", cleanup);
+  process.removeListener("SIGTERM", cleanup);
+  process.removeListener("SIGHUP", cleanup);
   cleanup();
   envPublication.retire();
 
@@ -6092,7 +6116,7 @@ async function runWithDirectSpawn(
   const exitCodes = new Map<MultiAppEntry, number | null>();
   const appUrls: { label: string; url: string }[] = [];
   const routeEntries: { store: RouteStore; hostnames: string[] }[] = [];
-  const routeSettlements: Promise<void>[] = [];
+  const settlements: Promise<void>[] = [];
   const peers = collectPeerApps(proxiedApps, tlds, proxyPort, tls);
   const peerWarner = proxiedApps.find((app) => !app.usesPortless);
 
@@ -6109,14 +6133,16 @@ async function runWithDirectSpawn(
       exitCodes
     );
     children.push(child);
-    routeSettlements.push(settled);
+    settlements.push(settled);
     if (route) routeEntries.push(route);
     appUrls.push({ label: app.label, url: displayUrl });
   }
 
   const taskLabels: string[] = [];
   for (const app of taskApps) {
-    children.push(spawnTaskApp(app, stateDir, tls, lanMode, peers, exitCodes));
+    const { child, settled } = spawnTaskApp(app, stateDir, tls, lanMode, peers, exitCodes);
+    children.push(child);
+    settlements.push(settled);
     taskLabels.push(app.label);
   }
 
@@ -6161,15 +6187,10 @@ async function runWithDirectSpawn(
   process.on("SIGTERM", cleanup);
   process.on("SIGHUP", cleanup);
 
-  await Promise.all(
-    children.map(
-      (child) =>
-        new Promise<void>((resolve) => {
-          child.on("exit", () => resolve());
-        })
-    )
-  );
-  await Promise.all(routeSettlements);
+  await Promise.all(settlements);
+  process.removeListener("SIGINT", cleanup);
+  process.removeListener("SIGTERM", cleanup);
+  process.removeListener("SIGHUP", cleanup);
 
   const failed = [...exitCodes.entries()].filter(([, code]) => code !== 0 && code !== null);
   if (failed.length > 0) {

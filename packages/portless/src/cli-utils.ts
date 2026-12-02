@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import { errorMonitor, type EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
@@ -376,6 +377,7 @@ function watchParentOnWindows(
       ["-e", script, String(process.pid), String(childPid), String(spawnedAt)],
       { cwd: path.dirname(process.execPath), detached: true, stdio: "ignore", windowsHide: true }
     );
+    watcher.on("error", () => {});
     watcher.unref();
     return watcher;
   } catch {
@@ -384,15 +386,38 @@ function watchParentOnWindows(
   }
 }
 
-/**
- * On Windows, kill `child`'s tree if portless is force-killed before cleanup
- * runs. `spawnedAt` is taken just before spawning `child`. No-op elsewhere.
- * The watcher is only needed if we die without cleanup; it stops on a normal
- * exit.
- */
+const orphanWatchers = new Set<ReturnType<typeof spawn>>();
+
+function killWatcher(watcher: ReturnType<typeof spawn>): void {
+  try {
+    watcher.kill();
+  } catch {
+    return;
+  }
+}
+
+function stopOrphanWatchers(): void {
+  for (const watcher of orphanWatchers) killWatcher(watcher);
+  orphanWatchers.clear();
+}
+
+/** Watch for a forced parent exit on Windows until the child exits or errors. */
 export function guardWindowsOrphans(child: ReturnType<typeof spawn>, spawnedAt: number): void {
   const watcher = isWindows && child.pid ? watchParentOnWindows(child.pid, spawnedAt) : undefined;
-  if (watcher) process.once("exit", () => watcher.kill());
+  if (!watcher) return;
+
+  if (orphanWatchers.size === 0) process.once("exit", stopOrphanWatchers);
+  orphanWatchers.add(watcher);
+
+  const cleanup = () => {
+    child.removeListener("exit", cleanup);
+    child.removeListener("error", cleanup);
+    orphanWatchers.delete(watcher);
+    if (orphanWatchers.size === 0) process.removeListener("exit", stopOrphanWatchers);
+    killWatcher(watcher);
+  };
+  child.once("exit", cleanup);
+  child.once("error", cleanup);
 }
 
 /**
@@ -1351,7 +1376,8 @@ export function augmentedPath(env: NodeJS.ProcessEnv | undefined, cwd?: string):
   const source = env ?? process.env;
   // On Windows, the PATH variable may be stored as "Path" (case-insensitive in
   // process.env but case-sensitive in plain objects created via spread).
-  const base = source.PATH ?? source.Path ?? "";
+  const base =
+    source.PATH ?? (isWindows ? getEnvCaseInsensitive(source, "PATH") : source.Path) ?? "";
   const bins = collectBinPaths(cwd ?? process.cwd());
   // node's own directory goes last, as a fallback for .cmd wrappers in
   // node_modules/.bin on Windows ("node not recognized"). Ahead of the caller's
@@ -1360,12 +1386,176 @@ export function augmentedPath(env: NodeJS.ProcessEnv | undefined, cwd?: string):
   return [...bins, base, nodeBin].filter(Boolean).join(path.delimiter);
 }
 
-/**
- * Spawn a command with proper signal forwarding, error handling, and exit
- * code propagation. Uses /bin/sh (Unix) or cmd.exe (Windows) so that shell
- * scripts and version manager shims are resolved. Prepends node_modules/.bin
- * to PATH so local project binaries (e.g. next, vite) are found.
- */
+function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name] !== undefined) return env[name];
+  const upperName = name.toUpperCase();
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === upperName && env[key] !== undefined) return env[key];
+  }
+  return undefined;
+}
+
+function buildChildEnv(
+  env: NodeJS.ProcessEnv | undefined,
+  cwd?: string
+): Record<string, string | undefined> {
+  const next = { ...(env ?? process.env) };
+  const pathValue = augmentedPath(next, cwd);
+  if (isWindows) {
+    for (const key of Object.keys(next)) {
+      if (key !== "PATH" && key.toUpperCase() === "PATH") delete next[key];
+    }
+  }
+  next.PATH = pathValue;
+  return next;
+}
+
+function cmdEscape(arg: string): string {
+  if (arg === "") return '""';
+  if (!/[\s"&|<>^()%!]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function buildCmdCommandLine(args: readonly string[]): string {
+  return `"${args.map(cmdEscape).join(" ")}"`;
+}
+
+function resolveWindowsExecutable(
+  cmd: string,
+  pathValue: string,
+  cwd: string | undefined,
+  pathextValue: string | undefined
+): string | null {
+  if (!cmd) return null;
+  const parsedExts = [
+    ...new Set(
+      (pathextValue ?? "")
+        .split(";")
+        .map((ext) => ext.trim().toLowerCase())
+        .filter((ext) => ext.length > 0 && ext !== ".")
+        .map((ext) => (ext.startsWith(".") ? ext : `.${ext}`))
+    ),
+  ];
+  const exts = parsedExts.length > 0 ? parsedExts : [".com", ".exe", ".bat", ".cmd"];
+
+  function isExecutableFile(filePath: string): boolean {
+    try {
+      return fs.statSync(filePath).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  function probeDir(dir: string, name: string, exts: readonly string[]): string | null {
+    if (!name || name === "." || name === "..") return null;
+    const ext = path.extname(name).toLowerCase();
+    const candidate = path.join(dir, name);
+    if (ext && isExecutableFile(candidate)) return path.resolve(candidate);
+    if (ext && exts.includes(ext)) return null;
+    for (const patExt of exts) {
+      const file = candidate + patExt;
+      if (isExecutableFile(file)) return path.resolve(file);
+    }
+    return null;
+  }
+
+  if (path.isAbsolute(cmd) || cmd.includes("\\") || cmd.includes("/") || /^[A-Za-z]:/.test(cmd)) {
+    if (cmd.endsWith("/") || cmd.endsWith("\\")) return null;
+    const resolvedBase = path.resolve(cwd ?? process.cwd(), cmd);
+    return probeDir(path.dirname(resolvedBase), path.basename(resolvedBase), exts);
+  }
+
+  for (const rawDir of pathValue.split(path.delimiter)) {
+    const dir = rawDir.trim().replace(/^"+|"+$/g, "");
+    if (!dir) continue;
+    const resolvedDir = path.resolve(cwd ?? process.cwd(), dir);
+    const hit = probeDir(resolvedDir, cmd, exts);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function planWindowsLaunch(
+  argv: readonly string[],
+  pathValue: string,
+  cwd: string | undefined,
+  pathextValue: string | undefined
+): { kind: "direct"; file: string; args: string[] } | { kind: "cmd"; commandLine: string } {
+  const resolved = resolveWindowsExecutable(argv[0], pathValue, cwd, pathextValue);
+  if (resolved) {
+    const ext = path.extname(resolved).toLowerCase();
+    if (ext === ".exe" || ext === ".com") {
+      return { kind: "direct", file: resolved, args: argv.slice(1) };
+    }
+    return { kind: "cmd", commandLine: buildCmdCommandLine([resolved, ...argv.slice(1)]) };
+  }
+  return { kind: "cmd", commandLine: buildCmdCommandLine(argv) };
+}
+
+/** Spawn a command with augmented PATH, Windows executable resolution, and orphan protection. */
+export function spawnChild(
+  argv: readonly string[],
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    cwd?: string;
+    stdio?: StdioOptions;
+  }
+): ReturnType<typeof spawn> {
+  if (argv.length === 0) throw new Error("spawnChild requires a non-empty command");
+  const env = buildChildEnv(options?.env, options?.cwd);
+  const stdio: StdioOptions = options?.stdio ?? "inherit";
+  const spawnedAt = Date.now();
+
+  let child: ReturnType<typeof spawn>;
+  if (isWindows) {
+    const plan = planWindowsLaunch(
+      argv,
+      env.PATH ?? "",
+      options?.cwd,
+      getEnvCaseInsensitive(env, "PATHEXT")
+    );
+    const comSpec = getEnvCaseInsensitive(env, "ComSpec") || "cmd.exe";
+    child =
+      plan.kind === "direct"
+        ? spawn(plan.file, plan.args, { stdio, env, cwd: options?.cwd })
+        : spawn(comSpec, ["/d", "/v:off", "/s", "/c", plan.commandLine], {
+            stdio,
+            env,
+            cwd: options?.cwd,
+            windowsVerbatimArguments: true,
+          });
+  } else {
+    child = spawn("/bin/sh", ["-c", `exec ${argv.map(shellEscape).join(" ")}`], {
+      stdio,
+      env,
+      cwd: options?.cwd,
+      detached: true,
+    });
+  }
+
+  guardWindowsOrphans(child, spawnedAt);
+  const callerErrorListeners = new Set<unknown>();
+  child.on("error", () => {});
+  const events: EventEmitter = child;
+  events.on(errorMonitor, (err: Error) => {
+    if (callerErrorListeners.size === 0) {
+      console.error(`Failed to run ${argv[0]}: ${err.message}`);
+    }
+  });
+  child.on("newListener", (event, listener) => {
+    if (event === "error") callerErrorListeners.add(listener);
+  });
+  child.on("removeListener", (event) => {
+    if (event !== "error") return;
+    const activeListeners = new Set<unknown>(child.listeners("error"));
+    for (const listener of callerErrorListeners) {
+      if (!activeListeners.has(listener)) callerErrorListeners.delete(listener);
+    }
+  });
+  return child;
+}
+
+/** Run a command with signal forwarding, error handling, and exit code propagation. */
 export function spawnCommand(
   commandArgs: string[],
   options?: {
@@ -1378,42 +1568,8 @@ export function spawnCommand(
     onSpawn?: (pid: number) => void;
   }
 ): void {
-  const env: Record<string, string | undefined> = {
-    ...(options?.env ?? process.env),
-    PATH: augmentedPath(options?.env),
-  };
-
-  // On Windows, process.env is a case-insensitive Proxy, but spreading it into
-  // a plain object creates case-sensitive keys. The path variable may exist as
-  // "Path" (Windows convention) alongside the "PATH" we just set above. cmd.exe
-  // may read the wrong key, causing tools like bun to be missing from the child
-  // process PATH. Delete any residual casing variants so only our "PATH" remains.
-  if (isWindows) {
-    for (const key of Object.keys(env)) {
-      if (key !== "PATH" && key.toUpperCase() === "PATH") {
-        delete env[key];
-      }
-    }
-  }
-
   const stdio: StdioOptions = options?.noStdin ? ["ignore", "inherit", "inherit"] : "inherit";
-  const spawnedAt = Date.now();
-
-  // On Unix, spawn detached so the child gets its own process group. This
-  // lets us kill the entire tree (shell + grandchild dev server) with a
-  // single process.kill(-pid, signal) instead of only the immediate child.
-  const child = isWindows
-    ? spawn("cmd.exe", ["/d", "/s", "/c", commandArgs.join(" ")], {
-        stdio,
-        env,
-      })
-    : spawn("/bin/sh", ["-c", commandArgs.map(shellEscape).join(" ")], {
-        stdio,
-        env,
-        detached: true,
-      });
-
-  guardWindowsOrphans(child, spawnedAt);
+  const child = spawnChild(commandArgs, { env: options?.env, stdio });
   if (!isWindows && child.pid) options?.onSpawn?.(child.pid);
 
   let exiting = false;
