@@ -79,6 +79,33 @@ describe("EnvPublication", () => {
     expect(afterRetire.status).toBe(0);
     expect(afterRetire.stdout).toBe("");
   });
+
+  it("deletes an inherited variable that an entry marks as null", () => {
+    const pkgDir = path.join(tmpDir, "web");
+    fs.mkdirSync(pkgDir);
+    const publication = new EnvPublication(tmpDir);
+    publication.publish({ [pkgDir]: { PORT: "4567", HOST: null } });
+    const result = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        "process.stdout.write(JSON.stringify({ PORT: process.env.PORT, HOST: process.env.HOST }))",
+      ],
+      {
+        cwd: pkgDir,
+        encoding: "utf-8",
+        env: {
+          ...process.env,
+          HOST: "127.0.0.1",
+          PORT: "",
+          NODE_OPTIONS: buildNodeOptions(tmpDir),
+        },
+      }
+    );
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ PORT: "4567" });
+    publication.retire();
+  });
 });
 
 describe("buildNodeOptions", () => {

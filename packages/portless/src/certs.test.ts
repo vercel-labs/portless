@@ -4,18 +4,23 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as tls from "node:tls";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   CertIssuer,
   type CertIssuerOptions,
+  type MacOSKeychainExec,
+  type MacOSKeychainOptions,
   ensureCerts,
   ensureTrust,
+  hasRemainingCATrust,
   inspectTrust,
   isCATrustRefreshPending,
   opensslSupportsNotBefore,
+  replaceCA,
   sanitizeHostForFilename,
   untrustCA,
   untrustCALinux,
+  untrustCAMacOS,
 } from "./certs.js";
 
 /**
@@ -114,6 +119,156 @@ describe("opensslSupportsNotBefore", () => {
   });
 });
 
+function readCert(certPath: string): crypto.X509Certificate {
+  return new crypto.X509Certificate(fs.readFileSync(certPath));
+}
+
+function writeTestCA(
+  stateDir: string,
+  {
+    commonName = "portless Local CA",
+    nameConstraints,
+  }: {
+    commonName?: string;
+    nameConstraints?: string;
+  } = {}
+): string {
+  const caPath = path.join(stateDir, "ca.pem");
+  const keyPath = path.join(stateDir, "ca-key.pem");
+  const configPath = path.join(stateDir, "test-ca.cnf");
+  fs.writeFileSync(
+    configPath,
+    [
+      "[req]",
+      "distinguished_name = subject",
+      "prompt = no",
+      "x509_extensions = ca",
+      "[subject]",
+      `CN = ${commonName}`,
+      "[ca]",
+      "basicConstraints = critical,CA:TRUE",
+      "keyUsage = critical,keyCertSign,cRLSign",
+      "subjectKeyIdentifier = hash",
+      ...(nameConstraints ? [`nameConstraints = ${nameConstraints}`] : []),
+      "",
+    ].join("\n")
+  );
+  execFileSync("openssl", ["ecparam", "-genkey", "-name", "prime256v1", "-noout", "-out", keyPath]);
+  execFileSync("openssl", [
+    "req",
+    "-new",
+    "-x509",
+    "-sha256",
+    "-days",
+    "30",
+    "-key",
+    keyPath,
+    "-config",
+    configPath,
+    "-out",
+    caPath,
+  ]);
+  return caPath;
+}
+
+function assertServerChain(
+  caPath: string,
+  leafPath: string,
+  violation?: RegExp,
+  label = leafPath
+): void {
+  const result = spawnSync(
+    "openssl",
+    ["verify", "-purpose", "sslserver", "-CAfile", caPath, leafPath],
+    { encoding: "utf-8" }
+  );
+  const output = `${result.stdout}\n${result.stderr}`;
+  const diagnostic = `${label}: ${output}`;
+  expect(result.error, diagnostic).toBeUndefined();
+  expect(result.status, diagnostic).not.toBeNull();
+  if (violation) {
+    expect(result.status, diagnostic).not.toBe(0);
+    expect(output, label).toMatch(violation);
+  } else {
+    expect(result.status, diagnostic).toBe(0);
+  }
+}
+
+function assertLeafChains(
+  stateDir: string,
+  cases: ReadonlyArray<readonly [san: string, violation?: RegExp]>
+): void {
+  const leafDir = fs.mkdtempSync(path.join(stateDir, "test-leaves-"));
+  const caPath = path.join(stateDir, "ca.pem");
+  const csrPath = path.join(leafDir, "leaf.csr");
+  const configPath = path.join(leafDir, "req.cnf");
+  const extPath = path.join(leafDir, "leaf.cnf");
+  fs.writeFileSync(
+    configPath,
+    "[req]\ndistinguished_name = subject\nprompt = no\n[subject]\nCN = localhost\n"
+  );
+  execFileSync("openssl", [
+    "req",
+    "-new",
+    "-key",
+    path.join(stateDir, "server-key.pem"),
+    "-config",
+    configPath,
+    "-out",
+    csrPath,
+  ]);
+  for (const [index, [san, violation]] of cases.entries()) {
+    const leafPath = path.join(leafDir, `leaf-${index}.pem`);
+    fs.writeFileSync(
+      extPath,
+      [
+        "basicConstraints = critical,CA:FALSE",
+        "keyUsage = digitalSignature",
+        "extendedKeyUsage = serverAuth",
+        `subjectAltName = ${san}`,
+        "",
+      ].join("\n")
+    );
+    execFileSync(
+      "openssl",
+      [
+        "x509",
+        "-req",
+        "-sha256",
+        "-in",
+        csrPath,
+        "-CA",
+        caPath,
+        "-CAkey",
+        path.join(stateDir, "ca-key.pem"),
+        "-set_serial",
+        String(index + 1),
+        "-days",
+        "1",
+        "-extfile",
+        extPath,
+        "-out",
+        leafPath,
+      ],
+      { stdio: "pipe" }
+    );
+    assertServerChain(caPath, leafPath, violation, san);
+  }
+}
+
+function seedCACache(stateDir: string): { hostDir: string; trustMarker: string } {
+  const hostDir = path.join(stateDir, "host-certs");
+  const trustMarker = path.join(stateDir, "ca.trusted");
+  fs.mkdirSync(hostDir);
+  fs.copyFileSync(path.join(stateDir, "server.pem"), path.join(hostDir, "foo_localhost.pem"));
+  fs.copyFileSync(
+    path.join(stateDir, "server-key.pem"),
+    path.join(hostDir, "foo_localhost-key.pem")
+  );
+  fs.writeFileSync(trustMarker, "trusted\n");
+  return { hostDir, trustMarker };
+}
+
 describe("ensureCerts", () => {
   let tmpDir: string;
 
@@ -133,6 +288,182 @@ describe("ensureCerts", () => {
     expect(fs.existsSync(result.keyPath)).toBe(true);
     expect(fs.existsSync(result.caPath)).toBe(true);
   });
+
+  it("limits the fresh CA to local DNS names and excludes IP addresses", () => {
+    const { caPath, certPath } = ensureCerts(tmpDir);
+    const text = execFileSync("openssl", ["x509", "-in", caPath, "-noout", "-text"], {
+      encoding: "utf-8",
+    });
+    const constraints = text.match(
+      /X509v3 Name Constraints:\s+critical\s+Permitted:([\s\S]*?)Excluded:([\s\S]*?)(?=\n\s*(?:X509v3 |Signature Algorithm:))/
+    );
+    expect(constraints?.[1]).toMatch(/^\s*DNS:localhost\s*$/m);
+    expect(constraints?.[1]).toMatch(/^\s*DNS:local\s*$/m);
+    expect(constraints?.[2]).toMatch(/^\s*IP:0\.0\.0\.0\/0\.0\.0\.0\s*$/m);
+    expect(constraints?.[2]).toMatch(
+      /^\s*IP:(?:0:0:0:0:0:0:0:0|::)\/(?:0:0:0:0:0:0:0:0|::|0)\s*$/m
+    );
+
+    assertServerChain(caPath, certPath);
+    assertLeafChains(tmpDir, [
+      ["DNS:localhost"],
+      ["DNS:foo.localhost"],
+      ["DNS:*.localhost"],
+      ["DNS:app.myapp.localhost"],
+      ["DNS:printer.local"],
+      ["DNS:example.com", /permitted subtree violation/i],
+      ["DNS:localhost.evil.com", /permitted subtree violation/i],
+      ["DNS:foo.localhost,DNS:example.com", /permitted subtree violation/i],
+      ["DNS:foo.localhost,IP:127.0.0.1", /excluded subtree violation/i],
+      ["DNS:foo.localhost,IP:::1", /excluded subtree violation/i],
+    ]);
+  });
+
+  it("permits configured TLDs without permitting their parent or unrelated domains", () => {
+    ensureCerts(tmpDir, { tlds: ["test", "local.example.dev"] });
+    assertLeafChains(tmpDir, [
+      ["DNS:web.test"],
+      ["DNS:app.local.example.dev"],
+      ["DNS:example.dev", /permitted subtree violation/i],
+      ["DNS:example.com", /permitted subtree violation/i],
+    ]);
+  });
+
+  it("widens a constrained CA and reuses it for covered TLDs", () => {
+    const first = ensureCerts(tmpDir, { tlds: ["localhost"] });
+    const firstFingerprint = readCert(first.caPath).fingerprint256;
+    const { hostDir, trustMarker } = seedCACache(tmpDir);
+
+    const widened = ensureCerts(tmpDir, { tlds: ["localhost", "test"] });
+
+    expect(widened.caGenerated).toBe(true);
+    const fingerprint = readCert(widened.caPath).fingerprint256;
+    expect(fingerprint).not.toBe(firstFingerprint);
+    expect(fs.existsSync(hostDir)).toBe(false);
+    expect(fs.existsSync(trustMarker)).toBe(false);
+    assertLeafChains(tmpDir, [["DNS:localhost"], ["DNS:printer.local"], ["DNS:web.test"]]);
+
+    for (const tld of ["localhost", "sub.test"]) {
+      const reused = ensureCerts(tmpDir, { tlds: [tld] });
+      expect(reused.caGenerated, tld).toBe(false);
+      expect(readCert(reused.caPath).fingerprint256, tld).toBe(fingerprint);
+    }
+
+    ensureCerts(tmpDir, { tlds: ["dev"] });
+    assertLeafChains(tmpDir, [["DNS:web.test"], ["DNS:web.dev"]]);
+  });
+
+  it("preserves a valid unconstrained CA until explicit replacement", () => {
+    const caPath = writeTestCA(tmpDir);
+    const ca = readCert(caPath);
+    const keyPath = path.join(tmpDir, "ca-key.pem");
+    const key = fs.readFileSync(keyPath, "utf-8");
+
+    const preserved = ensureCerts(tmpDir, { tlds: ["localhost", "test"] });
+
+    expect(preserved.caGenerated).toBe(false);
+    expect(readCert(caPath).fingerprint256).toBe(ca.fingerprint256);
+    expect(fs.readFileSync(keyPath, "utf-8")).toBe(key);
+    assertServerChain(caPath, preserved.certPath);
+    const server = readCert(preserved.certPath);
+    const { hostDir, trustMarker } = seedCACache(tmpDir);
+
+    const replaced = replaceCA(tmpDir, { tlds: ["test"] });
+
+    expect(readCert(replaced.caPath).fingerprint256).not.toBe(ca.fingerprint256);
+    expect(readCert(replaced.certPath).fingerprint256).not.toBe(server.fingerprint256);
+    expect(fs.existsSync(hostDir)).toBe(false);
+    expect(fs.existsSync(trustMarker)).toBe(false);
+    assertServerChain(replaced.caPath, replaced.certPath);
+    assertLeafChains(tmpDir, [
+      ["DNS:web.test"],
+      ["DNS:example.com", /permitted subtree violation/i],
+    ]);
+  });
+
+  it.each([
+    "critical,permitted;DNS:.test",
+    "critical,permitted;DNS:localhost,excluded;DNS:foo.localhost",
+  ])("preserves an existing CA with differently scoped DNS constraints (%s)", (nameConstraints) => {
+    const caPath = writeTestCA(tmpDir, { nameConstraints });
+    const fingerprint = readCert(caPath).fingerprint256;
+
+    const result = ensureCerts(tmpDir, { tlds: ["localhost", "dev"] });
+
+    expect(result.caGenerated).toBe(false);
+    expect(readCert(result.caPath).fingerprint256).toBe(fingerprint);
+  });
+
+  it("replaces a CA whose private key no longer matches its certificate", () => {
+    const original = ensureCerts(tmpDir);
+    const fingerprint = readCert(original.caPath).fingerprint256;
+    const caKeyPath = path.join(tmpDir, "ca-key.pem");
+    const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    fs.writeFileSync(caKeyPath, privateKey.export({ type: "sec1", format: "pem" }));
+
+    const repaired = ensureCerts(tmpDir);
+
+    expect(repaired.caGenerated).toBe(true);
+    const ca = readCert(repaired.caPath);
+    expect(ca.fingerprint256).not.toBe(fingerprint);
+    expect(ca.checkPrivateKey(crypto.createPrivateKey(fs.readFileSync(caKeyPath)))).toBe(true);
+    assertServerChain(repaired.caPath, repaired.certPath);
+  });
+
+  it("reissues a server certificate signed by a different CA without replacing the local CA", () => {
+    const local = ensureCerts(tmpDir);
+    const fingerprint = readCert(local.caPath).fingerprint256;
+    const foreign = ensureCerts(fs.mkdtempSync(path.join(tmpDir, "foreign-ca-")));
+    const foreignFingerprint = readCert(foreign.certPath).fingerprint256;
+    fs.copyFileSync(foreign.certPath, local.certPath);
+    fs.copyFileSync(foreign.keyPath, local.keyPath);
+
+    const repaired = ensureCerts(tmpDir);
+
+    expect(repaired.caGenerated).toBe(false);
+    expect(readCert(repaired.caPath).fingerprint256).toBe(fingerprint);
+    const server = readCert(repaired.certPath);
+    expect(server.fingerprint256).not.toBe(foreignFingerprint);
+    expect(server.checkPrivateKey(crypto.createPrivateKey(fs.readFileSync(repaired.keyPath)))).toBe(
+      true
+    );
+    assertServerChain(repaired.caPath, repaired.certPath);
+  });
+
+  it("cleans staging files and the CA lock on both success and a filesystem failure", () => {
+    const { caPath } = replaceCA(tmpDir);
+    const fingerprint = readCert(caPath).fingerprint256;
+    const files = fs.readdirSync(tmpDir).sort();
+    expect(files.filter((name) => name === "ca.lock" || name.endsWith(".tmp"))).toEqual([]);
+
+    const caKeyPath = path.join(tmpDir, "ca-key.pem");
+    fs.unlinkSync(caKeyPath);
+    fs.mkdirSync(caKeyPath);
+
+    expect(() => replaceCA(tmpDir, { tlds: ["test"] })).toThrow(/ca-key\.pem/);
+    expect(readCert(caPath).fingerprint256).toBe(fingerprint);
+    expect(fs.readdirSync(tmpDir).sort()).toEqual(files);
+  });
+
+  it.each(["test,permitted;DNS:example.com", "foo\nbar"])(
+    "rejects the invalid TLD %j without changing CA files or leaving temporary files",
+    (tld) => {
+      expect(() => ensureCerts(tmpDir, { tlds: [tld] })).toThrow(/invalid DNS constraint/i);
+      expect(fs.readdirSync(tmpDir)).toEqual([]);
+
+      const { caPath, certPath } = ensureCerts(tmpDir);
+      const keyPath = path.join(tmpDir, "ca-key.pem");
+      const ca = fs.readFileSync(caPath, "utf-8");
+      const key = fs.readFileSync(keyPath, "utf-8");
+      const files = fs.readdirSync(tmpDir).sort();
+
+      expect(() => replaceCA(tmpDir, { tlds: [tld] })).toThrow(/invalid DNS constraint/i);
+      expect(fs.readFileSync(caPath, "utf-8")).toBe(ca);
+      expect(fs.readFileSync(keyPath, "utf-8")).toBe(key);
+      expect(fs.readdirSync(tmpDir).sort()).toEqual(files);
+      assertServerChain(caPath, certPath);
+    }
+  );
 
   it("backdates the CA and server certs' notBefore when openssl can set it", () => {
     const result = ensureCerts(tmpDir);
@@ -1015,6 +1346,516 @@ describe("ensureTrust", () => {
   );
 });
 
+function withDarwin<T>(run: () => T): T {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { configurable: true, value: "darwin" });
+  try {
+    return run();
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+}
+
+function sha1(cert: crypto.X509Certificate): string {
+  return cert.fingerprint.replace(/:/g, "").toUpperCase();
+}
+
+function simulateKeychain(isRoot: boolean, disappearOnDelete = false) {
+  const loginKeychain = "/Users/alice/Library/Keychains/login.keychain-db";
+  const systemKeychain = "/Library/Keychains/System.keychain";
+  const keychains = new Map<string, crypto.X509Certificate[]>([
+    [loginKeychain, []],
+    [systemKeychain, []],
+  ]);
+  const trust = { admin: new Set<string>(), alice: new Set<string>(), root: new Set<string>() };
+  const notFound = () => new Error("The specified item could not be found in the keychain.");
+  const exec = vi.fn<MacOSKeychainExec>((command, args) => {
+    const asAlice = command === "sudo";
+    if (asAlice) {
+      if (!isRoot || args.slice(0, 3).join(" ") !== "-u alice security") {
+        throw new Error(`Unexpected sudo arguments: ${args.join(" ")}`);
+      }
+      args = args.slice(3);
+    } else if (command !== "security") {
+      throw new Error(`Unexpected command: ${command}`);
+    }
+    const privileged = isRoot && !asAlice;
+    const userTrust = privileged ? trust.root : trust.alice;
+    const lastArg = args.at(-1)!;
+    const admin = args.includes("-d");
+    const trustStore = admin ? trust.admin : userTrust;
+    if (admin && !privileged) throw new Error("Authorization denied");
+
+    switch (args[0]) {
+      case "find-certificate": {
+        const name = args[args.indexOf("-c") + 1];
+        const matches = keychains.get(lastArg)?.filter((cert) => cert.subject.includes(name));
+        if (!matches?.length) throw notFound();
+        return (args.includes("-a") ? matches : matches.slice(0, 1))
+          .map((cert) => `SHA-1 hash: ${sha1(cert)}\n${cert.toString()}`)
+          .join("\n");
+      }
+      case "verify-cert": {
+        const fingerprint = sha1(readCert(args[args.indexOf("-c") + 1]));
+        if (!trust.admin.has(fingerprint) && !userTrust.has(fingerprint)) {
+          throw new Error("Certificate is not trusted");
+        }
+        return "";
+      }
+      case "remove-trusted-cert":
+        if (!trustStore.delete(sha1(readCert(lastArg)))) throw notFound();
+        return "";
+      case "delete-certificate": {
+        if (args[1] !== "-Z") throw new Error("Expected fingerprint deletion");
+        if (lastArg === systemKeychain && !privileged) throw new Error("Authorization denied");
+        const certs = keychains.get(lastArg) ?? [];
+        const index = certs.findIndex((cert) => sha1(cert) === args[2]);
+        if (index < 0) throw notFound();
+        certs.splice(index, 1);
+        if (disappearOnDelete) throw notFound();
+        return "";
+      }
+      case "add-trusted-cert": {
+        const keychain = args[args.indexOf("-k") + 1];
+        const certs = keychains.get(keychain);
+        if (!certs) throw new Error("Unknown keychain");
+        if (keychain === systemKeychain && !privileged) throw new Error("Authorization denied");
+        const cert = readCert(lastArg);
+        certs.push(cert);
+        trustStore.add(sha1(cert));
+        return "";
+      }
+      default:
+        throw new Error(`Unexpected security command: ${args.join(" ")}`);
+    }
+  });
+  const macos: MacOSKeychainOptions = {
+    exec,
+    isRoot,
+    sudoUser: "alice",
+    loginKeychain,
+    systemKeychain,
+  };
+  return {
+    exec,
+    macos,
+    loginKeychain,
+    systemKeychain,
+    trust,
+    seed(keychain: string, cert: crypto.X509Certificate, trusted = true) {
+      const certs = keychains.get(keychain) ?? [];
+      certs.push(cert);
+      keychains.set(keychain, certs);
+      if (trusted) (keychain === systemKeychain ? trust.admin : trust.alice).add(sha1(cert));
+    },
+    fingerprints(keychain: string) {
+      return keychains.get(keychain)!.map(sha1);
+    },
+    callsFor(action: string) {
+      return exec.mock.calls
+        .filter(([command, args]) => args[command === "sudo" ? 3 : 0] === action)
+        .map(([command, args]) => [command, ...args]);
+    },
+  };
+}
+
+describe("macOS CA trust", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-keychain-test-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("removes every exact-name CA by hash from both keychains as root", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const first = readCert(caPath);
+    const second = readCert(replaceCA(tmpDir).caPath);
+    const third = readCert(replaceCA(tmpDir).caPath);
+    const current = readCert(replaceCA(tmpDir).caPath);
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-ca-"));
+    const unrelated = readCert(writeTestCA(otherDir, { commonName: "my-portless Local CA-other" }));
+    const keychain = simulateKeychain(true);
+    const { loginKeychain, systemKeychain, macos, trust } = keychain;
+    const copies = [
+      [loginKeychain, [first, second]],
+      [systemKeychain, [first, third, current]],
+    ] as const;
+    for (const [store, certs] of copies) {
+      for (const cert of certs) keychain.seed(store, cert);
+    }
+    keychain.seed(systemKeychain, unrelated);
+
+    expect(untrustCAMacOS(caPath, macos)).toEqual({ removed: true });
+
+    const searches = keychain.callsFor("find-certificate");
+    const deletes = keychain.callsFor("delete-certificate");
+    for (const [store, certs] of copies) {
+      expect(searches).toContainEqual([
+        "security",
+        "find-certificate",
+        "-a",
+        "-c",
+        "portless Local CA",
+        "-Z",
+        "-p",
+        store,
+      ]);
+      for (const cert of certs) {
+        expect(deletes).toContainEqual(["security", "delete-certificate", "-Z", sha1(cert), store]);
+      }
+    }
+    expect(deletes).toHaveLength(5);
+    expect(keychain.fingerprints(loginKeychain)).toEqual([]);
+    expect(keychain.fingerprints(systemKeychain)).toEqual([sha1(unrelated)]);
+    expect([...trust.alice]).toEqual([]);
+    expect([...trust.admin]).toEqual([sha1(unrelated)]);
+  });
+
+  it("finds and removes a CA in the invoking user's custom default keychain", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const cert = readCert(caPath);
+    const keychain = simulateKeychain(true);
+    const { exec, loginKeychain, systemKeychain } = keychain;
+    const customKeychain = "/Users/alice/Library/Keychains/custom.keychain-db";
+    keychain.seed(customKeychain, cert);
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      if (command === "sudo" && args.join(" ") === "-u alice security default-keychain") {
+        return `    "${customKeychain}"\n`;
+      }
+      return run(command, args, options);
+    });
+
+    vi.stubEnv("HOME", "/Users/alice");
+    try {
+      const result = withDarwin(() =>
+        untrustCAMacOS(caPath, { exec, isRoot: true, sudoUser: "alice", systemKeychain })
+      );
+      expect(result).toEqual({ removed: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    const inspected = keychain
+      .callsFor("find-certificate")
+      .map((call) => call.at(-1)?.replaceAll("\\", "/"));
+    expect(new Set(inspected)).toEqual(new Set([customKeychain, loginKeychain, systemKeychain]));
+    expect(keychain.callsFor("delete-certificate")).toEqual([
+      ["security", "delete-certificate", "-Z", sha1(cert), customKeychain],
+    ]);
+    expect(keychain.fingerprints(customKeychain)).toEqual([]);
+  });
+
+  it("checks the conventional login keychain even with a custom default and no sudo", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const stale = readCert(caPath);
+    replaceCA(tmpDir);
+    const keychain = simulateKeychain(false);
+    const { exec, systemKeychain } = keychain;
+    const home = "/Users/bob";
+    const loginKeychain = `${home}/Library/Keychains/login.keychain-db`;
+    const customKeychain = `${home}/Library/Keychains/custom.keychain-db`;
+    keychain.seed(loginKeychain, stale);
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      if (command === "security" && args[0] === "default-keychain") {
+        return `"${customKeychain}"\n`;
+      }
+      if (args[0] === "find-certificate" || args[0] === "delete-certificate") {
+        args = [...args.slice(0, -1), args.at(-1)!.replaceAll("\\", "/")];
+      }
+      return run(command, args, options);
+    });
+
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    try {
+      const result = withDarwin(() =>
+        untrustCAMacOS(caPath, { exec, isRoot: false, systemKeychain })
+      );
+      expect(result).toEqual({ removed: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    const inspected = keychain
+      .callsFor("find-certificate")
+      .map((call) => call.at(-1)?.replaceAll("\\", "/"));
+    expect(new Set(inspected)).toEqual(new Set([customKeychain, loginKeychain, systemKeychain]));
+    const deleted = keychain.callsFor("delete-certificate");
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0]?.slice(0, -1)).toEqual(["security", "delete-certificate", "-Z", sha1(stale)]);
+    expect(deleted[0]?.at(-1)?.replaceAll("\\", "/")).toBe(loginKeychain);
+    expect(keychain.fingerprints(loginKeychain)).toEqual([]);
+  });
+
+  it("removes a valid CA after an unterminated PEM block", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const cert = readCert(caPath);
+    const keychain = simulateKeychain(false);
+    const { exec, loginKeychain, macos } = keychain;
+    keychain.seed(loginKeychain, cert);
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      const output = run(command, args, options);
+      return args[0] === "find-certificate" && args.at(-1) === loginKeychain
+        ? `-----BEGIN CERTIFICATE-----\nbWFsZm9ybWVk\n${output}`
+        : output;
+    });
+
+    expect(untrustCAMacOS(caPath, macos)).toEqual({ removed: true });
+    expect(keychain.callsFor("delete-certificate")).toEqual([
+      ["security", "delete-certificate", "-Z", sha1(cert), loginKeychain],
+    ]);
+    expect(keychain.fingerprints(loginKeychain)).toEqual([]);
+  });
+
+  it("clears the login keychain but reports remaining System copies without root", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const first = readCert(caPath);
+    const current = readCert(replaceCA(tmpDir).caPath);
+    const keychain = simulateKeychain(false, true);
+    const { loginKeychain, systemKeychain, macos } = keychain;
+    keychain.seed(loginKeychain, first);
+    keychain.seed(loginKeychain, current, false);
+    keychain.seed(systemKeychain, first);
+
+    const result = untrustCAMacOS(caPath, macos);
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toContain("System.keychain");
+    expect(result.error).toMatch(/try sudo/i);
+    expect(result.error).not.toContain("could not be found");
+    expect(keychain.fingerprints(loginKeychain)).toEqual([]);
+    expect(keychain.fingerprints(systemKeychain)).toEqual([sha1(first)]);
+    const deletes = keychain.callsFor("delete-certificate");
+    for (const cert of [first, current]) {
+      expect(deletes).toContainEqual([
+        "security",
+        "delete-certificate",
+        "-Z",
+        sha1(cert),
+        loginKeychain,
+      ]);
+    }
+  });
+
+  it.each(["admin", "invoking user"])(
+    "preserves a keychain item when removing its %s trust settings fails",
+    (scope) => {
+      const { caPath } = ensureCerts(tmpDir);
+      const cert = readCert(caPath);
+      const keychain = simulateKeychain(true);
+      const { exec, loginKeychain, systemKeychain, macos } = keychain;
+      const store = scope === "admin" ? systemKeychain : loginKeychain;
+      keychain.seed(store, cert);
+      const run = exec.getMockImplementation()!;
+      const error = "Trust settings could not be modified: authorization denied";
+      exec.mockImplementation((command, args, options) => {
+        const removalFailed =
+          scope === "admin"
+            ? command === "security" && args[0] === "remove-trusted-cert" && args[1] === "-d"
+            : command === "sudo" && args[3] === "remove-trusted-cert";
+        if (removalFailed) throw new Error(error);
+        return run(command, args, options);
+      });
+
+      const result = untrustCAMacOS(caPath, macos);
+
+      expect(result.removed).toBe(false);
+      expect(result.error).toContain(error);
+      expect(keychain.callsFor("delete-certificate")).toEqual([]);
+      expect(keychain.fingerprints(store)).toEqual([sha1(cert)]);
+    }
+  );
+
+  it("reports a trust settings removal failure even when both keychains are empty", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const keychain = simulateKeychain(false);
+    const { exec, macos } = keychain;
+    const run = exec.getMockImplementation()!;
+    const error = "Trust settings could not be modified: authorization denied";
+    exec.mockImplementation((command, args, options) => {
+      if (args[0] === "find-certificate") return "";
+      if (args[0] === "remove-trusted-cert" && args.at(-1) === caPath) throw new Error(error);
+      return run(command, args, options);
+    });
+
+    const result = untrustCAMacOS(caPath, macos);
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toContain(error);
+    expect(keychain.callsFor("delete-certificate")).toEqual([]);
+  });
+
+  it("treats missing trust settings and a certificate removed during cleanup as already gone", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const keychain = simulateKeychain(false, true);
+    keychain.seed(keychain.loginKeychain, readCert(caPath), false);
+
+    expect(untrustCAMacOS(caPath, keychain.macos)).toEqual({ removed: true });
+    expect(keychain.callsFor("remove-trusted-cert")).not.toHaveLength(0);
+    expect(keychain.callsFor("delete-certificate")).toHaveLength(1);
+    expect(untrustCAMacOS(caPath, keychain.macos)).toEqual({ removed: true });
+    expect(keychain.callsFor("delete-certificate")).toHaveLength(1);
+  });
+
+  it.each([
+    { currentTrusted: false, staleInSystem: false, state: "installed" },
+    { currentTrusted: false, staleInSystem: true, state: "needs-elevation" },
+    { currentTrusted: true, staleInSystem: false, state: "trusted" },
+    { currentTrusted: true, staleInSystem: true, state: "needs-elevation" },
+  ])(
+    "prunes stale login CAs without root (current trusted: $currentTrusted, stale System CA: $staleInSystem)",
+    ({ currentTrusted, staleInSystem, state }) => {
+      const { caPath } = ensureCerts(tmpDir);
+      const stale = readCert(caPath);
+      const current = readCert(replaceCA(tmpDir).caPath);
+      const keychain = simulateKeychain(false);
+      const { loginKeychain, systemKeychain, macos } = keychain;
+      keychain.seed(loginKeychain, stale);
+      if (currentTrusted) keychain.seed(loginKeychain, current);
+      if (staleInSystem) keychain.seed(systemKeychain, stale);
+
+      expect(withDarwin(() => ensureTrust(tmpDir, { macos })).state).toBe(state);
+
+      const shouldInstall = !currentTrusted && !staleInSystem;
+      expect(keychain.fingerprints(loginKeychain)).toEqual(
+        currentTrusted || shouldInstall ? [sha1(current)] : []
+      );
+      expect(keychain.fingerprints(systemKeychain)).toEqual(staleInSystem ? [sha1(stale)] : []);
+      const changes = keychain.exec.mock.calls
+        .map(([command, args]) => args[command === "sudo" ? 3 : 0])
+        .filter((action) => action === "delete-certificate" || action === "add-trusted-cert");
+      expect(changes).toEqual(
+        shouldInstall ? ["delete-certificate", "add-trusted-cert"] : ["delete-certificate"]
+      );
+    }
+  );
+
+  it("installs the new CA if it rotates after the initial macOS trust check", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const first = readCert(caPath);
+    const rotated = ensureCerts(fs.mkdtempSync(path.join(tmpDir, "rotated-ca-")));
+    const second = readCert(rotated.caPath);
+    const keychain = simulateKeychain(false);
+    const { exec, loginKeychain, macos, trust } = keychain;
+    keychain.seed(loginKeychain, first);
+    const firstHash = sha1(first);
+    const secondHash = sha1(second);
+    const actions: string[] = [];
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      if (args[0] === "verify-cert") {
+        const fingerprint = sha1(readCert(args[args.indexOf("-c") + 1]));
+        let output: string;
+        try {
+          output = run(command, args, options);
+        } catch (error) {
+          actions.push(`untrusted:${fingerprint}`);
+          throw error;
+        }
+        actions.push(`trusted:${fingerprint}`);
+        if (fingerprint === firstHash) fs.copyFileSync(rotated.caPath, caPath);
+        return output;
+      }
+      if (args[0] === "delete-certificate") actions.push(`delete:${args[2]}`);
+      if (args[0] === "add-trusted-cert") actions.push(`add:${sha1(readCert(args.at(-1)!))}`);
+      return run(command, args, options);
+    });
+
+    const result = withDarwin(() => ensureTrust(tmpDir, { macos }));
+
+    expect(result.state).toBe("installed");
+    expect(actions).toEqual([
+      `trusted:${firstHash}`,
+      `delete:${firstHash}`,
+      `untrusted:${secondHash}`,
+      `add:${secondHash}`,
+      `trusted:${secondHash}`,
+    ]);
+    expect(keychain.fingerprints(loginKeychain)).toEqual([secondHash]);
+    expect([...trust.alice]).toEqual([secondHash]);
+  });
+
+  it("does not install trust when Keychain enumeration reports an invalid keychain file", () => {
+    ensureCerts(tmpDir);
+    const keychain = simulateKeychain(false);
+    const { exec, systemKeychain, macos } = keychain;
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      if (args[0] === "find-certificate" && args.at(-1) === systemKeychain) {
+        throw Object.assign(new Error("security find-certificate failed"), {
+          stderr:
+            "security: SecKeychainSearchCopyNext: The specified keychain is not a valid keychain file.",
+        });
+      }
+      return run(command, args, options);
+    });
+
+    const result = withDarwin(() => ensureTrust(tmpDir, { macos }));
+
+    expect(result.state).toBe("unavailable");
+    expect(result.error).toContain("not a valid keychain file");
+    expect(keychain.callsFor("add-trusted-cert")).toEqual([]);
+  });
+
+  it.each([false, true])("installs only the current CA as root (rotate: %s)", (rotate) => {
+    const { caPath } = ensureCerts(tmpDir);
+    const first = readCert(caPath);
+    const second = readCert(replaceCA(tmpDir).caPath);
+    const keychain = simulateKeychain(true);
+    const { loginKeychain, systemKeychain, macos, trust } = keychain;
+    keychain.seed(loginKeychain, first);
+    keychain.seed(systemKeychain, second);
+
+    if (!rotate) replaceCA(tmpDir, { tlds: ["test"] });
+    const result = withDarwin(() =>
+      rotate
+        ? replaceCA(tmpDir, { tlds: ["test"], trust: true, macos }).trust
+        : ensureTrust(tmpDir, { macos })
+    );
+
+    expect(result?.state).toBe("installed");
+    const current = readCert(caPath);
+    expect(keychain.fingerprints(loginKeychain)).toEqual([]);
+    expect(keychain.fingerprints(systemKeychain)).toEqual([sha1(current)]);
+    expect([...trust.alice]).toEqual([]);
+    expect([...trust.admin]).toEqual([sha1(current)]);
+    const adds = keychain.callsFor("add-trusted-cert");
+    expect(adds).toHaveLength(1);
+    expect(adds[0]).toEqual(
+      expect.arrayContaining(["security", "add-trusted-cert", "-d", "-k", systemKeychain])
+    );
+    expect(keychain.callsFor("remove-trusted-cert")).toEqual(
+      expect.arrayContaining([
+        ["security", "remove-trusted-cert", "-d", expect.any(String)],
+        ["sudo", "-u", "alice", "security", "remove-trusted-cert", expect.any(String)],
+      ])
+    );
+  });
+
+  it("finds stale System trust even when the CA on disk is untrusted", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const stale = readCert(caPath);
+    replaceCA(tmpDir);
+    const keychain = simulateKeychain(true);
+    const { systemKeychain, macos } = keychain;
+    keychain.seed(systemKeychain, stale);
+
+    withDarwin(() => {
+      expect(inspectTrust(tmpDir, { macos }).state).toBe("untrusted");
+      expect(hasRemainingCATrust(tmpDir, { macos })).toBe(true);
+      expect(untrustCAMacOS(caPath, macos)).toEqual({ removed: true });
+      expect(hasRemainingCATrust(tmpDir, { macos })).toBe(false);
+    });
+  });
+});
+
 describe("Linux CA trust", () => {
   let tmpDir: string;
   let homeDir: string;
@@ -1172,6 +2013,95 @@ describe("Linux CA trust", () => {
       expect(runUpdate).toHaveBeenCalledTimes(1);
     }
   );
+
+  it.skipIf(process.platform !== "linux")(
+    "keeps the original CA and refresh marker when the state directory is renamed",
+    () => {
+      const victimDir = fs.mkdtempSync(path.join(tmpDir, "victim-"));
+      const attackerDir = fs.mkdtempSync(path.join(tmpDir, "attacker-"));
+      const movedDir = path.join(tmpDir, "moved");
+      const victimCA = fs.readFileSync(ensureCerts(victimDir).caPath, "utf-8");
+      const attackerCA = fs.readFileSync(ensureCerts(attackerDir).caPath, "utf-8");
+      expect(victimCA).not.toBe(attackerCA);
+
+      const { certDir, bundlePath, config } = createTrustConfig();
+      const installedCA = path.join(certDir, "portless-ca.crt");
+      const pending = "ca.trust-refresh-pending";
+      const nssdb = path.join(homeDir, ".pki", "nssdb");
+      fs.mkdirSync(nssdb, { recursive: true });
+      installFakeCertutil();
+      const runUpdate = vi.fn(() => {
+        expect(fs.readFileSync(path.join(victimDir, pending), "utf-8")).toBe("1\n");
+        fs.renameSync(victimDir, movedDir);
+        fs.renameSync(attackerDir, victimDir);
+        fs.copyFileSync(installedCA, bundlePath);
+      });
+
+      const result = ensureTrust(victimDir, {
+        linux: { activeConfig: config, envPath: fakePath(), runUpdate },
+      });
+
+      expect(result).toEqual({
+        state: "installed",
+        stores: { system: "trusted", browser: "trusted" },
+      });
+      expect(runUpdate).toHaveBeenCalledOnce();
+      expect(fs.readFileSync(installedCA, "utf-8")).toBe(victimCA);
+      expect(fs.readFileSync(path.join(nssdb, ".stub-nss-store.pem"), "utf-8").trim()).toBe(
+        victimCA.trim()
+      );
+      expect(fs.readFileSync(path.join(victimDir, "ca.pem"), "utf-8")).toBe(attackerCA);
+      expect(fs.existsSync(path.join(movedDir, pending))).toBe(false);
+      expect(fs.existsSync(path.join(victimDir, pending))).toBe(false);
+    }
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "installs portless-ca.crt with mode 0644 even under umask 077",
+    () => {
+      ensureCerts(tmpDir);
+      const { certDir, bundlePath, config } = createTrustConfig();
+      const installedCA = path.join(certDir, "portless-ca.crt");
+      const previousUmask = process.umask(0o077);
+      try {
+        const result = ensureTrust(tmpDir, {
+          linux: {
+            activeConfig: config,
+            envPath: "",
+            runUpdate: () => fs.copyFileSync(installedCA, bundlePath),
+          },
+        });
+        expect(result.state).toBe("installed");
+        expect(fs.statSync(installedCA).mode & 0o777).toBe(0o644);
+      } finally {
+        process.umask(previousUmask);
+      }
+    }
+  );
+
+  it.skipIf(process.platform !== "linux").each([
+    { kind: "symlinked", reason: "Refusing symlinked file" },
+    { kind: "world-writable", reason: "Refusing file writable by others" },
+  ])("refuses a $kind CA before changing Linux trust", ({ kind, reason }) => {
+    const { caPath } = ensureCerts(tmpDir);
+    if (kind === "symlinked") {
+      const target = path.join(tmpDir, "original-ca.pem");
+      fs.renameSync(caPath, target);
+      fs.symlinkSync(target, caPath);
+    } else {
+      fs.chmodSync(caPath, 0o666);
+    }
+
+    const { certDir, config } = createTrustConfig();
+    const runUpdate = vi.fn();
+    const result = ensureTrust(tmpDir, { linux: { activeConfig: config, runUpdate } });
+
+    expect(result.state).toBe("unavailable");
+    expect(result.stores).toEqual({ system: "untrusted", browser: "not-applicable" });
+    expect(result.error).toContain(`Refusing to trust the CA in ${tmpDir}: ${reason}`);
+    expect(fs.existsSync(path.join(certDir, "portless-ca.crt"))).toBe(false);
+    expect(runUpdate).not.toHaveBeenCalled();
+  });
 
   it.skipIf(process.platform !== "linux")(
     "reports NixOS as unavailable with a certificateFiles hint (#336)",
@@ -1369,6 +2299,45 @@ describe("untrustCA", () => {
     expect(second).toEqual({ removed: true });
     expect(runUpdate).toHaveBeenNthCalledWith(1, "refresh-linux-trust");
     expect(runUpdate).toHaveBeenNthCalledWith(2, "refresh-linux-trust");
+  });
+
+  it("removes the previous Linux trust source after rotating the CA without trusting it", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const trustDir = fs.mkdtempSync(path.join(tmpDir, "linux-trust-"));
+    const installedCA = path.join(trustDir, "portless-ca.crt");
+    const config = { certDir: trustDir, updateCommand: "refresh-linux-trust", bundlePaths: [] };
+    fs.copyFileSync(caPath, installedCA);
+    const rotated = replaceCA(tmpDir, { tlds: ["test"] });
+    expect(readCert(installedCA).fingerprint256).not.toBe(readCert(rotated.caPath).fingerprint256);
+    const runUpdate = vi.fn(() => {
+      expect(fs.existsSync(installedCA)).toBe(false);
+    });
+
+    const result = untrustCALinux(tmpDir, { configs: [config], activeConfig: config, runUpdate });
+
+    expect(result).toEqual({ removed: true });
+    expect(fs.existsSync(installedCA)).toBe(false);
+    expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+  });
+
+  it("preserves an unrelated Linux trust source named portless-ca.crt", () => {
+    ensureCerts(tmpDir);
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-ca-"));
+    const otherCA = fs.readFileSync(
+      writeTestCA(otherDir, { commonName: "Some Other CA" }),
+      "utf-8"
+    );
+    const trustDir = fs.mkdtempSync(path.join(tmpDir, "linux-trust-"));
+    const installedCA = path.join(trustDir, "portless-ca.crt");
+    const config = { certDir: trustDir, updateCommand: "refresh-linux-trust", bundlePaths: [] };
+    fs.writeFileSync(installedCA, otherCA);
+    const runUpdate = vi.fn();
+
+    const result = untrustCALinux(tmpDir, { configs: [config], activeConfig: config, runUpdate });
+
+    expect(result).toEqual({ removed: true });
+    expect(fs.readFileSync(installedCA, "utf-8")).toBe(otherCA);
+    expect(runUpdate).not.toHaveBeenCalled();
   });
 
   it("does not refresh Linux trust when the CA was never installed", () => {

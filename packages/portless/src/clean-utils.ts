@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { LEGACY_SYSTEM_STATE_DIR, USER_STATE_DIR } from "./cli-utils.js";
+import { openTrustedStateDir } from "./state-dir.js";
 import { explainUnsafeStateDir, isCleanableStateDir } from "./utils.js";
 import { PROXY_FILES } from "./proxy-state.js";
 
@@ -9,6 +10,7 @@ const PORTLESS_STATE_FILES = [
   "routes.json",
   "routes.json.tmp",
   "routes.lock",
+  "ca.lock",
   "ca.trusted",
   "ca.trust-refresh-pending",
   "ca-key.pem",
@@ -24,7 +26,7 @@ const PORTLESS_STATE_FILES = [
 
 const CA_BUNDLE_FILE_PATTERN = /^ca-bundle-[0-9a-f]{16}\.pem(?:\.\d+\.[0-9a-f]+\.tmp)?$/;
 const HOST_CERTS_DIR = "host-certs";
-const CA_IDENTITY_FILES = new Set(["ca-key.pem", "ca.pem", "ca.trust-refresh-pending"]);
+const CA_IDENTITY_FILES = new Set(["ca-key.pem", "ca.pem", "ca.trust-refresh-pending", "ca.lock"]);
 const PROXY_RUNTIME_FILES = new Set(PROXY_FILES);
 const ROUTE_FILES = new Set(["routes.json", "routes.json.tmp", "routes.lock"]);
 
@@ -108,26 +110,25 @@ export function attemptCATrustRemovalForCleanup(
   return results;
 }
 
-/** Remove generated CA bundle files. fs.unlinkSync removes a symlink itself and never follows it. */
-function removeCABundleFiles(dir: string): string[] {
-  let names: string[];
+/** Return whether a ca.lock directory is actively held by a live process. */
+function isLiveCALock(lockDir: string): boolean {
+  let stat: fs.Stats;
   try {
-    names = fs.readdirSync(dir);
+    stat = fs.lstatSync(lockDir);
+  } catch {
+    return false;
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+  try {
+    const owner = fs.readFileSync(path.join(lockDir, "owner"), "utf-8").trim();
+    const pid = Number(/^([1-9]\d*)(?::\S+)?$/.exec(owner)?.[1]);
+    if (!Number.isInteger(pid) || pid > 0x7fffffff) return false;
+    process.kill(pid, 0);
+    return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    return [dir];
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "EPERM";
   }
-  const failures: string[] = [];
-  for (const name of names) {
-    if (!CA_BUNDLE_FILE_PATTERN.test(name)) continue;
-    const file = path.join(dir, name);
-    try {
-      fs.unlinkSync(file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(file);
-    }
-  }
-  return failures;
 }
 
 /**
@@ -144,30 +145,59 @@ export function removePortlessStateFiles(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     return [dir];
   }
-  if (!isCleanableStateDir(dir)) return [dir];
+  const opened = openTrustedStateDir(dir, { followSymlinks: false });
+  if (opened.handle === null) return [dir];
 
   const failures: string[] = [];
-  for (const f of PORTLESS_STATE_FILES) {
-    if (options.preserveCAIdentity && CA_IDENTITY_FILES.has(f)) continue;
-    if (options.preserveProxyRuntime && PROXY_RUNTIME_FILES.has(f)) continue;
-    if (options.preserveRoutes && ROUTE_FILES.has(f)) continue;
-    const file = path.join(dir, f);
-    try {
-      if (f === "routes.lock") fs.rmSync(file, { recursive: true, force: true });
-      else fs.unlinkSync(file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(file);
-    }
-  }
-  failures.push(...removeCABundleFiles(dir));
-  if (options.preserveProxyRuntime) return failures;
-  const hostCerts = path.join(dir, HOST_CERTS_DIR);
   try {
-    const stat = fs.lstatSync(hostCerts);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) fs.unlinkSync(hostCerts);
-    else fs.rmSync(hostCerts, { recursive: true, force: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(hostCerts);
+    const liveCALock =
+      !options.preserveCAIdentity && isLiveCALock(opened.handle.entryPath("ca.lock"));
+    if (liveCALock) failures.push(path.join(dir, "ca.lock"));
+    const preserveCAIdentity = Boolean(options.preserveCAIdentity) || liveCALock;
+
+    for (const f of PORTLESS_STATE_FILES) {
+      if (preserveCAIdentity && CA_IDENTITY_FILES.has(f)) continue;
+      if (options.preserveProxyRuntime && PROXY_RUNTIME_FILES.has(f)) continue;
+      if (options.preserveRoutes && ROUTE_FILES.has(f)) continue;
+      try {
+        if (f === "routes.lock" || f === "ca.lock") {
+          fs.rmSync(opened.handle.entryPath(f), { recursive: true, force: true });
+        } else {
+          opened.handle.removeFile(f);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(path.join(dir, f));
+      }
+    }
+    let entries: string[] = [];
+    try {
+      entries = opened.handle.listEntries();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(dir);
+    }
+    for (const entry of entries) {
+      if (!CA_BUNDLE_FILE_PATTERN.test(entry)) continue;
+      try {
+        opened.handle.removeFile(entry);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          failures.push(path.join(dir, entry));
+        }
+      }
+    }
+    if (options.preserveProxyRuntime) return failures;
+    const hostCerts = opened.handle.entryPath(HOST_CERTS_DIR);
+    try {
+      const stat = fs.lstatSync(hostCerts);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) fs.unlinkSync(hostCerts);
+      else fs.rmSync(hostCerts, { recursive: true, force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        failures.push(path.join(dir, HOST_CERTS_DIR));
+      }
+    }
+    return failures;
+  } finally {
+    opened.handle.close();
   }
-  return failures;
 }

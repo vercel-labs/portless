@@ -9,6 +9,7 @@ import {
   type TailscaleShareRecord,
 } from "./tailscale.js";
 import type { RouteInfo } from "./types.js";
+import { withTrustedStateDir } from "./state-dir.js";
 import {
   explainUnsafeStateDir,
   fixOwnership,
@@ -268,11 +269,15 @@ export class RouteStore {
     return fs.existsSync(this.dir) ? explainUnsafeStateDir(this.dir) : null;
   }
 
-  /** Routes for the proxy to serve. Throws when untrustedReason() rejects the directory. */
-  loadTrustedRoutes(): RouteMapping[] {
-    const unsafe = this.untrustedReason();
-    if (unsafe) throw new Error(`Cannot use state directory ${this.dir}: ${unsafe}`);
-    return this.loadRoutes();
+  /** Routes for the proxy to serve. Throws when the directory cannot be trusted. */
+  loadTrustedRoutes(options?: { includeStale?: boolean }): RouteMapping[] {
+    if (!fs.existsSync(this.dir)) return [];
+    return withTrustedStateDir(this.dir, (handle) => {
+      const raw = handle.readFile(path.basename(this.routesPath));
+      if (raw === null) return [];
+      const routes = this.parseRouteContent(this.routesPath, raw.toString("utf-8"));
+      return options?.includeStale ? routes : routes.filter((route) => !isStaleRoute(route));
+    });
   }
 
   getRoutesPath(): string {
@@ -445,6 +450,11 @@ export class RouteStore {
         `Could not read routes file ${file}: ${message}`
       );
     }
+    return this.parseRouteContent(file, raw);
+  }
+
+  /** Parse and validate routes file content read from a trusted source. */
+  private parseRouteContent(file: string, raw: string): RouteMapping[] {
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -637,7 +647,7 @@ export class RouteStore {
 
   /** Return routes whose owners are dead without removing them from storage. */
   findStaleRoutes(): RouteMapping[] {
-    return this.withLock(() => this.readRouteFile(this.routesPath).filter(isStaleRoute));
+    return this.withLock(() => this.loadTrustedRoutes({ includeStale: true }).filter(isStaleRoute));
   }
 
   /**

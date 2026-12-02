@@ -259,7 +259,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "proxy_start",
     "Start proxy",
-    "Start the shared portless proxy as a background daemon. Without port, HTTPS uses 443 which may need sudo; MCP cannot answer a sudo prompt, so pass unprivileged for a port below 1024 without sudo, or port (for example 1355). HTTPS may show an OS dialog to trust the local CA; pass skipTrust to skip it. The proxy connects to IPv4 and IPv6 loopback in parallel and uses the first successful connection. A backend listening on both families may accept an extra connection that closes without an HTTP request. Connection failures in the proxy log include each loopback address and error code. A state directory that another user owns or can write to is refused.",
+    "Start the shared portless proxy as a background daemon. Without port, HTTPS uses 443 which may need sudo; MCP cannot answer a sudo prompt, so pass unprivileged for a port below 1024 without sudo, or port (for example 1355). HTTPS may show an OS dialog to trust the local CA; pass skipTrust to skip it. Newly generated local CAs carry critical X.509 Name Constraints that limit certificates to localhost, local, and configured TLDs in browsers and TLS clients that enforce trust-anchor constraints. Portless replaces a constrained CA when you add a TLD it does not cover. The proxy connects to IPv4 and IPv6 loopback in parallel and uses the first successful connection. A backend listening on both families may accept an extra connection that closes without an HTTP request. Connection failures in the proxy log include each loopback address and error code. A state directory that another user owns or can write to is refused.",
     {
       port: PORT_PROPERTY,
       noTls: { type: "boolean", description: "Serve plain HTTP instead of HTTPS." },
@@ -1062,6 +1062,10 @@ export function printMcpHelp(): void {
       "Aliases: default = core, full = all. Use the extraArgs argument on any tool",
       "to append CLI flags that are not typed into the tool schema.",
       "Zero-arg run is CLI-only; Turbo mode exits 2 for forwarded arguments through a root script with shell operators or a comment.",
+      "Command arguments accept {PORT}, {HOST}, and {PORTLESS_URL} placeholders; they expand",
+      "in single-app and direct-spawn multi-app runs, not Turbo mode. In Turbo mode, read PORT,",
+      "HOST, and PORTLESS_URL from the task environment instead.",
+      "In Turbo mode, when the root script itself invokes portless, portless runs turbo run <script> directly instead of that script.",
       "",
       "Proxy-generated 408 (request_timeout, request body stalled over 15s), 503",
       "(service_unavailable, queue full or wait over 30s), and 504 (gateway_timeout,",
