@@ -1,8 +1,71 @@
 # Changelog
 
-## 0.18.1
+## 0.19.0
 
 <!-- release:start -->
+
+### New Features
+
+- **Sharing and tunnels**: added NetBird sharing via `--netbird` (`PORTLESS_NETBIRD=1`) with access controls (`--netbird-password`, `--netbird-pin`, `--netbird-groups`), custom and static ngrok URLs via `--ngrok-url` (`PORTLESS_NGROK_CUSTOM_URL`), pinned Tailscale ports via `--tailscale-port` (`PORTLESS_TAILSCALE_PORT`), and Tailscale Service exposure via `--tailscale-service[=<name>]` (`PORTLESS_TAILSCALE_SERVICE`). `--tailscale` now detects whether MagicDNS is enabled and falls back to HTTP over TCP on the node's Tailscale IP when it is off. Failed Tailscale share cleanups keep stale routes so `portless prune` or a later `portless clean` can retry, and sharing settings and credentials are stripped from child environments and sudo elevation. (#629)
+- **Child environments and `portless env`**: added `portless env` (including `portless env <name>`, `portless env VAR=name`, and `--json`) and the matching `env` MCP tool to export CA trust, LAN mode, and service URLs for sibling processes. Monorepo runs now inject `PORTLESS_URL_<APP>` for every proxied app, `--port-var` and `--host-var` (`PORTLESS_PORT_VAR`, `PORTLESS_HOST_VAR`, and config fields `portVar` and `hostVar`) rename the injected port and host variables, pre-set `NODE_EXTRA_CA_CERTS` bundles are merged with the portless CA instead of overwritten, and Tailscale and Funnel share hostnames are added to `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` for Vite dev servers. (#628)
+- **CLI flags, completions, and MCP protocol**: added `portless completion <bash|zsh|fish>` for shell completions, `--quiet` (`PORTLESS_QUIET=1`) to hide startup status lines, repeatable `--name` on `portless run`, `--no-stdin` to detach child stdin, and active route `port` in `portless get --json`. `portless mcp` now supports MCP `2026-07-28` (`server/discover` and per-request `_meta`) alongside legacy `initialize` revisions `2025-11-25` through `2024-11-05`, including `2025-03-26` JSON-RPC batches. (#627)
+- **Proxy dashboard and custom pages**: `portless.localhost` and `portless.<tld>` now serve an active-routes dashboard, 404 pages preserve the original request path and query string in links to running apps, and `createProxyServer` accepts an optional `renderPage` hook for custom proxy pages. (#625)
+- **Device CA onboarding**: added `portless trust --device` to serve the local CA certificate over plain HTTP on the detected LAN IP at a one-time path for ten minutes, printing a terminal QR code and SHA-256 fingerprint for phones and other LAN devices. (#619, #622)
+- **Worktree layouts and `.config` discovery**: added `--no-worktree` to skip worktree naming on launch, `worktree.flat: true` to join worktree and name labels into one DNS label, `worktree.base` to insert the worktree label before a matching DNS suffix, and `.config/portless.json` config discovery between `portless.json` and the `package.json` `"portless"` key. (#617)
+
+### Bug Fixes
+
+- **Upstream connection pool and upload timeouts**: extracted `UpstreamPool` to dial fresh non-pooled connections when replaying after a reset pooled socket, cap active request sockets at 48 per backend (exempting streaming responses and WebSockets), and tear down upstream sockets on shutdown. Stalled request body uploads now time out after 15 seconds of client inactivity with `408 Request Timeout` (with `Connection: close` on HTTP/1.1) and after 120 seconds of upstream backpressure with `504 Gateway Timeout`, separate from the post-upload first-byte timer. (#614, #635)
+- **Request teardown and hop-by-hop headers**: unified request teardown so unread request bodies are unpiped and drained before destroying the upstream request, allowing HTTP/1.1 keep-alive reuse after early responses such as `413`. Hop-by-hop header stripping is now shared across HTTP/1.0, HTTP/1.1, and HTTP/2 request and response legs, removing `Connection`-listed headers, backend `Connection: close`, and `Trailer` headers while protecting framing headers and preserving `Transfer-Encoding` only on HTTP/1.1 hops. (#615)
+- **Certificate issuance and atomic `/etc/hosts` updates**: replaced the SNI callback with a bounded `CertIssuer` that serializes OpenSSL signing, cleans up partial certificate files on failure, logs signing errors, and caps distinct pending certificate operations at 32. Wildcard-only descendants and unregistered TLD hostnames share a rate-limited issuance budget (burst of 4, refilling 1 every 15 seconds), with unregistered hostnames served from in-memory ephemeral certificates outside LAN mode so typo and stopped-app URLs still reach the proxy 404 page. `/etc/hosts` updates now resolve symlink targets, write atomically via temp file and rename with rollback on bind-mounted files, and fail loudly on malformed managed blocks. (#626, #636)
+- **CA trust lifecycle and Linux Chrome NSS**: `portless trust` now checks the compiled OS trust bundle and skips elevation when the CA is already trusted, surfaces missing distro trust tools with actionable hints instead of crashing with `ENOENT`, and registers the CA in the invoking user's Linux Chrome/Chromium NSS database (`~/.pki/nssdb` or `~/.local/share/pki/nssdb` when `certutil` is installed). `portless clean` removes the NSS entry too. (#618)
+- **mDNS publisher teardown**: mDNS teardown now waits for `dns-sd` and `avahi-publish-address` processes to exit with bounded escalation and UID-scoped orphan matching, avoiding stale LAN advertisements across IP changes, route removals, and proxy shutdown. (#619)
+- **Linux service installs**: on Linux, `portless service install` for home-directory Node installations now creates a systemd user unit (`systemctl --user`) that resolves `node` from `PATH` at startup instead of pinning an absolute Node path in a root unit, and Linux systemd units bound restarts to 5 attempts per 60 seconds. (#620)
+- **Route port reservation and lock ownership**: `RouteStore.register` now picks the app port and writes all hostnames in one step under the route lock so concurrent `portless run` invocations cannot claim the same port, reserves ports held by stale Tailscale records across automatic and fixed-port registration, and only reclaims route locks whose owner process has exited. `RouteStore` now owns watching `routes.json`, and its previously exported `addRoute`, `removeRoute`, and `loadRoutesRaw` methods were removed in favor of `RouteStore.register`. (#569, #570, #621)
+- **Proxy state management**: consolidated proxy state files behind `ProxyState`, fixing three bugs: `portless clean` removes `proxy.unprivileged`, `portless proxy start -p` refuses when a proxy is already running on another port in the same state directory, and unprivileged proxies retain HTTPS across stop and restart unless `--no-tls` or `PORTLESS_HTTPS=0` is explicitly set. Crash-recovery starts now honor explicit mode and protocol switches consistently. (#574)
+- **Script runner flag parsing**: argument forwarding now skips runner flags placed between `run` and the script name across npm, pnpm, Yarn Classic, Yarn Berry, bun, npx, pnpx, bunx, env, and dotenv, handling value-taking flags and failing closed on unknown flags so forwarded arguments keep the right `--` separator. (#588)
+
+### Documentation
+
+- **Guides and references**: documented Vite HMR WebSocket configuration via `PORTLESS_URL`, pre-1.0 version pinning, Windows `portless alias` and PowerShell `PORT` workarounds, LAN `--wildcard` scope, Bun 1.4.4+ HTTPS support, and community tools, and corrected Turbo `PORTLESS` env passthrough, config precedence, non-TLD TLS handshake vs `421` behavior, and `alias` replacement behavior. Fixed docs Markdown rendering so `import` and `export` lines inside fenced code blocks are preserved. (#590, #616, #619, #626)
+- **Docs site**: updated the docs header to the Vercel Labs lockup, switched home and docs Open Graph cards to the shared Vercel Labs generator, and added a content hash query parameter (`?v=<hash>`) to `og:image` and `twitter:image` URLs. (#609, #610, #611)
+
+### Contributors
+
+- @lahfir
+- @ctate
+- @08raviyadav
+- @dBianchii
+- @dibas-np
+- @diptomistry
+- @GingerAdonis
+- @gkurt
+- @Goketech
+- @HsukqiLee
+- @hunterwilhelm
+- @itsjamie
+- @jasonkuhrt
+- @jonbeckman
+- @Knat-Dev
+- @luojiyin1987
+- @mippbipp
+- @mliemm
+- @mlsmaycon
+- @MrSunshyne
+- @noizbuster
+- @octo-patch
+- @oosawy
+- @scarf005
+- @SimenB
+- @slavarazum
+- @theishandubey
+- @tlq5l
+- @typed-sigterm
+- @Xanacas
+
+<!-- release:end -->
+
+## 0.18.1
 
 ### Bug Fixes
 
@@ -13,8 +76,6 @@
 ### Contributors
 
 - @lahfir
-
-<!-- release:end -->
 
 ## 0.18.0
 
@@ -71,8 +132,6 @@
 - @jaeminbird
 - @Railly
 - @ctate
-
-<!-- release:end -->
 
 ## 0.16.0
 
