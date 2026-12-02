@@ -344,6 +344,7 @@ function readProcFile(filePath: string): string | null {
 }
 
 const MAX_UID = 0xffffffff;
+const MAX_OVERFLOW_UID = 0xffff;
 
 function parseDecimal(value: string, max: number): number | null {
   if (!/^\d+$/.test(value)) return null;
@@ -356,7 +357,8 @@ function unmappedUserNsOverflowUid(): number | null {
   const uidMap = readProcFile("/proc/self/uid_map");
   if (uidMap === null) return null;
   const overflowUid =
-    parseDecimal(readProcFile("/proc/sys/kernel/overflowuid")?.trim() ?? "", MAX_UID) ?? 65534;
+    parseDecimal(readProcFile("/proc/sys/kernel/overflowuid")?.trim() ?? "", MAX_OVERFLOW_UID) ??
+    65534;
   let hasMapping = false;
   for (const line of uidMap.split("\n")) {
     const trimmed = line.trim();
@@ -365,10 +367,11 @@ function unmappedUserNsOverflowUid(): number | null {
     if (fields.length !== 3) return null;
     const insideStart = parseDecimal(fields[0]!, MAX_UID);
     const outsideStart = parseDecimal(fields[1]!, MAX_UID);
-    const length = parseDecimal(fields[2]!, MAX_UID + 1);
+    const length = parseDecimal(fields[2]!, MAX_UID);
     if (insideStart === null || outsideStart === null || length === null || length === 0) {
       return null;
     }
+    if (insideStart + length > MAX_UID || outsideStart + length > MAX_UID) return null;
     hasMapping = true;
     if (overflowUid >= insideStart && overflowUid < insideStart + length) return null;
   }
@@ -376,21 +379,21 @@ function unmappedUserNsOverflowUid(): number | null {
 }
 
 /**
- * State directories and symlinks trust root, the current user, and the invoking sudo user when running as root.
- * Ancestor directories also trust the Linux user namespace overflow UID when it is unmapped.
+ * State directories and symlinks trust the current user, plus root and the invoking sudo user
+ * when applicable and not the unmapped overflow UID. Ancestors also trust that UID on Linux.
  */
 function stateDirOwners(): StateDirOwners | null {
   if (process.platform === "win32") return null;
   const uid = process.getuid?.();
   if (uid === undefined) return null;
-  const direct = new Set<number>([0, uid]);
-  if (uid === 0) {
-    const sudoUid = Number.parseInt(process.env.SUDO_UID ?? "", 10);
-    if (Number.isInteger(sudoUid) && sudoUid >= 0) direct.add(sudoUid);
-  }
   const overflowUid = process.platform === "linux" ? unmappedUserNsOverflowUid() : null;
-  const ancestors =
-    overflowUid !== null && !direct.has(overflowUid) ? new Set([...direct, overflowUid]) : direct;
+  const direct = new Set<number>([uid]);
+  if (overflowUid !== 0) direct.add(0);
+  if (uid === 0) {
+    const sudoUid = parseDecimal(process.env.SUDO_UID ?? "", MAX_UID);
+    if (sudoUid !== null && sudoUid !== overflowUid) direct.add(sudoUid);
+  }
+  const ancestors = overflowUid !== null ? new Set([...direct, overflowUid]) : direct;
   return { direct, ancestors };
 }
 

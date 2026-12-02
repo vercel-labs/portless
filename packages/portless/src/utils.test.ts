@@ -683,6 +683,7 @@ function pathTree(
 
 describe("state directory trust", () => {
   const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const previousSudoUid = process.env.SUDO_UID;
   let getuidSpy: MockInstance<() => number> | undefined;
 
   function setPlatform(platform: NodeJS.Platform): void {
@@ -703,6 +704,8 @@ describe("state directory trust", () => {
     Object.defineProperty(process, "platform", platformDescriptor);
     getuidSpy?.mockRestore();
     getuidSpy = undefined;
+    if (previousSudoUid === undefined) delete process.env.SUDO_UID;
+    else process.env.SUDO_UID = previousSudoUid;
   });
 
   it.skipIf(process.platform === "win32").each([
@@ -738,6 +741,15 @@ describe("state directory trust", () => {
     "falls back to 65534 when /proc/sys/kernel/overflowuid is unreadable",
     () => {
       installNamespace(NAMESPACE_UID_MAP, null);
+      installFs(pathTree(STATE_DIR, { "/home": { uid: OVERFLOW_UID, mode: 0o755 } }));
+      expect(findStateDirProblem(STATE_DIR)).toBeNull();
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "falls back to 65534 when /proc/sys/kernel/overflowuid is out of range",
+    () => {
+      installNamespace(NAMESPACE_UID_MAP, "70000\n");
       installFs(pathTree(STATE_DIR, { "/home": { uid: OVERFLOW_UID, mode: 0o755 } }));
       expect(findStateDirProblem(STATE_DIR)).toBeNull();
     }
@@ -799,11 +811,81 @@ describe("state directory trust", () => {
     expect(explainUnsafeStateDir(link)).toBe(`other users can redirect it through ${link}`);
   });
 
+  it.skipIf(process.platform === "win32")(
+    "trusts root but not the sudo overflow UID as a state directory owner",
+    () => {
+      getuidSpy?.mockReturnValue(0);
+      process.env.SUDO_UID = "65534";
+      installNamespace("0 1000 1\n");
+      installFs({
+        ...pathTree(STATE_DIR, {
+          "/": { uid: OVERFLOW_UID, mode: 0o755 },
+          "/home": { uid: OVERFLOW_UID, mode: 0o755 },
+          "/home/agent": { uid: OVERFLOW_UID, mode: 0o755 },
+        }),
+        [STATE_DIR]: { uid: 0, mode: 0o755 },
+      });
+      expect(findStateDirProblem(STATE_DIR)).toBeNull();
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a state directory owned by the sudo overflow UID",
+    () => {
+      getuidSpy?.mockReturnValue(0);
+      process.env.SUDO_UID = "65534";
+      installNamespace("0 1000 1\n");
+      installFs({ ...pathTree(STATE_DIR), [STATE_DIR]: { uid: OVERFLOW_UID, mode: 0o755 } });
+      expect(findStateDirProblem(STATE_DIR)).toEqual({ reason: "foreign-owner", path: STATE_DIR });
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a symlink owned by the sudo overflow UID",
+    () => {
+      const link = "/home/agent/current";
+      getuidSpy?.mockReturnValue(0);
+      process.env.SUDO_UID = "65534";
+      installNamespace("0 1000 1\n");
+      installFs({
+        "/": { uid: OVERFLOW_UID, mode: 0o755 },
+        "/home": { uid: OVERFLOW_UID, mode: 0o755 },
+        "/home/agent": { uid: OVERFLOW_UID, mode: 0o755 },
+        [link]: { uid: OVERFLOW_UID, mode: 0o777, type: "link" },
+      });
+      expect(explainUnsafeStateDir(link)).toBe(`other users can redirect it through ${link}`);
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "trusts a caller-owned state directory under root-owned ancestors when 0 is the overflow UID",
+    () => {
+      installNamespace("1000 1000 1\n", "0\n");
+      installFs(
+        pathTree(STATE_DIR, {
+          "/home": { uid: 0, mode: 0o755 },
+          "/home/agent": { uid: 0, mode: 0o755 },
+        })
+      );
+      expect(findStateDirProblem(STATE_DIR)).toBeNull();
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a state directory owned by the unmapped overflow UID 0",
+    () => {
+      installNamespace("1000 1000 1\n", "0\n");
+      installFs({ ...pathTree(STATE_DIR), [STATE_DIR]: { uid: 0, mode: 0o755 } });
+      expect(findStateDirProblem(STATE_DIR)).toEqual({ reason: "foreign-owner", path: STATE_DIR });
+    }
+  );
+
   it.skipIf(process.platform === "win32").each([
     ["a standard Linux host", "linux", "         0          0 4294967295\n"],
     ["a user namespace that maps the overflow UID", "linux", "0 1000 1\n1 100000 65536\n"],
     ["an unreadable uid map", "linux", null],
     ["an empty uid map", "linux", ""],
+    ["an out-of-range uid map", "linux", "1000 4294967294 2\n"],
     ["a malformed uid map line", "linux", "0 1000 1\n0 1000\n"],
     ["a darwin host", "darwin", NAMESPACE_UID_MAP],
   ] as Array<[string, NodeJS.Platform, string | null]>)(
