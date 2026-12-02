@@ -263,7 +263,11 @@ export const TOOLS: ToolDef[] = [
     {
       port: PORT_PROPERTY,
       noTls: { type: "boolean", description: "Serve plain HTTP instead of HTTPS." },
-      lan: { type: "boolean", description: "Expose the proxy on the local network." },
+      lan: {
+        type: "boolean",
+        description:
+          "Expose the proxy on the local network and announce .local names over mDNS. Serves any tld values alongside .local.",
+      },
       tld: TLD_PROPERTY,
       wildcard: {
         type: "boolean",
@@ -273,12 +277,27 @@ export const TOOLS: ToolDef[] = [
       unprivileged: {
         type: "boolean",
         description:
-          "Take a port below 1024 without sudo: bind the wildcard address and accept loopback peers only. Serves plain HTTP on port 80 unless HTTPS is requested, and turns off hosts sync.",
+          "Take a port below 1024 without sudo. Binds loopback when permitted, falling back to the wildcard address with loopback-only peers only when loopback requires root (such as macOS below 1024). Serves plain HTTP on port 80 unless HTTPS is requested, and turns off hosts sync.",
+      },
+      bindAll: {
+        type: "boolean",
+        description:
+          "Listen on all network interfaces (0.0.0.0 and ::) and accept non-loopback peers without LAN mode or mDNS. Every route becomes reachable by any machine that can reach this host.",
       },
       https: {
         type: "boolean",
         description:
           "Serve HTTPS even with unprivileged or PORTLESS_HTTPS=0. Do not combine with noTls.",
+      },
+      noHttpRedirect: {
+        type: "boolean",
+        description:
+          "Disable the companion HTTP-to-HTTPS redirect listener. Do not combine with redirectPort.",
+      },
+      redirectPort: {
+        ...PORT_PROPERTY,
+        description:
+          "Port for the companion HTTP-to-HTTPS redirect listener instead of 80. Do not combine with noHttpRedirect.",
       },
       skipTrust: {
         type: "boolean",
@@ -305,6 +324,24 @@ export const TOOLS: ToolDef[] = [
     {
       readOnlyHint: false,
       destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    }
+  ),
+  tool(
+    "proxy_status",
+    "Proxy status",
+    "Report whether the shared portless proxy is running, its pid, port, intendedPort, TLS mode, TLDs, LAN mode, unprivileged mode, bind-all mode, HTTP redirect port, state directory, and any non-portless port occupant. Read-only; exits 0 whether running or stopped.",
+    {
+      json: {
+        type: "boolean",
+        description: "Return one line of JSON with every field always present.",
+      },
+    },
+    [],
+    {
+      readOnlyHint: true,
+      destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
     }
@@ -362,8 +399,8 @@ export const PROFILES: Record<string, { description: string; tools: string[] | "
     tools: ["list", "get", "env", "alias_add", "alias_remove", "tools_profiles"],
   },
   proxy: {
-    description: "Start and stop the shared portless proxy.",
-    tools: ["proxy_start", "proxy_stop"],
+    description: "Start, stop, and inspect the shared portless proxy.",
+    tools: ["proxy_start", "proxy_stop", "proxy_status"],
   },
   diagnostics: {
     description: "Health checks, cleanup, and version information.",
@@ -540,6 +577,12 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
           "extraArgs must not include --foreground because the foreground proxy would block the call"
         );
       }
+      const bindAll = readBoolean(args, "bindAll") === true;
+      const noHttpRedirect = readBoolean(args, "noHttpRedirect") === true;
+      const redirectPort = readPort(args, "redirectPort", false);
+      if (noHttpRedirect && redirectPort !== undefined) {
+        fail("noHttpRedirect and redirectPort cannot be used together");
+      }
       argv.push("proxy", "start");
       if (port !== undefined) argv.push("-p", String(port));
       if (readBoolean(args, "noTls") === true) argv.push("--no-tls");
@@ -547,7 +590,10 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       for (const tld of readStringArray(args, "tld")) argv.push("--tld", tld);
       if (readBoolean(args, "wildcard") === true) argv.push("--wildcard");
       if (readBoolean(args, "unprivileged") === true) argv.push("--unprivileged");
+      if (bindAll) argv.push("--bind-all");
       if (readBoolean(args, "https") === true) argv.push("--https");
+      if (noHttpRedirect) argv.push("--no-http-redirect");
+      if (redirectPort !== undefined) argv.push("--redirect-port", String(redirectPort));
       if (readBoolean(args, "skipTrust") === true) argv.push("--skip-trust");
       for (const flag of ["cert", "key", "ip"] as const) {
         const value = readString(args, flag, false);
@@ -559,6 +605,11 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       const port = readPort(args, "port", false);
       argv.push("proxy", "stop");
       if (port !== undefined) argv.push("-p", String(port));
+      break;
+    }
+    case "proxy_status": {
+      argv.push("proxy", "status");
+      if (readBoolean(args, "json") === true) argv.push("--json");
       break;
     }
     case "doctor": {
@@ -1073,10 +1124,13 @@ export function printMcpHelp(): void {
       "upstream, message) for non-HTML clients; app errors pass through unchanged.",
       "",
       "Environment:",
-      "  PORTLESS_STATE_DIR  Directory for portless state.",
-      "  PORTLESS_PORT       Default proxy port.",
-      "  PORTLESS_TLD        Default TLD or comma separated TLD list.",
-      "  PORTLESS_PREFIX     Override the worktree label (empty disables it).",
+      "  PORTLESS_STATE_DIR      Directory for portless state.",
+      "  PORTLESS_PORT           Default proxy port.",
+      "  PORTLESS_TLD            Default TLD or comma separated TLD list.",
+      "  PORTLESS_PREFIX         Override the worktree label (empty disables it).",
+      "  PORTLESS_BIND_ALL       Listen on every interface and accept non-loopback peers (1 enables, 0 disables).",
+      "  PORTLESS_HTTP_REDIRECT  Serve the HTTP-to-HTTPS redirect listener (1 enables, 0 disables).",
+      "  PORTLESS_REDIRECT_PORT  Port for the HTTP-to-HTTPS redirect listener instead of 80.",
       "",
       "Client config:",
       '  {"mcpServers":{"portless":{"command":"portless","args":["mcp"]}}}',

@@ -13,7 +13,15 @@ import {
   getProtocolPort,
   isProxyRunning,
 } from "./cli-utils.js";
-import { DEFAULT_TLD, parseTldList } from "./proxy-state.js";
+import {
+  DEFAULT_HTTP_REDIRECT_PORT,
+  DEFAULT_TLD,
+  normalizeTlds,
+  parseTldList,
+  primaryTld,
+  type ProxySettings,
+} from "./proxy-state.js";
+import { resolveProxyMode, type ProxyStartRequest } from "./proxy-mode.js";
 import { isMdnsSupported } from "./mdns.js";
 import { UsageError, visitLeadingFlags, type FlagKind } from "./args.js";
 import { ensureStateDir, parsePort, resolveUserHome } from "./utils.js";
@@ -27,14 +35,6 @@ const SERVICE_ENV_KEYS = new Set(["PORTLESS_SYNC_HOSTS"]);
 
 type SupportedPlatform = "darwin" | "linux" | "win32";
 type LinuxServiceScope = "system" | "user";
-
-function normalizeTlds(tlds: readonly string[]): string[] {
-  return [...new Set(tlds.length > 0 ? tlds : [DEFAULT_TLD])];
-}
-
-function primaryTld(tlds: readonly string[]): string {
-  return tlds[0] ?? DEFAULT_TLD;
-}
 
 function formatTldList(tlds: readonly string[]): string {
   return tlds.map((tld) => `.${tld}`).join(", ");
@@ -97,6 +97,8 @@ export type ServiceInstallConfig = {
   tlds: string[];
   useWildcard: boolean;
   unprivileged: boolean;
+  bindAll: boolean;
+  httpRedirectPort: number | null;
   extraEnv: Record<string, string>;
 };
 
@@ -116,7 +118,22 @@ const DEFAULT_SERVICE_CONFIG: ServiceInstallConfig = {
   tlds: [DEFAULT_TLD],
   useWildcard: false,
   unprivileged: false,
+  bindAll: false,
+  httpRedirectPort: DEFAULT_HTTP_REDIRECT_PORT,
   extraEnv: {},
+};
+
+const EMPTY_PERSISTED_SETTINGS: ProxySettings = {
+  pid: null,
+  startTime: null,
+  port: null,
+  tls: true,
+  customCert: false,
+  unprivileged: false,
+  bindAll: false,
+  lanIp: null,
+  tlds: [DEFAULT_TLD],
+  httpRedirectPort: null,
 };
 
 export type ServiceSpec =
@@ -262,6 +279,9 @@ const SERVICE_INSTALL_FLAGS: Readonly<Record<string, FlagKind>> = {
   "--tld": "value",
   "--wildcard": "boolean",
   "--unprivileged": "boolean",
+  "--bind-all": "boolean",
+  "--no-http-redirect": "boolean",
+  "--redirect-port": "value",
   "--cert": "value",
   "--key": "value",
   "--state-dir": "value",
@@ -282,57 +302,56 @@ export function parseServiceInstallConfig(
   env: NodeJS.ProcessEnv | Record<string, string> = process.env,
   options: { allowRuntimeFlags?: boolean } = {}
 ): ServiceInstallConfig {
-  const config: ServiceInstallConfig = {
-    ...DEFAULT_SERVICE_CONFIG,
-    extraEnv: collectServiceExtraEnv(env),
-  };
-
-  if (env.PORTLESS_STATE_DIR) {
-    config.stateDir = env.PORTLESS_STATE_DIR;
-  }
+  const request: ProxyStartRequest = {};
+  let stateDir = env.PORTLESS_STATE_DIR || undefined;
 
   const envHttps = parseBooleanEnv(env.PORTLESS_HTTPS);
-  let httpsExplicit = envHttps !== null;
-  if (envHttps !== null) {
-    config.useHttps = envHttps;
-  }
+  if (envHttps !== null) request.tls = envHttps;
 
   const envLan = parseBooleanEnv(env.PORTLESS_LAN);
-  if (envLan !== null) {
-    config.lanMode = envLan;
-  }
+  if (envLan !== null) request.lanMode = envLan;
 
   if (env.PORTLESS_LAN_IP) {
-    config.lanMode = true;
-    config.lanIp = env.PORTLESS_LAN_IP;
-    config.lanIpExplicit = true;
+    request.lanMode = true;
+    request.lanIp = env.PORTLESS_LAN_IP;
   }
 
   if (env.PORTLESS_TLD) {
-    config.tlds = normalizeTlds(parseTldList(env.PORTLESS_TLD, "PORTLESS_TLD"));
-    config.tld = primaryTld(config.tlds);
+    request.tlds = normalizeTlds(parseTldList(env.PORTLESS_TLD, "PORTLESS_TLD"));
   }
 
   const envWildcard = parseBooleanEnv(env.PORTLESS_WILDCARD);
-  if (envWildcard !== null) {
-    config.useWildcard = envWildcard;
-  }
+  if (envWildcard !== null) request.useWildcard = envWildcard;
 
   const envUnprivileged = parseBooleanEnv(env.PORTLESS_UNPRIVILEGED);
-  if (envUnprivileged !== null) {
-    config.unprivileged = envUnprivileged;
-  }
+  if (envUnprivileged !== null) request.unprivileged = envUnprivileged;
+
+  const envBindAll = parseBooleanEnv(env.PORTLESS_BIND_ALL);
+  if (envBindAll !== null) request.bindAll = envBindAll;
 
   if (env.PORTLESS_PORT) {
-    config.proxyPort = parsePortValue(env.PORTLESS_PORT, "PORTLESS_PORT");
-  } else {
-    config.proxyPort = getProtocolPort(config.useHttps);
+    request.port = parsePortValue(env.PORTLESS_PORT, "PORTLESS_PORT");
+  }
+
+  const envHttpRedirect = parseBooleanEnv(env.PORTLESS_HTTP_REDIRECT);
+  if (env.PORTLESS_REDIRECT_PORT) {
+    if (envHttpRedirect === false) {
+      throw new Error("PORTLESS_HTTP_REDIRECT=0 cannot be combined with PORTLESS_REDIRECT_PORT.");
+    }
+    request.httpRedirect = parsePortValue(env.PORTLESS_REDIRECT_PORT, "PORTLESS_REDIRECT_PORT");
+  } else if (envHttpRedirect === false) {
+    request.httpRedirect = null;
+  } else if (envHttpRedirect === true) {
+    request.httpRedirect = "default";
   }
 
   const tokens = args[0] === "service" ? args.slice(2) : args;
-  let portFlagSeen = false;
+  let httpsFlagSeen = false;
+  let noTlsFlagSeen = false;
   let tldFlagSeen = false;
   let tldFlagValues: string[] = [];
+  let noHttpRedirectFlagSeen = false;
+  let redirectPortFlag: number | null = null;
 
   const rest = visitLeadingFlags(
     "service install",
@@ -349,20 +368,19 @@ export function parseServiceInstallConfig(
               "Port must be between 1 and 65535.",
             ]);
           }
-          config.proxyPort = port;
-          portFlagSeen = true;
+          request.port = port;
           break;
         }
         case "--https":
-          config.useHttps = true;
-          httpsExplicit = true;
+          request.tls = true;
+          httpsFlagSeen = true;
           break;
         case "--no-tls":
-          config.useHttps = false;
-          httpsExplicit = true;
+          request.tls = false;
+          noTlsFlagSeen = true;
           break;
         case "--lan":
-          config.lanMode = true;
+          request.lanMode = true;
           break;
         case "--ip":
           if (isIP(flagValue) === 0) {
@@ -370,9 +388,8 @@ export function parseServiceInstallConfig(
               "See: portless service install --help",
             ]);
           }
-          config.lanMode = true;
-          config.lanIp = flagValue;
-          config.lanIpExplicit = true;
+          request.lanMode = true;
+          request.lanIp = flagValue;
           break;
         case "--tld":
           try {
@@ -383,23 +400,35 @@ export function parseServiceInstallConfig(
           tldFlagSeen = true;
           break;
         case "--wildcard":
-          config.useWildcard = true;
+          request.useWildcard = true;
           break;
         case "--unprivileged":
-          config.unprivileged = true;
+          request.unprivileged = true;
           break;
+        case "--bind-all":
+          request.bindAll = true;
+          break;
+        case "--no-http-redirect":
+          noHttpRedirectFlagSeen = true;
+          break;
+        case "--redirect-port": {
+          const port = parsePort(flagValue);
+          if (port === null) {
+            throw new UsageError(`Invalid redirect port number: ${flagValue}`, [
+              "Port must be between 1 and 65535.",
+            ]);
+          }
+          redirectPortFlag = port;
+          break;
+        }
         case "--cert":
-          config.customCertPath = flagValue;
-          config.useHttps = true;
-          httpsExplicit = true;
+          request.customCertPath = flagValue;
           break;
         case "--key":
-          config.customKeyPath = flagValue;
-          config.useHttps = true;
-          httpsExplicit = true;
+          request.customKeyPath = flagValue;
           break;
         case "--state-dir":
-          config.stateDir = flagValue;
+          stateDir = flagValue;
           break;
       }
     }
@@ -411,37 +440,49 @@ export function parseServiceInstallConfig(
     ]);
   }
 
-  if (tldFlagSeen) {
-    config.tlds = normalizeTlds(tldFlagValues);
-    config.tld = primaryTld(config.tlds);
+  if (httpsFlagSeen && noTlsFlagSeen) {
+    throw new UsageError("--https and --no-tls cannot be used together.");
   }
 
-  if (
-    (config.customCertPath && !config.customKeyPath) ||
-    (!config.customCertPath && config.customKeyPath)
-  ) {
+  if (noHttpRedirectFlagSeen && redirectPortFlag !== null) {
+    throw new UsageError("--no-http-redirect and --redirect-port cannot be used together.", [
+      "See: portless service install --help",
+    ]);
+  }
+
+  if (noHttpRedirectFlagSeen) {
+    request.httpRedirect = null;
+  } else if (redirectPortFlag !== null) {
+    request.httpRedirect = redirectPortFlag;
+  }
+
+  if (tldFlagSeen) {
+    request.tlds = normalizeTlds(tldFlagValues);
+  }
+
+  if (!!request.customCertPath !== !!request.customKeyPath) {
     throw new UsageError("--cert and --key must be used together.");
   }
 
-  // Match proxy start: unprivileged mode serves plain HTTP on 80 unless
-  // HTTPS was asked for.
-  if (config.unprivileged && !httpsExplicit) {
-    config.useHttps = false;
-  }
-
-  if (!env.PORTLESS_PORT && !portFlagSeen) {
-    config.proxyPort = getProtocolPort(config.useHttps);
-  }
-
-  if (!config.lanMode) {
-    config.lanIp = null;
-    config.lanIpExplicit = false;
-  } else {
-    config.tlds = ["local"];
-    config.tld = "local";
-  }
-
-  return config;
+  const mode = resolveProxyMode(request, EMPTY_PERSISTED_SETTINGS);
+  return {
+    ...DEFAULT_SERVICE_CONFIG,
+    stateDir,
+    proxyPort: mode.port,
+    useHttps: mode.tls,
+    customCertPath: mode.customCertPath,
+    customKeyPath: mode.customKeyPath,
+    lanMode: mode.lanMode,
+    lanIp: mode.lanIp,
+    lanIpExplicit: mode.lanIpExplicit,
+    tld: mode.tld,
+    tlds: mode.tlds,
+    useWildcard: mode.useWildcard,
+    unprivileged: mode.unprivileged,
+    bindAll: mode.bindAll,
+    httpRedirectPort: mode.httpRedirectPort,
+    extraEnv: collectServiceExtraEnv(env),
+  };
 }
 
 function resolveUserContext(platform: SupportedPlatform): UserContext {
@@ -484,6 +525,8 @@ function buildProxyCommand(serviceConfig: ServiceInstallConfig): string[] {
     tlds: serviceConfig.tlds,
     useWildcard: serviceConfig.useWildcard,
     unprivileged: serviceConfig.unprivileged,
+    bindAll: serviceConfig.bindAll,
+    httpRedirectPort: serviceConfig.httpRedirectPort,
     foreground: true,
     includePort: true,
     proxyPort: serviceConfig.proxyPort,
@@ -673,6 +716,7 @@ function buildServiceEnv(ctx: ServiceContext, scope?: LinuxServiceScope): Record
     PORTLESS_LAN: ctx.config.lanMode ? "1" : "0",
     PORTLESS_WILDCARD: ctx.config.useWildcard ? "1" : "0",
     PORTLESS_UNPRIVILEGED: ctx.config.unprivileged ? "1" : "0",
+    PORTLESS_BIND_ALL: ctx.config.bindAll ? "1" : "0",
     ...ctx.config.extraEnv,
   };
 
@@ -681,9 +725,26 @@ function buildServiceEnv(ctx: ServiceContext, scope?: LinuxServiceScope): Record
   }
 
   if (ctx.config.lanMode) {
-    env.PORTLESS_TLD = "local";
+    env.PORTLESS_TLD =
+      ctx.config.tlds.length > 1 || ctx.config.tlds[0] !== "local"
+        ? ctx.config.tlds.join(",")
+        : "local";
   } else if (ctx.config.tlds.length > 1 || ctx.config.tld !== DEFAULT_TLD) {
     env.PORTLESS_TLD = ctx.config.tlds.join(",");
+  }
+
+  if (ctx.config.useHttps) {
+    if (
+      ctx.config.httpRedirectPort === null &&
+      ctx.config.proxyPort !== DEFAULT_HTTP_REDIRECT_PORT
+    ) {
+      env.PORTLESS_HTTP_REDIRECT = "0";
+    } else if (
+      ctx.config.httpRedirectPort !== null &&
+      ctx.config.httpRedirectPort !== DEFAULT_HTTP_REDIRECT_PORT
+    ) {
+      env.PORTLESS_REDIRECT_PORT = ctx.config.httpRedirectPort.toString();
+    }
   }
 
   if (ctx.platform === "win32") {
@@ -859,13 +920,21 @@ export function buildServiceSpec(options: {
     ...options.installConfig,
     extraEnv: options.installConfig?.extraEnv ?? {},
   };
-  installConfig.tlds = installConfig.lanMode
-    ? ["local"]
-    : normalizeTlds(
-        options.installConfig?.tlds ??
-          (options.installConfig?.tld ? [options.installConfig.tld] : installConfig.tlds)
-      );
-  installConfig.tld = primaryTld(installConfig.tlds);
+  const providedTlds =
+    options.installConfig?.tlds ??
+    (options.installConfig?.tld ? [options.installConfig.tld] : undefined);
+  const resolvedTlds = resolveProxyMode(
+    {
+      lanMode: installConfig.lanMode,
+      tlds: providedTlds ?? (installConfig.lanMode ? [] : installConfig.tlds),
+    },
+    EMPTY_PERSISTED_SETTINGS
+  ).tlds;
+  installConfig.tlds = resolvedTlds;
+  installConfig.tld = primaryTld(resolvedTlds);
+  if (!installConfig.useHttps || installConfig.httpRedirectPort === installConfig.proxyPort) {
+    installConfig.httpRedirectPort = null;
+  }
   const stateDir =
     options.stateDir ||
     installConfig.stateDir ||
@@ -1588,13 +1657,19 @@ async function printServiceStatus(entryScript: string, runner: CommandRunner): P
     `  Proxy on ${config.proxyPort}: ${status.proxyRunning ? "responding" : "not responding"}`
   );
   console.log(`  HTTPS: ${config.useHttps ? "yes" : "no"}`);
-  console.log(`  TLDs: ${config.lanMode ? ".local" : formatTldList(config.tlds)}`);
+  console.log(`  TLDs: ${formatTldList(config.tlds)}`);
   console.log(`  LAN mode: ${config.lanMode ? "yes" : "no"}`);
   if (config.lanIpExplicit && config.lanIp) {
     console.log(`  LAN IP: ${config.lanIp}`);
   }
   console.log(`  Wildcard: ${config.useWildcard ? "yes" : "no"}`);
   console.log(`  Unprivileged: ${config.unprivileged ? "yes" : "no"}`);
+  console.log(`  Bind all interfaces: ${config.bindAll ? "yes" : "no"}`);
+  if (config.useHttps) {
+    console.log(
+      `  HTTP redirect port: ${config.httpRedirectPort === null ? "disabled" : config.httpRedirectPort}`
+    );
+  }
   console.log(`  State directory: ${config.stateDir}`);
   if (status.details) {
     console.log(`  Service entry: ${status.details}`);
@@ -1618,9 +1693,12 @@ ${colors.bold("Install options:")}
   --https                          Enable HTTPS
   --lan                            Enable LAN mode
   --ip <address>                   Pin a specific LAN IP
-  --tld <tld>                      Use a custom TLD outside LAN mode, repeatable
+  --tld <tld>                      Use a custom TLD (repeatable; served alongside .local in LAN mode)
   --wildcard                       Allow subdomain fallback
-  --unprivileged                   Bind the wildcard address, loopback peers only, no elevation
+  --unprivileged                   Bind without sudo; uses loopback when permitted, else wildcard with loopback-only peers
+  --bind-all                       Listen on all interfaces (0.0.0.0 and ::) and accept non-loopback peers
+  --no-http-redirect               Disable the companion HTTP-to-HTTPS redirect listener
+  --redirect-port <number>         Port for the companion HTTP-to-HTTPS redirect listener (default: 80)
   --cert <path>                    Use a custom TLS certificate
   --key <path>                     Use a custom TLS private key
   --state-dir <path>               Use a custom service state directory
