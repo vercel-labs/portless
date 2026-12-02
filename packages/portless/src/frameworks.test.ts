@@ -1284,6 +1284,39 @@ describe("prepareCommandForPort package scripts", () => {
       "127.0.0.1",
     ]);
   });
+
+  it("does not add a second separator when npm run already has one", () => {
+    writeScripts({ dev: "vite dev" });
+    expect(scriptArgs(["npm", "run", "--", "dev"])).toEqual([
+      "npm",
+      "run",
+      "--",
+      "dev",
+      "--port",
+      "4567",
+      "--strictPort",
+      "--host",
+      "127.0.0.1",
+    ]);
+  });
+
+  it.each([
+    [["npm", "run", "dev", "--", "--", "data"]],
+    [["bun", "run", "dev", "--", "--", "data"]],
+  ])("injects before a child separator for %j", (command) => {
+    writeScripts({ dev: "vite dev" });
+    expect(scriptArgs(command)).toEqual([
+      ...command.slice(0, 3),
+      "--",
+      "--port",
+      "4567",
+      "--strictPort",
+      "--host",
+      "127.0.0.1",
+      "--",
+      "data",
+    ]);
+  });
 });
 
 describe("wrangler default flags (#643)", () => {
@@ -1423,6 +1456,46 @@ describe("wrangler default flags (#643)", () => {
       injected: [],
     });
   });
+
+  it("uses --cwd to locate the config", () => {
+    const worker = path.join(configDir, "worker");
+    fs.mkdirSync(worker);
+    fs.writeFileSync(path.join(worker, "wrangler.toml"), "[dev]\ninspector_port = 9231\n");
+    expect(wranglerArgs(["wrangler", "dev", "--cwd", "./worker"])).toEqual([
+      "wrangler",
+      "dev",
+      "--cwd",
+      "./worker",
+      ...flagsWithoutInspector,
+    ]);
+  });
+
+  it.each([
+    ["wrangler.toml", "[dev]\n# inspector_port = 9231\n"],
+    ["wrangler.jsonc", '{\n  // "inspector_port": 9231\n  "dev": {}\n}\n'],
+    ["wrangler.toml", '[vars]\ninspector_port = "9231"\n'],
+  ])("ignores an inspector_port outside the active dev section in %s", (name, content) => {
+    fs.writeFileSync(path.join(configDir, name), content);
+    expect(wranglerArgs(["wrangler", "dev"])).toEqual([
+      "wrangler",
+      "dev",
+      ...flagsWithoutInspector,
+      "--inspector-port",
+      "0",
+    ]);
+  });
+
+  it.each([["[dev]\ninspector_port = 9231\n"], ["[env.staging.dev]\ninspector_port = 9231\n"]])(
+    "respects inspector_port in a structured dev section %j",
+    (content) => {
+      fs.writeFileSync(path.join(configDir, "wrangler.toml"), content);
+      expect(wranglerArgs(["wrangler", "dev"])).toEqual([
+        "wrangler",
+        "dev",
+        ...flagsWithoutInspector,
+      ]);
+    }
+  );
 });
 
 describe("vinext host flags (#284/#515)", () => {
@@ -1741,6 +1814,15 @@ describe("bun runner and command runtime (#64/#238/#588)", () => {
     );
     expect(bindHostFor({ framework: null, runtime: "default", lanMode: true })).toBe("127.0.0.1");
   });
+
+  it.each([["bun"], ["yarn"]])("prefers a local vite script over the %s binary", (runner) => {
+    writeScripts({ vite: "node server.cjs" });
+    const command = [runner, "vite", "dev"];
+    expect(prepare(command, { port: 4567, packageDir: pkgDir })).toEqual({
+      args: command,
+      injected: [],
+    });
+  });
 });
 
 describe("scriptUsesPortless (#332)", () => {
@@ -1791,6 +1873,45 @@ describe("scriptUsesPortless (#332)", () => {
   it("returns false for missing scripts", () => {
     writeScripts({ dev: "portless" });
     expect(scriptUsesPortless("dev:missing", pkgDir)).toBe(false);
+  });
+
+  it.each([["bun portless"], ["bun --bun portless"]])(
+    "detects the shorthand Bun launch %s",
+    (script) => {
+      writeScripts({ dev: script });
+      expect(scriptUsesPortless("dev", pkgDir)).toBe(true);
+    }
+  );
+
+  it.each([["bun"], ["pnpm"]])("follows shorthand %s script delegation", (runner) => {
+    writeScripts({ dev: `${runner} dev:proxy`, "dev:proxy": "portless" });
+    expect(scriptUsesPortless("dev", pkgDir)).toBe(true);
+  });
+
+  it.each([
+    ["npx portless list && node server.cjs"],
+    ["portless list && turbo run dev --filter web"],
+    ["portless get api && next dev"],
+    ["portless env"],
+    ["portless proxy start && next dev"],
+    ["portless --version"],
+  ])("ignores a non-launch portless command in %s", (script) => {
+    writeScripts({ dev: script });
+    expect(scriptUsesPortless("dev", pkgDir)).toBe(false);
+  });
+
+  it.each([
+    ["portless --name list next dev"],
+    ["portless run next dev"],
+    ["portless --script start"],
+  ])("detects the launch form %s", (script) => {
+    writeScripts({ dev: script });
+    expect(scriptUsesPortless("dev", pkgDir)).toBe(true);
+  });
+
+  it("ignores a here-doc body", () => {
+    writeScripts({ dev: "cat <<EOF\nportless\nEOF\nturbo run dev --filter web" });
+    expect(scriptUsesPortless("dev", pkgDir)).toBe(false);
   });
 });
 
@@ -2049,6 +2170,13 @@ describe("resolveTurboRootForwarding", () => {
   it("returns none when the script is missing", () => {
     writePackage({});
     expect(resolveTurboRootForwarding("dev", pkgDir)).toEqual({ kind: "none" });
+  });
+
+  it("follows shorthand pnpm script delegation to Turbo", () => {
+    expect(resolve("pnpm dev:turbo", { "dev:turbo": "turbo run dev" })).toEqual({
+      kind: "forward",
+      separators: 1,
+    });
   });
 
   it.runIf(process.platform === "win32")("recognizes a turbo.cmd shim", () => {

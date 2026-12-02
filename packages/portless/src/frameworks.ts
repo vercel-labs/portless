@@ -689,7 +689,6 @@ type Wrapped = RunnerOptionSpec & {
 
 type WrapperSpec = Wrapped & {
   subcommands?: Record<string, Wrapped>;
-  bare?: false;
   parsesTrailingFlags?: true;
 };
 
@@ -740,6 +739,7 @@ const COMMAND_WRAPPERS = {
     },
   },
   pnpm: {
+    script: "maybe",
     valueFlags: PNPM_VALUE_FLAGS,
     booleanFlags: PNPM_BOOLEAN_FLAGS,
     attachedShortValues: true,
@@ -767,7 +767,7 @@ const COMMAND_WRAPPERS = {
     },
   },
   bun: {
-    bare: false,
+    script: "maybe",
     valueFlags: BUN_VALUE_FLAGS,
     booleanFlags: BUN_BOOLEAN_FLAGS,
     attachedShortValues: true,
@@ -950,6 +950,18 @@ function parseFrameworkInvocation(
       return null;
     }
     frameworkIndex = options.prefix.index;
+    const mayRunScript =
+      (options.subcommand === undefined && (first === "bun" || first === "yarn")) ||
+      (first === "bun" && options.subcommand === "run");
+    const target = commandArgs[frameworkIndex];
+    if (
+      target !== undefined &&
+      mayRunScript &&
+      !options.prefix.separator &&
+      resolveScript(target, packageDir)
+    ) {
+      return null;
+    }
     needsSeparator = Boolean(runner.separatorRequired) && !options.prefix.separator;
   }
 
@@ -1038,10 +1050,6 @@ function unwrapCommand(tokens: string[], packageDir: string): Unwrapped | null {
         script: wrapped.script ? "opaque" : undefined,
       };
     }
-    if (options.subcommand === undefined && spec.bare === false) {
-      return { command, consumed, packageSpec, script };
-    }
-
     const targetsOtherPackage: boolean =
       inOtherDir || prefix.targetsOtherPackage || options.targetsTrailingPackage;
     const resolvedDir = prefix.cwd ? path.resolve(currentDir, prefix.cwd) : currentDir;
@@ -1138,32 +1146,108 @@ function findWranglerConfig(cwd: string): string | undefined {
   }
 }
 
+type WranglerConfig = {
+  dev?: { inspector_port?: unknown };
+  env?: Record<string, Pick<WranglerConfig, "dev">>;
+};
+
+function jsonSetsInspectorPort(content: string): boolean {
+  const withoutComments = content.replace(
+    /"(?:\\[\s\S]|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g,
+    (token) => (token.startsWith('"') ? token : " ")
+  );
+  const json = withoutComments.replace(/"(?:\\[\s\S]|[^"\\])*"|,(?=\s*[}\]])/g, (token) =>
+    token === "," ? "" : token
+  );
+  try {
+    const config = JSON.parse(json) as WranglerConfig | null;
+    return (
+      config?.dev?.inspector_port !== undefined ||
+      Object.values(config?.env ?? {}).some((env) => env?.dev?.inspector_port !== undefined)
+    );
+  } catch {
+    return /(?:^|[\s{,"'.])inspector_port["']?\s*[:=]/m.test(withoutComments);
+  }
+}
+
+const TOML_KEY_PART = String.raw`(?:[\w-]+|"(?:\\.|[^"\\])*"|'[^']*')`;
+const TOML_KEY_PATH = String.raw`${TOML_KEY_PART}(?:\s*\.\s*${TOML_KEY_PART})*`;
+const TOML_SECTION = new RegExp(String.raw`^\[\s*(${TOML_KEY_PATH})\s*\]$`);
+const TOML_ASSIGNMENT = new RegExp(String.raw`^(${TOML_KEY_PATH})\s*=`);
+
+function tomlKeyParts(key: string): string[] {
+  return Array.from(key.matchAll(new RegExp(TOML_KEY_PART, "g")), ([part]) =>
+    part.startsWith('"') || part.startsWith("'") ? part.slice(1, -1) : part
+  );
+}
+
+function tomlSetsInspectorPort(content: string): boolean {
+  const source = content.replace(
+    /"""(?:\\[\s\S]|(?!""")[^\\])*(?:"""|$)|'{3}(?:(?!'{3})[\s\S])*(?:'{3}|$)|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*/g,
+    (token) =>
+      token.startsWith("#") ? "" : token.includes("\n") ? token.replace(/[^\r\n]+/g, "?") : token
+  );
+  let section: string[] | null = [];
+  for (const raw of source.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith("[")) {
+      const header = TOML_SECTION.exec(line)?.[1];
+      section = header === undefined ? null : tomlKeyParts(header);
+      continue;
+    }
+    if (!section) continue;
+    const assignment = TOML_ASSIGNMENT.exec(line)?.[1];
+    if (!assignment) continue;
+    const key = tomlKeyParts(assignment);
+    if (section.length > 0 && key.length !== 1) continue;
+    const parts = [...section, ...key];
+    if (parts.pop() !== "inspector_port") continue;
+    if (
+      (parts.length === 1 && parts[0] === "dev") ||
+      (parts.length === 3 && parts[0] === "env" && parts[2] === "dev")
+    )
+      return true;
+  }
+  return false;
+}
+
 function wranglerConfigSetsInspectorPort(frameworkArgs: readonly string[], cwd: string): boolean {
   let explicitConfig = false;
   let configPath: string | undefined;
+  let wranglerCwd: string | undefined;
   for (let i = 0; i < frameworkArgs.length; i++) {
     const token = frameworkArgs[i];
     const option = optionName(token);
-    if (option !== "-c" && option !== "--config") continue;
-    explicitConfig = true;
-    configPath = optionInlineValue(token);
+    if (option !== "-c" && option !== "--config" && option !== "--cwd") continue;
+    let value = optionInlineValue(token);
     if (
-      configPath === undefined &&
+      value === undefined &&
       frameworkArgs[i + 1] !== undefined &&
       !frameworkArgs[i + 1].startsWith("-")
     ) {
-      configPath = frameworkArgs[++i];
+      value = frameworkArgs[++i];
+    }
+    if (option === "--cwd") {
+      wranglerCwd = value;
+    } else {
+      explicitConfig = true;
+      configPath = value;
     }
   }
 
+  const effectiveCwd = wranglerCwd ? path.resolve(cwd, wranglerCwd) : cwd;
   const config = explicitConfig
     ? configPath
-      ? path.resolve(cwd, configPath)
+      ? path.resolve(effectiveCwd, configPath)
       : undefined
-    : findWranglerConfig(cwd);
+    : findWranglerConfig(effectiveCwd);
   if (!config) return false;
   try {
-    return /(?:^|[\s{,"'.])inspector_port["']?\s*[:=]/m.test(fs.readFileSync(config, "utf8"));
+    const content = fs.readFileSync(config, "utf8");
+    const ext = path.extname(config).toLowerCase();
+    return ext === ".json" || ext === ".jsonc"
+      ? jsonSetsInspectorPort(content)
+      : tomlSetsInspectorPort(content);
   } catch {
     return false;
   }
@@ -1174,7 +1258,13 @@ function isLanEnvEnabled(): boolean {
   return value === "1" || value === "true";
 }
 
-type PackageScriptInvocation = { scriptName: string; scriptIndex: number; rawScript: string[] };
+type PackageScriptInvocation = {
+  scriptName: string;
+  scriptIndex: number;
+  rawScript: string[];
+  hasSeparator: boolean;
+  consumes?: Wrapped["consumes"];
+};
 
 function resolvePackageScriptInvocation(
   args: readonly string[],
@@ -1193,7 +1283,15 @@ function resolvePackageScriptInvocation(
   const scriptName = args[prefix.index];
   if (scriptName === undefined || (!prefix.separator && scriptName.startsWith("-"))) return null;
   const rawScript = resolveScript(scriptName, packageDir);
-  return rawScript ? { scriptName, scriptIndex: prefix.index, rawScript } : null;
+  return rawScript
+    ? {
+        scriptName,
+        scriptIndex: prefix.index,
+        rawScript,
+        hasSeparator: prefix.separator,
+        consumes: options.wrapped.consumes,
+      }
+    : null;
 }
 
 function isSafeToInjectIntoScript(
@@ -1287,19 +1385,33 @@ export function prepareCommandForPort(
   if (script) {
     const { scriptName, scriptIndex, rawScript } = script;
     if (!isSafeToInjectIntoScript(scriptName, rawScript, packageDir)) return { args, injected: [] };
-    const userExtras = args.slice(scriptIndex + 1).filter((arg) => arg !== "--");
-    const originalExtras = argv
-      .slice(scriptIndex + 1)
-      .filter((_, i) => args[scriptIndex + 1 + i] !== "--");
-    const invocation = parseFrameworkInvocation([...rawScript, ...userExtras], packageDir, [
+    const runner = commandBasename(args[0]);
+    const afterScriptStart = scriptIndex + 1;
+    const consumesSeparator =
+      script.consumes === "always" ||
+      (script.consumes === "unless separated" && !script.hasSeparator);
+    const firstSeparator = args.indexOf("--", afterScriptStart);
+    const runnerSeparator =
+      consumesSeparator && (runner === "npm" || firstSeparator === afterScriptStart)
+        ? firstSeparator
+        : -1;
+    const childOptionEnd = args.indexOf(
+      "--",
+      runnerSeparator === -1 ? afterScriptStart : runnerSeparator + 1
+    );
+    const insertionIndex = childOptionEnd === -1 ? args.length : childOptionEnd;
+    const childOptions = (tokens: readonly string[]) =>
+      tokens
+        .slice(afterScriptStart, insertionIndex)
+        .filter((_, i) => afterScriptStart + i !== runnerSeparator);
+    const invocation = parseFrameworkInvocation([...rawScript, ...childOptions(args)], packageDir, [
       ...rawScript,
-      ...originalExtras,
+      ...childOptions(argv),
     ]);
     const flags = buildFrameworkFlags(invocation, flagOptions);
-    const needsSeparator =
-      commandBasename(args[0]) === "npm" && args.indexOf("--", scriptIndex + 1) === -1;
+    const needsSeparator = runner === "npm" && !script.hasSeparator && runnerSeparator === -1;
     const injected = needsSeparator && flags.length > 0 ? ["--", ...flags] : flags;
-    args.push(...injected);
+    args.splice(insertionIndex, 0, ...injected);
     return { args, injected };
   }
 
@@ -1354,10 +1466,65 @@ export function resolveFrameworkBasename(
 
 type ScriptSegment = { args: string[]; terminated: boolean };
 
+type HereDocument = { delimiter: string; stripTabs: boolean };
+
+function readHereDocument(command: string, start: number): (HereDocument & { end: number }) | null {
+  const stripTabs = command[start] === "-";
+  let end = start + Number(stripTabs);
+  while (command[end] === " " || command[end] === "\t") end++;
+  const first = end;
+  if (command[first] === "#") return null;
+
+  let delimiter = "";
+  let quote: "'" | '"' | undefined;
+  for (; end < command.length; end++) {
+    const ch = command[end];
+    if (ch === "\n" || ch === "\r") break;
+    if (ch === quote) {
+      quote = undefined;
+    } else if (ch === "\\" && quote !== "'" && end + 1 < command.length) {
+      const next = command[end + 1];
+      if (next === "\r" || next === "\n") return null;
+      if (!quote || '$`"\\'.includes(next)) {
+        delimiter += next;
+        end++;
+      } else {
+        delimiter += ch;
+      }
+    } else if (!quote && (ch === "'" || ch === '"')) {
+      quote = ch;
+    } else if (!quote && /[\s;&|<>()]/.test(ch)) {
+      break;
+    } else {
+      delimiter += ch;
+    }
+  }
+  return end === first || quote ? null : { delimiter, stripTabs, end };
+}
+
+function skipHereDocuments(
+  command: string,
+  start: number,
+  documents: readonly HereDocument[]
+): number {
+  let cursor = start;
+  for (const { delimiter, stripTabs } of documents) {
+    while (cursor < command.length) {
+      const newline = command.indexOf("\n", cursor);
+      const end = newline === -1 ? command.length : newline;
+      const line = command.slice(cursor, end).replace(/\r$/, "");
+      cursor = newline === -1 ? command.length : newline + 1;
+      if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
+    }
+  }
+  return cursor;
+}
+
 function* scanScript(command: string): Generator<ScriptSegment> {
   let args: string[] = [];
   let token = "";
   let atWordStart = true;
+  const documents: HereDocument[] = [];
   let quote: "'" | '"' | undefined;
 
   for (let i = 0; i < command.length; i++) {
@@ -1383,6 +1550,18 @@ function* scanScript(command: string): Generator<ScriptSegment> {
       continue;
     }
 
+    if (ch === "<" && command[i - 1] !== "<" && command[i + 1] === "<" && command[i + 2] !== "<") {
+      const document = readHereDocument(command, i + 2);
+      if (document) {
+        if (!atWordStart && !/^\d+$/.test(token)) args.push(token);
+        token = "";
+        atWordStart = true;
+        documents.push(document);
+        i = document.end - 1;
+        continue;
+      }
+    }
+
     const comment = ch === "#" && atWordStart;
     const fdDuplication =
       ch === "&" && command[i - 1] === ">" && /[0-9-]/.test(command[i + 1] ?? "");
@@ -1397,6 +1576,10 @@ function* scanScript(command: string): Generator<ScriptSegment> {
         args = [];
         if (comment) {
           while (i + 1 < command.length && command[i + 1] !== "\r" && command[i + 1] !== "\n") i++;
+        } else if ((ch === "\n" || ch === "\r") && documents.length > 0) {
+          const newlineEnd = ch === "\r" && command[i + 1] === "\n" ? i + 2 : i + 1;
+          i = skipHereDocuments(command, newlineEnd, documents) - 1;
+          documents.length = 0;
         }
       }
     } else {
@@ -1433,6 +1616,58 @@ function resolveScriptDelegation(
     : { kind: "script", name };
 }
 
+const PORTLESS_NON_LAUNCH_COMMANDS = new Set([
+  "proxy",
+  "list",
+  "get",
+  "env",
+  "alias",
+  "compose",
+  "doctor",
+  "trust",
+  "clean",
+  "prune",
+  "hosts",
+  "service",
+  "completion",
+  "mcp",
+]);
+
+const PORTLESS_VALUE_FLAGS = new Set([
+  "--name",
+  "--script",
+  "--ip",
+  "--port-var",
+  "--host-var",
+  "--app-port",
+  "--tailscale-port",
+  "--ngrok-url",
+  "--netbird-password",
+  "--netbird-pin",
+  "--netbird-groups",
+]);
+
+function launchesPortless(args: readonly string[]): boolean {
+  let explicitName = false;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--") return true;
+    if (!token.startsWith("-")) return explicitName || !PORTLESS_NON_LAUNCH_COMMANDS.has(token);
+    const option = optionName(token);
+    if (option === "--help" || option === "-h" || option === "--version" || option === "-v")
+      return false;
+    if (option === "--name") explicitName = true;
+    if (
+      PORTLESS_VALUE_FLAGS.has(option) &&
+      token === option &&
+      args[i + 1] !== undefined &&
+      !args[i + 1].startsWith("-")
+    )
+      i++;
+  }
+  return true;
+}
+
 function walkPortlessScript(scriptName: string, packageDir: string, chain: string[]): boolean {
   const raw = resolveScriptRaw(scriptName, packageDir);
   if (!raw) return false;
@@ -1449,10 +1684,10 @@ function walkPortlessScript(scriptName: string, packageDir: string, chain: strin
     ) {
       const token = unwrapped.command[0];
       const name = commandBasename(token);
-      if (
+      const isPortless =
         name === "portless" ||
-        (unwrapped.packageSpec && !token.startsWith("@") && /^portless@[^/]+$/.test(name))
-      ) {
+        (unwrapped.packageSpec && !token.startsWith("@") && /^portless@[^/]+$/.test(name));
+      if (isPortless && launchesPortless(unwrapped.command.slice(1))) {
         return true;
       }
     }

@@ -6583,6 +6583,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       packageName?: string;
       prefixEnv?: string;
       worktree?: Record<string, unknown>;
+      env?: Record<string, string>;
     }): Promise<{
       status: number | null;
       proxyPort: number;
@@ -6672,6 +6673,7 @@ describe("CLI", { timeout: 15_000 }, () => {
             PORTLESS_TEST_CAPTURE_FILE: capturePath,
             PORTLESS_HTTPS: "0",
             ...(options.prefixEnv === undefined ? {} : { PORTLESS_PREFIX: options.prefixEnv }),
+            ...options.env,
           },
         });
 
@@ -6797,6 +6799,18 @@ describe("CLI", { timeout: 15_000 }, () => {
 
       expect(status).toBe(0);
       expect(capture.args).toEqual(["--bun", "next", "dev"]);
+      expect(capture.env.HOST).toBeUndefined();
+    });
+
+    it("unsets an inherited HOST for a Bun native run", async () => {
+      const { status, capture } = await captureScriptDelegation({
+        pm: "bun",
+        script: "next dev",
+        cliArgs: ["run", "bun", "--bun", "next", "dev"],
+        env: { HOST: "127.0.0.1" },
+      });
+
+      expect(status).toBe(0);
       expect(capture.env.HOST).toBeUndefined();
     });
 

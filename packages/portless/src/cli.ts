@@ -2305,6 +2305,7 @@ async function runApp(
   }
 
   const childBaseEnv: NodeJS.ProcessEnv = { ...process.env };
+  if (hostBind === undefined) delete childBaseEnv[envVarNaming.hostVar];
   for (const key of [
     "PORTLESS_TAILSCALE",
     "PORTLESS_TAILSCALE_PORT",
@@ -5541,6 +5542,7 @@ async function spawnProxiedApp(
       lanMode: effectiveLan,
     });
     spawnArgs = prepared.args;
+    if (hostBind === undefined) delete pkgEnv[app.envVarNaming.hostVar];
 
     const built = childEnv(
       { port: appPort, host: hostBind, url, tlds, lan: lanMode },
@@ -5966,6 +5968,7 @@ async function runWithTurbo(
             : undefined,
       }
     ).env;
+    if (hostBind === undefined) manifest[app.pkg.dir][app.envVarNaming.hostVar] = null;
   }
 
   const sharedEnv = childEnv({ lan: lanMode }, { peers, caPath }).env;
