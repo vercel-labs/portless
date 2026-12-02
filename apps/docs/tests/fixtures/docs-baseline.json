@@ -8,8 +8,8 @@
       "title": "portless | Named .localhost URLs for Development",
       "markdownTitle": "Getting Started",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "ed06e9d5262dd3e210adc6c62967b6a3cd6dd7806dcd1cb70c8d16280524f74f",
-      "markdownBodySha256": "ed06e9d5262dd3e210adc6c62967b6a3cd6dd7806dcd1cb70c8d16280524f74f",
+      "mdxSha256": "7f1af31c87e7c8d5a9f41171d6ff99cb7941980d0275969f42e327c2a9ebc193",
+      "markdownBodySha256": "7f1af31c87e7c8d5a9f41171d6ff99cb7941980d0275969f42e327c2a9ebc193",
       "ssr": [
         "Portless replaces port numbers with stable, named .localhost URLs for local development.",
         "npm install -g portless",
@@ -124,8 +124,8 @@
       "title": "Configuration | portless",
       "markdownTitle": "Configuration",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "d97c77b25b740e5b2b0031fe5ee4440d03983c05758bc700cc8ea94d36a5df6a",
-      "markdownBodySha256": "d97c77b25b740e5b2b0031fe5ee4440d03983c05758bc700cc8ea94d36a5df6a",
+      "mdxSha256": "28c2dce11f1e1d76b2ca734a083fdd6405ce48b9f6eaf0fb49e80484015e768f",
+      "markdownBodySha256": "28c2dce11f1e1d76b2ca734a083fdd6405ce48b9f6eaf0fb49e80484015e768f",
       "ssr": [
         "Bare portless works out of the box.",
         "PORTLESS_SYNC_HOSTS",
