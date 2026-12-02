@@ -1078,6 +1078,7 @@ function trustCALinux(
   if (!wasPending) handle.writeAtomicFile(CA_TRUST_REFRESH_PENDING, "1\n");
   try {
     fs.writeFileSync(dest, caCertPem, { mode: 0o644 });
+    fs.chmodSync(dest, 0o644);
   } catch (error: unknown) {
     if (!wasPending) handle.removeFile(CA_TRUST_REFRESH_PENDING);
     throw error;

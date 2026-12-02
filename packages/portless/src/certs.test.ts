@@ -1215,6 +1215,29 @@ describe("Linux CA trust", () => {
     }
   );
 
+  it.skipIf(process.platform !== "linux")(
+    "installs portless-ca.crt with mode 0644 even under umask 077",
+    () => {
+      ensureCerts(tmpDir);
+      const { certDir, bundlePath, config } = createTrustConfig();
+      const installedCA = path.join(certDir, "portless-ca.crt");
+      const previousUmask = process.umask(0o077);
+      try {
+        const result = ensureTrust(tmpDir, {
+          linux: {
+            activeConfig: config,
+            envPath: "",
+            runUpdate: () => fs.copyFileSync(installedCA, bundlePath),
+          },
+        });
+        expect(result.state).toBe("installed");
+        expect(fs.statSync(installedCA).mode & 0o777).toBe(0o644);
+      } finally {
+        process.umask(previousUmask);
+      }
+    }
+  );
+
   it.skipIf(process.platform !== "linux").each([
     { kind: "symlinked", reason: "Refusing symlinked file" },
     { kind: "world-writable", reason: "Refusing file writable by others" },
