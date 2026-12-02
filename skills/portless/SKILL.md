@@ -392,7 +392,7 @@ The service uses portless defaults unless install options or `PORTLESS_*` enviro
 
 The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. `portless service status` reports the installed port, HTTPS mode, TLDs, LAN mode, wildcard mode, and state directory. macOS installs a root-owned service so port 443 can bind at boot. Windows installs a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
 
-On Linux with Node under your home directory (nvm, fnm, volta, or mise), `portless service install` writes a systemd user service at `~/.config/systemd/user/portless.service` (or `$XDG_CONFIG_HOME/systemd/user/portless.service` when set), avoiding SELinux denials on home-directory executables. It runs as you, finds `node` at startup with `/usr/bin/env node` from your captured `PATH` (install-time Node directory as fallback), and starts at login; run `loginctl enable-linger <user>` to start at boot. Port 443 needs unprivileged port access (`net.ipv4.ip_unprivileged_port_start`) or `--port` 1024 or higher, and units retry at most 5 starts per 60 seconds. System Node on Linux, macOS LaunchDaemons, and Windows tasks keep the install-time root or SYSTEM service and Node path; re-run `portless service install` if that path changes.
+On Linux with Node under your home directory (nvm, fnm, volta, or mise), `portless service install` writes a systemd user service at `~/.config/systemd/user/portless.service` (or `$XDG_CONFIG_HOME/systemd/user/portless.service` when set), avoiding SELinux denials on home-directory executables. It runs as you, finds `node` at startup with `/usr/bin/env node` from your captured `PATH` (install-time Node directory as fallback), and starts at login; run `loginctl enable-linger <username>` to start at boot. Port 443 needs unprivileged port access (`net.ipv4.ip_unprivileged_port_start`) or `--port` 1024 or higher, and units retry at most 5 starts per 60 seconds. System Node on Linux, macOS LaunchDaemons, and Windows tasks keep the install-time root or SYSTEM service and Node path; re-run `portless service install` if that path changes.
 
 ## CLI Reference
 
@@ -566,8 +566,16 @@ Portless auto-injects the right `--port` flag and, when needed, a matching `--ho
 
 For other frameworks that don't read `PORT`, pass the port manually:
 
-- **Webpack Dev Server**: use `--port $PORT`
+- **Webpack Dev Server**: use `--port $PORT` in the `package.json` script that portless runs (`"dev": "webpack serve --port $PORT"`, then `portless run pnpm dev`)
 - **Custom servers**: read `process.env.PORT` and listen on it
+
+`$PORT` (or the variable chosen by `--port-var`) has to expand after portless assigns it. When `$PORT` appears on the `portless` command line, including in a `package.json` script such as `"storybook": "portless run storybook dev -p $PORT"`, the shell that reads the line expands it before portless starts. The app then gets the outer `PORT` value, which is usually empty. On macOS and Linux, single-quote the command and run it through a shell, so the inner shell expands `$PORT` after portless sets it:
+
+```bash
+portless run sh -c 'storybook dev -p $PORT'
+```
+
+Portless finds a supported framework from the first word of the command, looking past package runners such as `npx` and `pnpm exec`. It does not look inside `sh -c`, so a wrapped command gets no injected flags, even when the program inside is supported. `portless run sh -c 'wrangler dev'` leaves Wrangler on its default port, and the route returns 502. Leave supported frameworks unwrapped, or pass their flags inside the wrapped command: `portless run sh -c 'wrangler dev --port $PORT --ip $HOST'`.
 
 ### Permission errors
 
