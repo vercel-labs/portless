@@ -986,6 +986,24 @@ describe("inspectProxy", () => {
     });
   });
 
+  it.skipIf(process.platform === "win32")(
+    "does not trust a recycled pid whose start time changed",
+    async () => {
+      const port = await listen(portlessHandler);
+      const state = new ProxyState(tmpDir);
+      state.publishListener(process.pid, port, "1999-01-01 00:00:00");
+
+      const inspection = await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } });
+
+      expect(inspection).toMatchObject({
+        running: true,
+        pid: null,
+        port,
+        occupantIsPortless: true,
+      });
+    }
+  );
+
   it("does not attribute an unowned proxy to the user state dir", async (ctx) => {
     if ((await ambientProxyPort()) !== null) return ctx.skip();
 

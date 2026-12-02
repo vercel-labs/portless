@@ -446,6 +446,23 @@ describe("ProxyState", () => {
     fs.writeFileSync(path.join(dir, REDIRECT_PORT_FILE), "99999");
     expect(state.readHttpRedirectPort()).toBe(DEFAULT_HTTP_REDIRECT_PORT);
   });
+
+  it("records an unavailable redirect listener as disabled", () => {
+    fs.writeFileSync(path.join(dir, PORT_FILE), "443");
+
+    state.setHttpRedirectPort(true, null);
+    expect(fs.readFileSync(path.join(dir, REDIRECT_PORT_FILE), "utf-8")).toBe("0");
+    expect(state.readHttpRedirectPort(true, 443)).toBeNull();
+
+    state.setHttpRedirectPort(true, 8080);
+    expect(state.readHttpRedirectPort(true, 443)).toBe(8080);
+
+    state.setHttpRedirectPort(false, 8080);
+    expect(fs.existsSync(path.join(dir, REDIRECT_PORT_FILE))).toBe(false);
+
+    state.setHttpRedirectPort(true, DEFAULT_HTTP_REDIRECT_PORT);
+    expect(fs.existsSync(path.join(dir, REDIRECT_PORT_FILE))).toBe(false);
+  });
 });
 
 describe("TLD helpers", () => {

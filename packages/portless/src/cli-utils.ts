@@ -790,13 +790,21 @@ export async function inspectProxy(options?: {
     recoverCrashedState: defaultSettings.port !== null,
   });
   const intendedPort = options?.port ?? intendedMode.port;
-  const livePidOf = (settings: ProxySettings): number | null =>
-    settings.pid !== null && isProcessAlive(settings.pid) ? settings.pid : null;
+  const livePidOf = (settings: ProxySettings, port: number): number | null => {
+    if (settings.pid === null || !isProcessAlive(settings.pid)) return null;
+    if (settings.startTime !== null) {
+      const liveStart = getProcessStartTime(settings.pid);
+      if (liveStart !== null && liveStart !== settings.startTime) return null;
+    }
+    const holders = findPidsOnPort(port);
+    if (holders.length > 0 && !holders.includes(settings.pid)) return null;
+    return settings.pid;
+  };
 
   if (env.PORTLESS_STATE_DIR) {
     const checkPort = options?.port ?? defaultSettings.port ?? intendedPort;
     if (await isProxyRunning(checkPort)) {
-      const pid = livePidOf(defaultSettings);
+      const pid = livePidOf(defaultSettings, checkPort);
       return {
         running: true,
         pid,
@@ -804,7 +812,7 @@ export async function inspectProxy(options?: {
         settings: defaultSettings,
         stateDir: env.PORTLESS_STATE_DIR,
         intendedPort,
-        occupantPid: pid ?? findPidOnPort(checkPort),
+        occupantPid: findPidOnPort(checkPort) ?? pid,
         occupantIsPortless: true,
       };
     }
@@ -814,7 +822,7 @@ export async function inspectProxy(options?: {
       defaultSettings.port !== intendedPort &&
       (await isProxyRunning(intendedPort))
     ) {
-      const pid = livePidOf(defaultSettings);
+      const pid = livePidOf(defaultSettings, intendedPort);
       return {
         running: true,
         pid,
@@ -822,7 +830,7 @@ export async function inspectProxy(options?: {
         settings: defaultSettings,
         stateDir: env.PORTLESS_STATE_DIR,
         intendedPort,
-        occupantPid: pid ?? findPidOnPort(intendedPort),
+        occupantPid: findPidOnPort(intendedPort) ?? pid,
         occupantIsPortless: true,
       };
     }
@@ -850,7 +858,7 @@ export async function inspectProxy(options?: {
       defaultSettings.port === probePort ||
       (occupantPid !== null && defaultSettings.pid === occupantPid)
     ) {
-      const pid = livePidOf(defaultSettings);
+      const pid = livePidOf(defaultSettings, probePort);
       return {
         running: true,
         pid,
@@ -867,7 +875,7 @@ export async function inspectProxy(options?: {
       (legacySettings.port === probePort ||
         (occupantPid !== null && legacySettings.pid === occupantPid))
     ) {
-      const pid = livePidOf(legacySettings);
+      const pid = livePidOf(legacySettings, probePort);
       return {
         running: true,
         pid,
@@ -921,7 +929,7 @@ export async function inspectProxy(options?: {
   }
 
   if (defaultSettings.port !== null && (await isProxyRunning(defaultSettings.port))) {
-    const pid = livePidOf(defaultSettings);
+    const pid = livePidOf(defaultSettings, defaultSettings.port);
     return {
       running: true,
       pid,
@@ -929,7 +937,7 @@ export async function inspectProxy(options?: {
       settings: defaultSettings,
       stateDir: USER_STATE_DIR,
       intendedPort,
-      occupantPid: pid ?? findPidOnPort(defaultSettings.port),
+      occupantPid: findPidOnPort(defaultSettings.port) ?? pid,
       occupantIsPortless: true,
     };
   }
@@ -939,7 +947,7 @@ export async function inspectProxy(options?: {
     legacySettings.port !== null &&
     (await isProxyRunning(legacySettings.port))
   ) {
-    const pid = livePidOf(legacySettings);
+    const pid = livePidOf(legacySettings, legacySettings.port);
     return {
       running: true,
       pid,
@@ -947,7 +955,7 @@ export async function inspectProxy(options?: {
       settings: legacySettings,
       stateDir: LEGACY_SYSTEM_STATE_DIR,
       intendedPort,
-      occupantPid: pid ?? findPidOnPort(legacySettings.port),
+      occupantPid: findPidOnPort(legacySettings.port) ?? pid,
       occupantIsPortless: true,
     };
   }

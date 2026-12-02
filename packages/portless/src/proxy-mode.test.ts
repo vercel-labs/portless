@@ -378,6 +378,29 @@ describe("resolveProxyMode", () => {
     ).toBeNull();
   });
 
+  it("does not reuse a null redirect port from a crashed proxy on another port", () => {
+    const crashedHttp = persisted({ tls: false, port: DEFAULT_HTTP_PORT, httpRedirectPort: null });
+    expect(
+      resolveProxyMode({ tls: true }, crashedHttp, { recoverCrashedState: true }).httpRedirectPort
+    ).toBe(DEFAULT_HTTP_REDIRECT_PORT);
+
+    const crashedHttpsOn80 = persisted({
+      tls: true,
+      port: DEFAULT_HTTP_PORT,
+      httpRedirectPort: null,
+    });
+    expect(
+      resolveProxyMode({ port: DEFAULT_HTTPS_PORT }, crashedHttpsOn80, {
+        recoverCrashedState: true,
+      }).httpRedirectPort
+    ).toBe(DEFAULT_HTTP_REDIRECT_PORT);
+
+    const crashedNoRedirect = persisted({ tls: true, port: 1355, httpRedirectPort: null });
+    expect(
+      resolveProxyMode({}, crashedNoRedirect, { recoverCrashedState: true }).httpRedirectPort
+    ).toBeNull();
+  });
+
   it("carries the wildcard fallback flag through", () => {
     expect(resolveProxyMode({}, persisted()).useWildcard).toBe(false);
     expect(resolveProxyMode({ useWildcard: true }, persisted()).useWildcard).toBe(true);

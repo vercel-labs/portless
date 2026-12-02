@@ -242,17 +242,24 @@ export class ProxyState {
     this.setLanIp(settings.lanIp);
     setMarker(this.dir, UNPRIVILEGED_FILE, settings.unprivileged);
     setMarker(this.dir, BIND_ALL_FILE, settings.bindAll ?? false);
-    if (!settings.tls) {
+    this.setHttpRedirectPort(
+      settings.tls,
+      settings.httpRedirectPort === undefined
+        ? DEFAULT_HTTP_REDIRECT_PORT
+        : settings.httpRedirectPort
+    );
+  }
+
+  /** Record the HTTP port that redirects to HTTPS, or 0 when redirecting is off. */
+  setHttpRedirectPort(tls: boolean, port: number | null): void {
+    if (!tls) {
       removeEntry(this.dir, REDIRECT_PORT_FILE);
-    } else if (settings.httpRedirectPort === null) {
+    } else if (port === null) {
       writeEntry(this.dir, REDIRECT_PORT_FILE, "0");
-    } else if (
-      settings.httpRedirectPort === undefined ||
-      settings.httpRedirectPort === DEFAULT_HTTP_REDIRECT_PORT
-    ) {
+    } else if (port === DEFAULT_HTTP_REDIRECT_PORT) {
       removeEntry(this.dir, REDIRECT_PORT_FILE);
     } else {
-      writeEntry(this.dir, REDIRECT_PORT_FILE, String(settings.httpRedirectPort));
+      writeEntry(this.dir, REDIRECT_PORT_FILE, String(port));
     }
   }
 

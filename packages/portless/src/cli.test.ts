@@ -21,6 +21,7 @@ import {
   writeHostsSyncToken,
 } from "./hosts-sync-auth.js";
 import { COMMAND_NAMES } from "./commands.js";
+import { DEFAULT_HTTP_REDIRECT_PORT } from "./proxy-state.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "../dist/cli.js");
@@ -6645,6 +6646,103 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(json.httpRedirectPort).toBeNull();
       } finally {
         run(["proxy", "stop"], { env: proxyEnv() });
+      }
+    }, 30_000);
+
+    it("records the redirect as disabled when every redirect listener fails", async () => {
+      const redirectPort = await getFreePort();
+      const occupied: http.Server[] = [];
+      const occupy = (host: string): Promise<http.Server | null> =>
+        new Promise<http.Server | null>((resolve) => {
+          const server = http.createServer((_req, res) => res.end("occupied"));
+          server.once("error", () => resolve(null));
+          server.listen(redirectPort, host, () => resolve(server));
+        });
+      const ipv4 = await occupy("127.0.0.1");
+      const ipv6 = await occupy("::1");
+      if (ipv4) occupied.push(ipv4);
+      if (ipv6) occupied.push(ipv6);
+      const env = tlsEnv();
+      try {
+        const start = run(
+          ["proxy", "start", "--https", "--skip-trust", "--redirect-port", String(redirectPort)],
+          { env }
+        );
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        let reported: number | null | undefined;
+        for (let attempt = 0; attempt < 40; attempt++) {
+          reported = JSON.parse(
+            run(["proxy", "status", "--json"], { env }).stdout
+          ).httpRedirectPort;
+          if (reported === null) break;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        expect(reported).toBeNull();
+      } finally {
+        run(["proxy", "stop"], { env: proxyEnv() });
+        for (const server of occupied) {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+      }
+    }, 30_000);
+
+    it("ignores an inherited redirect port when the flag asks for the default", async () => {
+      const envRedirectPort = await getFreePort();
+      const env = { ...tlsEnv(), PORTLESS_REDIRECT_PORT: String(envRedirectPort) };
+      try {
+        const start = run(
+          [
+            "proxy",
+            "start",
+            "--https",
+            "--skip-trust",
+            "--redirect-port",
+            String(DEFAULT_HTTP_REDIRECT_PORT),
+          ],
+          { env }
+        );
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        const json = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+        expect([null, DEFAULT_HTTP_REDIRECT_PORT]).toContain(json.httpRedirectPort);
+        const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
+        expect(log).not.toContain(`:${envRedirectPort}`);
+      } finally {
+        run(["proxy", "stop"], { env: proxyEnv() });
+      }
+    }, 30_000);
+  });
+
+  describe("proxy crash recovery", () => {
+    let tmpDir: string;
+
+    beforeEach(() => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-proxy-recovery-"));
+    });
+
+    afterEach(() => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("starts a bare proxy on the crashed port that status reports", async () => {
+      const savedPort = await getFreePort();
+      const env = { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" };
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(savedPort));
+      try {
+        const before = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+        expect(before).toMatchObject({ running: false, intendedPort: savedPort });
+
+        const start = run(["proxy", "start"], { env });
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(savedPort, "X-Portless", "1");
+
+        const after = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+        expect(after).toMatchObject({ running: true, port: savedPort, intendedPort: savedPort });
+      } finally {
+        run(["proxy", "stop", "-p", String(savedPort)], { env });
       }
     }, 30_000);
   });

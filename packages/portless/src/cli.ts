@@ -1098,6 +1098,10 @@ async function startProxyServer(options: {
     });
   }
 
+  let statePublished = false;
+  let pendingRedirectListeners = 0;
+  let activeRedirectListeners = 0;
+
   if (isTls && mode.httpRedirectPort !== null) {
     const redirectPort = mode.httpRedirectPort;
     let redirectBindTargets = bindTargets;
@@ -1111,11 +1115,23 @@ async function startProxyServer(options: {
       redirectBindTargets = getProxyBindTargets(redirectCanLoopback ? "loopback" : "wildcard");
       redirectLoopbackGuard = !redirectCanLoopback;
     }
+    pendingRedirectListeners = redirectBindTargets.length;
     for (const bindTarget of redirectBindTargets) {
       const redirectServer = createHttpRedirectServer(proxyPort, redirectLoopbackGuard);
       redirectServers.add(redirectServer);
+      let settled = false;
+      const settle = (): boolean => {
+        if (settled) return false;
+        settled = true;
+        pendingRedirectListeners -= 1;
+        return true;
+      };
       redirectServer.on("error", (err: NodeJS.ErrnoException) => {
         redirectServers.delete(redirectServer);
+        settle();
+        if (pendingRedirectListeners === 0 && activeRedirectListeners === 0 && statePublished) {
+          state.setHttpRedirectPort(true, null);
+        }
         if (
           redirectPort !== DEFAULT_HTTP_REDIRECT_PORT &&
           !isUnavailableIpv6Bind(err, bindTarget.host)
@@ -1128,6 +1144,8 @@ async function startProxyServer(options: {
         }
       });
       listenOnProxyInterface(redirectServer, redirectPort, bindTarget, () => {
+        if (settle()) activeRedirectListeners += 1;
+        if (statePublished) state.setHttpRedirectPort(true, redirectPort);
         console.log(
           colors.green(
             `HTTP-to-HTTPS redirect listening on ${formatBindEndpoint(bindTarget.host, redirectPort)}`
@@ -1143,6 +1161,12 @@ async function startProxyServer(options: {
     }
     // Save PID and port once the server is actually listening
     state.publishListener(process.pid, proxyPort, getProcessStartTime(process.pid));
+    const redirectUnavailable =
+      isTls &&
+      mode.httpRedirectPort !== null &&
+      pendingRedirectListeners === 0 &&
+      activeRedirectListeners === 0;
+    statePublished = true;
     state.publish({
       tls: isTls,
       customCert,
@@ -1150,7 +1174,7 @@ async function startProxyServer(options: {
       bindAll: mode.bindAll,
       lanIp: activeLanIp,
       tlds,
-      httpRedirectPort: mode.httpRedirectPort,
+      httpRedirectPort: redirectUnavailable ? null : mode.httpRedirectPort,
     });
     console.log(
       colors.green(
@@ -4807,7 +4831,9 @@ async function handleProxy(args: string[]): Promise<void> {
   const persisted = new ProxyState(stateDir).read();
   const effectiveRequest =
     !hasExplicitPort && inspection.running ? { ...request, port: inspection.port } : request;
-  const desiredMode = resolveProxyMode(effectiveRequest, persisted);
+  const desiredMode = resolveProxyMode(effectiveRequest, persisted, {
+    recoverCrashedState: !hasExplicitPort && !inspection.running && persisted.port !== null,
+  });
   let lanIp: string | null = desiredMode.lanIpExplicit ? desiredMode.lanIp : null;
 
   const savedPort = persisted.port;
@@ -4987,10 +5013,21 @@ async function handleProxy(args: string[]): Promise<void> {
       colors.yellow(`Port ${desiredMode.port} requires elevated privileges. Requesting sudo...`)
     );
     if (fs.existsSync(store.dir)) store.ensureDir();
-    const result = spawnSync("sudo", ["env", ...collectPortlessEnvArgs(), ...elevatedArgs], {
-      stdio: "inherit",
-      timeout: SUDO_SPAWN_TIMEOUT_MS,
-    });
+    const result = spawnSync(
+      "sudo",
+      [
+        "env",
+        ...collectPortlessEnvArgs(
+          process.env,
+          new Set(["PORTLESS_HTTP_REDIRECT", "PORTLESS_REDIRECT_PORT"])
+        ),
+        ...elevatedArgs,
+      ],
+      {
+        stdio: "inherit",
+        timeout: SUDO_SPAWN_TIMEOUT_MS,
+      }
+    );
 
     if (result.status === 0) {
       if (!isForeground) {
@@ -5175,10 +5212,13 @@ async function handleProxy(args: string[]): Promise<void> {
       }).args,
     ];
 
+    const daemonEnv = { ...process.env };
+    delete daemonEnv.PORTLESS_HTTP_REDIRECT;
+    delete daemonEnv.PORTLESS_REDIRECT_PORT;
     const child = spawn(process.execPath, daemonArgs, {
       detached: true,
       stdio: ["ignore", logFd, logFd],
-      env: process.env,
+      env: daemonEnv,
       windowsHide: true,
     });
     child.unref();

@@ -276,7 +276,11 @@ export function resolveProxyMode(
     httpRedirectPort = request.httpRedirect === port ? null : request.httpRedirect;
   } else if (request.httpRedirect === "default") {
     httpRedirectPort = port === DEFAULT_HTTP_REDIRECT_PORT ? null : DEFAULT_HTTP_REDIRECT_PORT;
-  } else if (recoverCrashedState) {
+  } else if (
+    recoverCrashedState &&
+    persisted.tls &&
+    persisted.port !== DEFAULT_HTTP_REDIRECT_PORT
+  ) {
     httpRedirectPort = persisted.httpRedirectPort === port ? null : persisted.httpRedirectPort;
   } else {
     httpRedirectPort = port === DEFAULT_HTTP_REDIRECT_PORT ? null : DEFAULT_HTTP_REDIRECT_PORT;
