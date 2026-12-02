@@ -10,7 +10,9 @@ import {
   formatViteAllowedHosts,
   isReservedEnvVarName,
   isValidEnvVarName,
+  readInstalledViteVersion,
   resolveEnvVarNaming,
+  supportsMultipleViteAllowedHosts,
   type EnvVarNaming,
   type EnvVarOverrides,
   type PeerApp,
@@ -160,6 +162,7 @@ import {
   isLanEnvEnabled,
   isProxyRunning,
   isWindows,
+  deleteEnvVar,
   killTree,
   listenOnProxyInterface,
   prompt,
@@ -1901,17 +1904,6 @@ function createRunReporter(options: { quiet: boolean }): RunReporter {
   };
 }
 
-function deleteEnvVar(env: NodeJS.ProcessEnv, name: string): void {
-  if (isWindows) {
-    const normalized = name.toLowerCase();
-    for (const key of Object.keys(env)) {
-      if (key.toLowerCase() === normalized) delete env[key];
-    }
-    return;
-  }
-  delete env[name];
-}
-
 async function runApp(
   initialStore: RouteStore,
   proxyPort: number,
@@ -2323,10 +2315,14 @@ async function runApp(
   for (const run of tunnelRuns) {
     if (run.proc && !run.handled) shareEnv[run.request.spec.urlEnv] = run.proc.url;
   }
-  const viteShareUrl =
-    tailscaleUrl ??
-    tunnelRuns.find((run) => run.request.spec.preservesHostHeader && run.proc && !run.handled)?.proc
-      ?.url;
+  const viteShareUrls: string[] = [];
+  if (tailscaleUrl) viteShareUrls.push(tailscaleUrl);
+  for (const run of tunnelRuns) {
+    if (run.request.spec.preservesHostHeader && run.proc && !run.handled) {
+      viteShareUrls.push(run.proc.url);
+    }
+  }
+  const viteMultiHost = supportsMultipleViteAllowedHosts(readInstalledViteVersion(process.cwd()));
   const caPath = tls ? path.join(stateDir, "ca.pem") : undefined;
   const built = childEnv(
     {
@@ -2338,7 +2334,13 @@ async function runApp(
       lan: lanMode,
       shareEnv,
     },
-    { naming: envVarNaming, shareUrl: viteShareUrl, caPath }
+    {
+      naming: envVarNaming,
+      shareUrls: viteShareUrls,
+      viteMultiHost,
+      onWarning: (message) => console.warn(colors.yellow(`Warning: ${message}`)),
+      caPath,
+    }
   );
   reporter.status(chalk.gray(`Running: ${built.display} ${prepared.args.join(" ")}\n`));
 

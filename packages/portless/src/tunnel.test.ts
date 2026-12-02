@@ -28,7 +28,6 @@ const ngrok = getProcessTunnel("ngrok");
 const cloudflare = getProcessTunnel("cloudflare");
 const netbird = getProcessTunnel("netbird");
 const localtunnel = getProcessTunnel("localtunnel");
-const datum = getProcessTunnel("datum");
 
 class MockChild extends EventEmitter {
   pid: number;
@@ -49,7 +48,7 @@ class MockChild extends EventEmitter {
 
 interface SpawnedTunnel {
   args: string[];
-  env?: Record<string, string>;
+  env?: Record<string, string | undefined>;
 }
 
 function createSpawner(child: MockChild, spawned: SpawnedTunnel[] = []): TunnelSpawner {
@@ -66,7 +65,6 @@ describe("process tunnel registry", () => {
       "cloudflare",
       "netbird",
       "localtunnel",
-      "datum",
     ]);
   });
 
@@ -76,7 +74,6 @@ describe("process tunnel registry", () => {
       ["--cloudflare", "PORTLESS_CLOUDFLARE", "PORTLESS_CLOUDFLARE_URL"],
       ["--netbird", "PORTLESS_NETBIRD", "PORTLESS_NETBIRD_URL"],
       ["--localtunnel", "PORTLESS_LOCALTUNNEL", "PORTLESS_LOCALTUNNEL_URL"],
-      ["--datum", "PORTLESS_DATUM", "PORTLESS_DATUM_URL"],
     ]);
   });
 
@@ -88,7 +85,6 @@ describe("process tunnel registry", () => {
       }
     }
     expect(PROCESS_TUNNEL_FLAG_SPEC["--localtunnel"]).toBe("boolean");
-    expect(PROCESS_TUNNEL_FLAG_SPEC["--datum"]).toBe("boolean");
   });
 
   it("looks a backend up by id and rejects an unknown one", () => {
@@ -97,9 +93,14 @@ describe("process tunnel registry", () => {
   });
 
   it("names the tunnel binaries as a sentence", () => {
-    expect(formatProcessTunnelBinaries()).toBe(
-      "ngrok, cloudflared, netbird, lt, and datum-connect"
-    );
+    expect(formatProcessTunnelBinaries()).toBe("ngrok, cloudflared, netbird, and lt");
+  });
+
+  it("marks backends that preserve the public Host header", () => {
+    expect(ngrok.preservesHostHeader).toBeFalsy();
+    expect(cloudflare.preservesHostHeader).toBeFalsy();
+    expect(netbird.preservesHostHeader).toBe(true);
+    expect(localtunnel.preservesHostHeader).toBe(true);
   });
 });
 
@@ -119,8 +120,6 @@ describe("PROCESS_TUNNEL_ENV_VARS", () => {
         "PORTLESS_NETBIRD_GROUPS",
         "PORTLESS_LOCALTUNNEL",
         "PORTLESS_LOCALTUNNEL_URL",
-        "PORTLESS_DATUM",
-        "PORTLESS_DATUM_URL",
       ])
     );
     for (const tunnel of PROCESS_TUNNELS) {
@@ -139,7 +138,6 @@ describe("PROCESS_TUNNEL_ENV_VARS", () => {
         "PORTLESS_CLOUDFLARE_URL",
         "PORTLESS_NETBIRD_URL",
         "PORTLESS_LOCALTUNNEL_URL",
-        "PORTLESS_DATUM_URL",
       ])
     );
     expect(PROCESS_TUNNEL_OUTPUT_ENV_VARS).not.toContain("PORTLESS_NGROK");
@@ -672,7 +670,8 @@ describe("localtunnel", () => {
     child.stdout.write("your url is: https://demo.loca.lt/\n");
 
     await expect(promise).resolves.toMatchObject({ url: "https://demo.loca.lt", pid: 24680 });
-    expect(spawned).toEqual([{ args: ["--port", "4123"] }]);
+    expect(spawned[0].args).toEqual(["--port", "4123"]);
+    expect(spawned[0].env?.HOST).toBeUndefined();
   });
 
   it("waits for the printed line to end before extracting the public URL", async () => {
@@ -715,121 +714,26 @@ describe("localtunnel", () => {
       "Failed to start localtunnel tunnel: lt: connection refused (exit 1)"
     );
   });
-});
 
-describe("datum", () => {
-  it("checks the datum-connect CLI version", () => {
-    const calls: string[][] = [];
-    const runner: TunnelCommandRunner = (args) => {
-      calls.push(args);
-      return { status: 0, stdout: "0.1.0", stderr: "" };
-    };
-
-    expect(() => ensureTunnelAvailable(datum, runner)).not.toThrow();
-    expect(calls).toEqual([["--version"]]);
-  });
-
-  it("throws an install hint when the datum-connect CLI is missing", () => {
-    const error = Object.assign(new Error("spawn datum-connect ENOENT"), { code: "ENOENT" });
-    const runner: TunnelCommandRunner = () => ({ status: null, stdout: "", stderr: "", error });
-
-    expect(() => ensureTunnelAvailable(datum, runner)).toThrow("Datum CLI not found");
-    expect(formatTunnelHint(datum, "Datum CLI not found")).toEqual([
-      "Install datum-connect: https://github.com/datum-cloud/app",
-    ]);
-  });
-
-  it("builds the listen command for the local port", () => {
-    expect(datum.buildArgs(4123, {})).toEqual(["tunnel", "listen", "--endpoint", "127.0.0.1:4123"]);
-  });
-
-  it("extracts the public URL once the tunnel is ready", () => {
-    expect(
-      datum.extractUrl("Tunnel ready after 8 sec: https://feast-large-ytc91.datumproxy.net")
-    ).toBe("https://feast-large-ytc91.datumproxy.net");
-    expect(datum.extractUrl("Tunnel ready after 2 sec: https://myapp.tunnels.datum.net")).toBe(
-      "https://myapp.tunnels.datum.net"
-    );
-    expect(datum.extractUrl("Tunnel ready after 3 sec: https://app.example.com")).toBe(
-      "https://app.example.com"
-    );
-  });
-
-  it("extracts the public URL from connectivity verification before the local app answers", () => {
-    expect(
-      datum.extractUrl(
-        [
-          "Verifying connectivity...",
-          "  ... origin not reachable (0s) [http://127.0.0.1:4123]: connection refused",
-          "  ... proxy not responding (0s) [https://feast-large-ytc91.datumproxy.net]: HTTP 503",
-        ].join("\n")
-      )
-    ).toBe("https://feast-large-ytc91.datumproxy.net");
-  });
-
-  it("ignores unrelated bracketed URLs and the loopback origin", () => {
-    expect(
-      datum.extractUrl(
-        [
-          "Verifying connectivity...",
-          "[https://not-ready.datumproxy.net]",
-          "  ... origin not reachable (0s) [http://127.0.0.1:4123]: connection refused",
-        ].join("\n")
-      )
-    ).toBeNull();
-  });
-
-  it("marks backends that preserve the public Host header", () => {
-    expect(ngrok.preservesHostHeader).toBeFalsy();
-    expect(cloudflare.preservesHostHeader).toBeFalsy();
-    expect(netbird.preservesHostHeader).toBe(true);
-    expect(localtunnel.preservesHostHeader).toBe(true);
-    expect(datum.preservesHostHeader).toBe(true);
-  });
-
-  it("accepts a bare public URL line", () => {
-    expect(datum.extractUrl("https://feast-large-ytc91.datumproxy.net\n")).toBe(
-      "https://feast-large-ytc91.datumproxy.net"
-    );
-    expect(datum.extractUrl("https://myapp.tunnels.datum.net\n")).toBe(
-      "https://myapp.tunnels.datum.net"
-    );
-  });
-
-  it("explains how to authenticate when datum rejects the session", () => {
-    for (const message of [
-      "datum is not logged in",
-      "the request was not authenticated",
-      "run datum-connect auth login first",
-      "unauthorized",
+  it("strips the variables that make lt read its own settings from the shell", () => {
+    const env: Record<string, string | undefined> = localtunnel.buildEnv?.({}) ?? {};
+    for (const key of [
+      "HOST",
+      "LOCAL_HOST",
+      "SUBDOMAIN",
+      "LOCAL_HTTPS",
+      "OPEN",
+      "PRINT_REQUESTS",
     ]) {
-      expect(formatTunnelHint(datum, message)).toEqual([
-        "Authenticate Datum:",
-        "  datum-connect auth login",
-      ]);
+      expect(env).toHaveProperty(key);
+      expect(env[key]).toBeUndefined();
     }
+    expect(Object.values(env).every((value) => value === undefined)).toBe(true);
   });
 
-  it("spawns datum-connect and resolves with the public URL", async () => {
-    const child = new MockChild(13579);
-    const spawned: SpawnedTunnel[] = [];
-    const promise = startTunnel(datum, 4123, {
-      spawner: createSpawner(child, spawned),
-      timeoutMs: 1000,
-    });
-
-    child.stdout.write("Tunnel ready after 8 sec: https://feast-large-ytc91.datumproxy.net\n");
-
-    await expect(promise).resolves.toMatchObject({
-      url: "https://feast-large-ytc91.datumproxy.net",
-      pid: 13579,
-    });
-    expect(spawned).toEqual([{ args: ["tunnel", "listen", "--endpoint", "127.0.0.1:4123"] }]);
-  });
-
-  it("joins a URL split across stdout chunks while stderr keeps printing", async () => {
-    const child = new MockChild(13579);
-    const promise = startTunnel(datum, 4123, {
+  it("keeps stitching a split stdout URL while stderr prints", async () => {
+    const child = new MockChild(24680);
+    const promise = startTunnel(localtunnel, 4123, {
       spawner: createSpawner(child),
       timeoutMs: 1000,
     });
@@ -843,33 +747,15 @@ describe("datum", () => {
       }
     );
 
-    child.stdout.write("Tunnel ready after 8 sec: https://feast-large-ytc91.datum");
-    child.stderr.write("Setting up...\n");
+    child.stdout.write("your url is: https://demo.loca");
+    child.stderr.write("starting localtunnel\n");
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(settled).toBe(false);
 
-    child.stdout.write("proxy.net\n");
-    await expect(promise).resolves.toMatchObject({
-      url: "https://feast-large-ytc91.datumproxy.net",
-      pid: 13579,
-    });
+    child.stdout.write(".lt\n");
+    await expect(promise).resolves.toMatchObject({ url: "https://demo.loca.lt", pid: 24680 });
     await tracked;
     expect(settled).toBe(true);
-  });
-
-  it("throws when datum-connect exits before printing a URL", async () => {
-    const child = new MockChild(13579);
-    const promise = startTunnel(datum, 4123, {
-      spawner: createSpawner(child),
-      timeoutMs: 1000,
-    });
-
-    child.stderr.write("error: not logged in\n");
-    child.emit("exit", 1, null);
-
-    await expect(promise).rejects.toThrow(
-      "Failed to start Datum tunnel: error: not logged in (exit 1)"
-    );
   });
 });
 

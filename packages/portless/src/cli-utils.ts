@@ -1983,6 +1983,20 @@ export function collectPortlessEnvArgs(
 }
 
 /**
+ * Remove an environment variable, matching names case-insensitively on Windows.
+ */
+export function deleteEnvVar(env: NodeJS.ProcessEnv, name: string): void {
+  if (isWindows) {
+    const normalized = name.toLowerCase();
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === normalized) delete env[key];
+    }
+    return;
+  }
+  delete env[name];
+}
+
+/**
  * Prompt the user for input via readline. Returns empty string if stdin closes.
  */
 export function prompt(question: string): Promise<string> {

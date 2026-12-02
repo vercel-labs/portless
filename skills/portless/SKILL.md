@@ -266,8 +266,6 @@ Portless stores its state (routes, PID file, port file) in `~/.portless`. When t
 | `PORTLESS_CLOUDFLARE`        | Set to `1` to share apps publicly via Cloudflare (same as `--cloudflare`)              |
 | `PORTLESS_LOCALTUNNEL`       | Set to `1` to share apps publicly via localtunnel (same as `--localtunnel`)            |
 | `PORTLESS_LOCALTUNNEL_URL`   | localtunnel URL passed to the child process                                            |
-| `PORTLESS_DATUM`             | Set to `1` to share apps publicly via Datum (same as `--datum`)                        |
-| `PORTLESS_DATUM_URL`         | Datum URL passed to the child process                                                  |
 | `PORTLESS_STATE_DIR`         | Override the state directory                                                           |
 | `PORTLESS=0`                 | Bypass the proxy, run the command directly                                             |
 
@@ -356,7 +354,7 @@ Use `--tailscale-service[=<name>]` to expose a Tailscale Service at `https://<se
 
 Set `PORTLESS_TAILSCALE=1` to share every app by default. `portless list` shows both local and tailnet URLs. Portless removes Tailscale shares when the app exits. If removal fails on exit or during `portless prune`, it keeps the stale route so prune can retry. If Tailscale share removal fails during `portless clean`, it keeps `routes.json` so `portless prune` or a later `portless clean` can retry.
 
-With Vite and Tailscale, Funnel, NetBird, localtunnel, or Datum, the active share hostname fills `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` (for example `devbox.example.ts.net`), so the shared URL loads. Vite treats the variable as one host before 8.1, so the share hostname takes the slot while `localhost` stays allowed and custom TLDs are not added. ngrok and Cloudflare rewrite the upstream `Host` header to the local app hostname, so the local TLD allowlist already covers them.
+Portless sets `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` for the Host-preserving share backends: Tailscale, Funnel, NetBird, and localtunnel. With one share active on `.localhost`, the variable holds that share hostname (for example `devbox.example.ts.net`), which works with Vite 7, 8.0, and 8.1 and later. With multiple Host-preserving shares active, portless joins their hostnames with commas for Vite 8.1 and later (and includes custom non-localhost TLDs when Vite 8.1 or later is detected). If it detects an installed Vite older than 8.1 with multiple Host-preserving shares active, it keeps the first share hostname and prints a warning. ngrok and Cloudflare rewrite the upstream `Host` header to the local app hostname, so the local TLD allowlist already covers them.
 
 ### ngrok sharing
 
@@ -398,16 +396,6 @@ portless myapp --localtunnel next dev
 ```
 
 `--localtunnel` runs `lt --port <port>` from the `lt` CLI, and no account is needed. Set `PORTLESS_LOCALTUNNEL=1` to enable it by default. The app gets `PORTLESS_LOCALTUNNEL_URL`, `portless list` shows a `localtunnel:` line, and the tunnel stops when the app exits. It combines with other sharing flags such as `--ngrok`, `--cloudflare`, `--netbird`, `--tailscale`, and `--funnel`. Requires the `lt` CLI on PATH, installed with `npm install -g localtunnel` (https://github.com/localtunnel/localtunnel).
-
-### Datum sharing
-
-```bash
-portless myapp --datum next dev
-# -> https://myapp.localhost (local)
-# -> https://feast-large-ytc91.datumproxy.net (public internet)
-```
-
-`--datum` runs `datum-connect tunnel listen --endpoint 127.0.0.1:<port>`. Set `PORTLESS_DATUM=1` to enable it by default. The app gets `PORTLESS_DATUM_URL`, `portless list` shows a `datum:` line, and the tunnel stops when the app exits. It combines with other sharing flags. Requires the `datum-connect` CLI on PATH (https://github.com/datum-cloud/app), authenticated with `datum-connect auth login`.
 
 ## OS startup service
 
@@ -498,7 +486,6 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 | `portless <name> --netbird <cmd>`                 | Share the app via NetBird                                                           |
 | `portless <name> --cloudflare <cmd>`              | Share the app publicly via a Cloudflare quick tunnel                                |
 | `portless <name> --localtunnel <cmd>`             | Share the app publicly via localtunnel                                              |
-| `portless <name> --datum <cmd>`                   | Share the app publicly via Datum                                                    |
 | `portless <name> --force <cmd>`                   | Kill the existing process and take over its route                                   |
 | `portless --name <name> <cmd>`                    | Force `<name>` as app name (bypasses subcommand dispatch)                           |
 | `portless <name> -- <cmd> [args...]`              | Stop flag parsing; everything after `--` is passed to child                         |
@@ -510,7 +497,7 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 
 `--port-var` and `--host-var` also work in zero-arg and multi-app mode. They win over `PORTLESS_PORT_VAR`, `PORTLESS_HOST_VAR`, and the config fields `portVar` and `hostVar`.
 
-`portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. Prune and clean stop recorded ngrok, cloudflared, NetBird, localtunnel, and Datum tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
+`portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. Prune and clean stop recorded ngrok, cloudflared, NetBird, and localtunnel tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
 
 App ports referenced by stale Tailscale Serve or Funnel records stay reserved, even after the dev server stops. Automatic assignment skips them, and fixed-port registration refuses them even with `--force`. Run `portless prune` to clean up stale shares before reusing their ports.
 
@@ -717,4 +704,3 @@ Requires the ngrok CLI to be installed (https://ngrok.com/download) and on PATH.
 - `ngrok` CLI (optional, for `--ngrok`)
 - `cloudflared` CLI (optional, for `--cloudflare`)
 - `lt` CLI (optional, for `--localtunnel`)
-- `datum-connect` CLI (optional, for `--datum`)

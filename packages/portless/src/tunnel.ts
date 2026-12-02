@@ -1,7 +1,12 @@
 import { spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { guardWindowsOrphans, killWindowsTree, resolveWindowsSpawn } from "./cli-utils.js";
+import {
+  deleteEnvVar,
+  guardWindowsOrphans,
+  killWindowsTree,
+  resolveWindowsSpawn,
+} from "./cli-utils.js";
 
 const START_TIMEOUT_MS = 30_000;
 const COMMAND_TIMEOUT_MS = 10_000;
@@ -16,7 +21,10 @@ export interface TunnelChildProcess {
   on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
 }
 
-export type TunnelSpawner = (args: string[], env?: Record<string, string>) => TunnelChildProcess;
+export type TunnelSpawner = (
+  args: string[],
+  extraEnv?: Record<string, string | undefined>
+) => TunnelChildProcess;
 
 export interface TunnelCommandResult {
   status: number | null;
@@ -34,13 +42,7 @@ export interface StartedTunnel {
 }
 
 /** Process tunnel backends, each with a `--<id>` flag and a `PORTLESS_<ID>` env var. */
-export const PROCESS_TUNNEL_IDS = [
-  "ngrok",
-  "cloudflare",
-  "netbird",
-  "localtunnel",
-  "datum",
-] as const;
+export const PROCESS_TUNNEL_IDS = ["ngrok", "cloudflare", "netbird", "localtunnel"] as const;
 
 export type ProcessTunnelId = (typeof PROCESS_TUNNEL_IDS)[number];
 
@@ -98,7 +100,9 @@ export interface ProcessTunnelSpec {
   readonly validateReady?: (result: TunnelCommandResult) => void;
   readonly prepare?: (options: TunnelStartOptions) => void;
   readonly buildArgs: (localPort: number, options: TunnelStartOptions) => string[];
-  readonly buildEnv?: (options: TunnelStartOptions) => Record<string, string> | undefined;
+  readonly buildEnv?: (
+    options: TunnelStartOptions
+  ) => Record<string, string | undefined> | undefined;
   readonly extractUrl: (output: string) => string | null;
   readonly formatOutputError: (output: string) => Error;
   readonly notFound: string;
@@ -124,11 +128,20 @@ function defineProcessTunnel(definition: ProcessTunnelDefinition): ProcessTunnel
 function defaultSpawner(
   binary: string,
   args: string[],
-  extraEnv?: Record<string, string>
+  extraEnv?: Record<string, string | undefined>
 ): TunnelChildProcess {
   const spawnedAt = Date.now();
-  const mergedEnv =
-    extraEnv && Object.keys(extraEnv).length > 0 ? { ...process.env, ...extraEnv } : undefined;
+  let mergedEnv: NodeJS.ProcessEnv | undefined;
+  if (extraEnv && Object.keys(extraEnv).length > 0) {
+    mergedEnv = { ...process.env };
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (value === undefined) {
+        deleteEnvVar(mergedEnv, key);
+      } else {
+        mergedEnv[key] = value;
+      }
+    }
+  }
   const launch = resolveWindowsSpawn(binary, args, mergedEnv ?? process.env);
   const child = spawn(launch.command, launch.args, {
     stdio: ["ignore", "pipe", "pipe"],
@@ -477,21 +490,6 @@ function extractLocaltunnelUrl(output: string): string | null {
   return match ? parsePublicHttpUrl(match[1]) : null;
 }
 
-const DATUM_TUNNEL_READY_PATTERN = /tunnel ready[^:\n]*:\s*(https?:\/\/[^\s"'<>]+)/i;
-const DATUM_PROXY_PROBE_PATTERN =
-  /\bproxy (?:not )?responding\b[^\n]*\[(https?:\/\/[^\s\]"'<>]+)\]/i;
-const DATUM_URL_LINE_PATTERN =
-  /^\s*(?:(?:public\s+)?url:\s*)?(https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:datumproxy\.net|tunnels\.datum\.net)(?:\/\S*)?)\s*$/im;
-
-function extractDatumUrl(output: string): string | null {
-  const ready = output.match(DATUM_TUNNEL_READY_PATTERN);
-  if (ready) return parsePublicHttpUrl(ready[1]);
-  const probe = output.match(DATUM_PROXY_PROBE_PATTERN);
-  if (probe) return parsePublicHttpUrl(probe[1]);
-  const line = output.match(DATUM_URL_LINE_PATTERN);
-  return line ? parsePublicHttpUrl(line[1]) : null;
-}
-
 const ngrokUrlFlag: ProcessTunnelExtraFlag = {
   flag: "--ngrok-url",
   arg: "<url>",
@@ -646,6 +644,19 @@ const netbird = defineProcessTunnel({
   },
 });
 
+const LOCALTUNNEL_BLOCKED_ENV_VARS = [
+  "HOST",
+  "LOCAL_HOST",
+  "SUBDOMAIN",
+  "LOCAL_HTTPS",
+  "LOCAL_CERT",
+  "LOCAL_KEY",
+  "LOCAL_CA",
+  "ALLOW_INVALID_CERT",
+  "OPEN",
+  "PRINT_REQUESTS",
+] as const;
+
 const localtunnel = defineProcessTunnel({
   id: "localtunnel",
   label: "localtunnel",
@@ -657,6 +668,7 @@ const localtunnel = defineProcessTunnel({
   preservesHostHeader: true,
   versionArgs: ["--version"],
   buildArgs: (localPort) => ["--port", String(localPort)],
+  buildEnv: () => Object.fromEntries(LOCALTUNNEL_BLOCKED_ENV_VARS.map((key) => [key, undefined])),
   extractUrl: extractLocaltunnelUrl,
   formatOutputError: (output) => {
     const details = normalizeSpace(output);
@@ -667,35 +679,7 @@ const localtunnel = defineProcessTunnel({
   notFound:
     "localtunnel CLI not found. Install localtunnel with `npm install -g localtunnel` (https://github.com/localtunnel/localtunnel) and ensure `lt` is on PATH.",
   timeout:
-    "Timed out waiting for localtunnel to print a public URL. Check your network connection and try again.",
-});
-
-const datum = defineProcessTunnel({
-  id: "datum",
-  label: "Datum",
-  binary: "datum-connect",
-  via: "Datum",
-  install: "https://github.com/datum-cloud/app",
-  help: "Share the app publicly via Datum",
-  runHelp: "Share the app publicly via Datum (requires datum-connect)",
-  preservesHostHeader: true,
-  versionArgs: ["--version"],
-  buildArgs: (localPort) => ["tunnel", "listen", "--endpoint", `127.0.0.1:${localPort}`],
-  extractUrl: extractDatumUrl,
-  formatOutputError: (output) => {
-    const details = normalizeSpace(output);
-    return new Error(
-      `Failed to start Datum tunnel: ${details || "datum-connect exited before printing a public URL"}`
-    );
-  },
-  notFound:
-    "Datum CLI not found. Install datum-connect (https://github.com/datum-cloud/app) and ensure `datum-connect` is on PATH.",
-  timeout:
-    "Timed out waiting for Datum to print a public URL. Check that datum-connect is authenticated and can connect.",
-  formatHint: (message) =>
-    /not logged in|not authenticated|auth login|unauthorized/i.test(message)
-      ? ["Authenticate Datum:", "  datum-connect auth login"]
-      : null,
+    "Timed out waiting for localtunnel to print a public URL. Check your network access to localtunnel.me or rate limits and try again.",
 });
 
 export const PROCESS_TUNNELS: readonly ProcessTunnelSpec[] = [
@@ -703,7 +687,6 @@ export const PROCESS_TUNNELS: readonly ProcessTunnelSpec[] = [
   cloudflare,
   netbird,
   localtunnel,
-  datum,
 ];
 
 export function getProcessTunnel(id: ProcessTunnelId): ProcessTunnelSpec {

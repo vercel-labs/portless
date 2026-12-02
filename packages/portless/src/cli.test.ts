@@ -594,7 +594,6 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(stdout).toContain("--ngrok");
       expect(stdout).toContain("--cloudflare");
       expect(stdout).toContain("--localtunnel");
-      expect(stdout).toContain("--datum");
       expect(stdout).toContain("portless clean");
     });
 
@@ -7227,7 +7226,6 @@ describe("CLI", { timeout: 15_000 }, () => {
       { args: ["--netbird-pin", "1234"], key: "PORTLESS_NETBIRD_PIN", value: "1234" },
       { args: ["--netbird-groups", "dev,ops"], key: "PORTLESS_NETBIRD_GROUPS", value: "dev,ops" },
       { args: ["--localtunnel"], key: "PORTLESS_LOCALTUNNEL", value: "1" },
-      { args: ["--datum"], key: "PORTLESS_DATUM", value: "1" },
     ])("passes $args to the child in each flag position", ({ args, key, value }) => {
       const child = [process.execPath, "-e", `console.log(process.env.${key})`];
       for (const command of [
@@ -7338,7 +7336,6 @@ describe("CLI", { timeout: 15_000 }, () => {
             PORTLESS_NETBIRD: "0",
             PORTLESS_CLOUDFLARE: "0",
             PORTLESS_LOCALTUNNEL: "0",
-            PORTLESS_DATUM: "0",
             PATH: [tmpDir, process.env.PATH].filter(Boolean).join(path.delimiter),
             ...sharingEnv,
           },
@@ -7352,39 +7349,40 @@ describe("CLI", { timeout: 15_000 }, () => {
     });
 
     it.skipIf(process.platform === "win32")(
-      "starts localtunnel and datum together and hands only their URLs to the child",
+      "starts NetBird and localtunnel together and hands their URLs to the child",
       async () => {
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-lt-datum-"));
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-netbird-lt-"));
         const binDir = path.join(tmpDir, "bin");
         fs.mkdirSync(binDir);
         const capturePath = path.join(tmpDir, "child-env.json");
+        const ltEnvPath = path.join(tmpDir, "lt-env.json");
         const routesPath = path.join(tmpDir, "routes.json");
         const proxy = await startMockProxy(tmpDir);
         let cli: ReturnType<typeof spawn> | undefined;
         try {
           fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString());
           fs.writeFileSync(
-            path.join(binDir, "lt"),
+            path.join(binDir, "netbird"),
             [
               "#!/usr/bin/env node",
-              'if (process.argv.includes("--version")) { console.log("1.9.0"); process.exit(0); }',
-              'console.log("your url is: https://stub-lt.loca.lt/");',
+              'if (process.argv.includes("status")) {',
+              '  console.log(JSON.stringify({ daemonStatus: "Connected" }));',
+              "  process.exit(0);",
+              "}",
+              'console.log("URL: https://stub-netbird.netbird.cloud/");',
               "setInterval(() => {}, 1000);",
               "",
             ].join("\n"),
             { mode: 0o755 }
           );
           fs.writeFileSync(
-            path.join(binDir, "datum-connect"),
+            path.join(binDir, "lt"),
             [
               "#!/usr/bin/env node",
-              'if (process.argv.includes("--version")) { console.log("0.1.0"); process.exit(0); }',
-              'const epIdx = process.argv.indexOf("--endpoint");',
-              'const endpoint = epIdx >= 0 ? process.argv[epIdx + 1] : "127.0.0.1:0";',
-              'console.log("Setting up tunnel...");',
-              'console.log("Verifying connectivity...");',
-              "console.log(`  ... origin not reachable (0s) [http://${endpoint}]: connection refused`);",
-              'console.log("  ... proxy not responding (0s) [https://stub-datum.datumproxy.net]: HTTP 503");',
+              'if (process.argv.includes("--version")) { console.log("1.9.0"); process.exit(0); }',
+              'const fs = require("node:fs");',
+              `fs.writeFileSync(${JSON.stringify(ltEnvPath)}, JSON.stringify({ host: process.env.HOST, args: process.argv.slice(2) }));`,
+              'console.log("your url is: https://stub-lt.loca.lt/");',
               "setInterval(() => {}, 1000);",
               "",
             ].join("\n"),
@@ -7394,6 +7392,7 @@ describe("CLI", { timeout: 15_000 }, () => {
           const cliEnv: NodeJS.ProcessEnv = {
             ...process.env,
             PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+            HOST: "0.0.0.0",
             PORTLESS_STATE_DIR: tmpDir,
             PORTLESS_PORT: String(proxy.port),
             PORTLESS_HTTPS: "0",
@@ -7410,13 +7409,14 @@ describe("CLI", { timeout: 15_000 }, () => {
             [
               CLI_PATH,
               "myapp",
+              "--netbird",
               "--localtunnel",
-              "--datum",
               process.execPath,
               "-e",
-              `require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ localtunnelUrl: process.env.PORTLESS_LOCALTUNNEL_URL, datumUrl: process.env.PORTLESS_DATUM_URL, localtunnelFlag: process.env.PORTLESS_LOCALTUNNEL, datumFlag: process.env.PORTLESS_DATUM, viteAllowedHosts: process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS }));setInterval(() => {}, 1000);`,
+              `require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ netbirdUrl: process.env.PORTLESS_NETBIRD_URL, localtunnelUrl: process.env.PORTLESS_LOCALTUNNEL_URL, netbirdFlag: process.env.PORTLESS_NETBIRD, localtunnelFlag: process.env.PORTLESS_LOCALTUNNEL, viteAllowedHosts: process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS }));setInterval(() => {}, 1000);`,
             ],
             {
+              cwd: tmpDir,
               env: cliEnv,
               stdio: ["ignore", "pipe", "pipe"],
             }
@@ -7431,27 +7431,35 @@ describe("CLI", { timeout: 15_000 }, () => {
             } catch {
               captured = {};
             }
-            if (captured.localtunnelUrl) break;
+            if (captured.netbirdUrl && captured.localtunnelUrl) break;
             await new Promise((resolve) => setTimeout(resolve, 250));
           }
 
           for (let i = 0; i < 40; i++) {
             if (
-              output.includes("localtunnel -> https://stub-lt.loca.lt") &&
-              output.includes("Datum -> https://stub-datum.datumproxy.net")
+              output.includes("NetBird -> https://stub-netbird.netbird.cloud") &&
+              output.includes("localtunnel -> https://stub-lt.loca.lt")
             ) {
               break;
             }
             await new Promise((resolve) => setTimeout(resolve, 100));
           }
 
+          expect(output).toContain("NetBird -> https://stub-netbird.netbird.cloud");
           expect(output).toContain("localtunnel -> https://stub-lt.loca.lt");
-          expect(output).toContain("Datum -> https://stub-datum.datumproxy.net");
+          expect(captured.netbirdUrl, output).toBe("https://stub-netbird.netbird.cloud");
           expect(captured.localtunnelUrl, output).toBe("https://stub-lt.loca.lt");
-          expect(captured.datumUrl, output).toBe("https://stub-datum.datumproxy.net");
+          expect(captured.netbirdFlag).toBeUndefined();
           expect(captured.localtunnelFlag).toBeUndefined();
-          expect(captured.datumFlag).toBeUndefined();
-          expect(captured.viteAllowedHosts).toBe("stub-lt.loca.lt");
+          expect(captured.viteAllowedHosts, output).toBe(
+            "stub-netbird.netbird.cloud,stub-lt.loca.lt"
+          );
+
+          const ltEnv: { host?: string; args: string[] } = JSON.parse(
+            fs.readFileSync(ltEnvPath, "utf-8")
+          );
+          expect(ltEnv.host, output).toBeUndefined();
+          expect(ltEnv.args).toEqual(["--port", expect.any(String)]);
 
           let route: { tunnels?: Record<string, { url?: string; pid?: number }> } | undefined;
           for (let i = 0; i < 40; i++) {
@@ -7465,15 +7473,14 @@ describe("CLI", { timeout: 15_000 }, () => {
               routes = [];
             }
             route = routes.find((entry) => entry.hostname.startsWith("myapp"));
-            if (route?.tunnels?.localtunnel && route.tunnels.datum) break;
+            if (route?.tunnels?.netbird && route.tunnels.localtunnel) break;
             await new Promise((resolve) => setTimeout(resolve, 250));
           }
           expect(route?.tunnels).toEqual({
+            netbird: { url: "https://stub-netbird.netbird.cloud", pid: expect.any(Number) },
             localtunnel: { url: "https://stub-lt.loca.lt", pid: expect.any(Number) },
-            datum: { url: "https://stub-datum.datumproxy.net", pid: expect.any(Number) },
           });
-          expect(route).not.toHaveProperty("localtunnelUrl");
-          expect(route).not.toHaveProperty("datumUrl");
+          expect(route).not.toHaveProperty("netbirdUrl");
         } finally {
           if (cli) await stopChild(cli);
           await stopChild(proxy.child);
