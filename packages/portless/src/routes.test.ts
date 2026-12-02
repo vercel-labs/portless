@@ -1794,7 +1794,7 @@ describe("RouteStore", () => {
 
   describe("app port strategies", () => {
     it("allocates from the bottom of the range and advances past held ports", async () => {
-      const range: readonly [number, number] = [42345, 42346];
+      const range: readonly [number, number] = [24345, 24346];
       const first = await store.register({
         hostnames: ["one.localhost"],
         pid: process.pid,
@@ -1807,24 +1807,26 @@ describe("RouteStore", () => {
         strategy: "sequential",
         range,
       });
-      expect(first.port).toBe(42345);
-      expect(second.port).toBe(42346);
+      expect(first.port).toBe(24345);
+      expect(second.port).toBe(24346);
     });
 
     it("skips a port held by a bound socket", async () => {
       const server = net.createServer();
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
-        server.listen(42350, "127.0.0.1", resolve);
+        server.listen(0, "127.0.0.1", resolve);
       });
+      const heldPort = (server.address() as net.AddressInfo).port;
       try {
         const { port } = await store.register({
           hostnames: ["app.localhost"],
           pid: process.pid,
           strategy: "sequential",
-          range: [42350, 42355],
+          range: [heldPort, heldPort + 5],
         });
-        expect(port).toBe(42351);
+        expect(port).toBeGreaterThan(heldPort);
+        expect(port).toBeLessThanOrEqual(heldPort + 5);
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
@@ -1842,7 +1844,7 @@ describe("RouteStore", () => {
     });
 
     it("keeps a hostname on the same port across runs", async () => {
-      const range: readonly [number, number] = [42400, 42450];
+      const range: readonly [number, number] = [24400, 24450];
       const first = await store.register({
         hostnames: ["app.localhost"],
         pid: process.pid,
@@ -1869,7 +1871,7 @@ describe("RouteStore", () => {
     });
 
     it("moves a stable hostname off a port another route holds", async () => {
-      const range: readonly [number, number] = [42400, 42450];
+      const range: readonly [number, number] = [24400, 24450];
       const preferred = await store.register({
         hostnames: ["b.localhost"],
         pid: process.pid,
@@ -1891,7 +1893,7 @@ describe("RouteStore", () => {
     });
 
     it("gives distinct hostnames distinct ports in a shared stable range", async () => {
-      const range: readonly [number, number] = [42400, 42450];
+      const range: readonly [number, number] = [24400, 24450];
       const ports: number[] = [];
       for (const hostname of ["alpha.localhost", "beta.localhost", "gamma.localhost"]) {
         const { port } = await store.register({
@@ -1910,17 +1912,17 @@ describe("RouteStore", () => {
         hostnames: ["app.localhost"],
         pid: process.pid,
         strategy: "random",
-        range: [42500, 42505],
+        range: [24500, 24505],
       });
-      expect(port).toBeGreaterThanOrEqual(42500);
-      expect(port).toBeLessThanOrEqual(42505);
+      expect(port).toBeGreaterThanOrEqual(24500);
+      expect(port).toBeLessThanOrEqual(24505);
     });
 
     it("reports the exhausted range and leaves storage untouched", async () => {
       store.ensureDir();
       const held = Array.from({ length: 6 }, (_, i) => ({
         hostname: `held-${i}.localhost`,
-        port: 42500 + i,
+        port: 24500 + i,
         pid: 0,
       }));
       fs.writeFileSync(store.getRoutesPath(), JSON.stringify(held));
@@ -1930,9 +1932,9 @@ describe("RouteStore", () => {
           hostnames: ["app.localhost"],
           pid: process.pid,
           strategy: "random",
-          range: [42500, 42505],
+          range: [24500, 24505],
         })
-      ).rejects.toThrow("No free port found in range 42500-42505");
+      ).rejects.toThrow("No free port found in range 24500-24505");
       expect(store.loadRoutes()).toEqual(held);
     });
   });
@@ -1948,9 +1950,8 @@ describe("RouteStore", () => {
     }
 
     async function spawnListener(
-      listenPort: number,
       options: { drainOnTerm?: boolean } = {}
-    ): Promise<{ pid: number; stop: () => Promise<void> }> {
+    ): Promise<{ pid: number; port: number; stop: () => Promise<void> }> {
       const signalScript = options.drainOnTerm
         ? ['process.on("SIGTERM", () => server.close());', "setInterval(() => {}, 1000);"]
         : ['process.on("SIGTERM", () => server.close(() => process.exit(0)));'];
@@ -1962,18 +1963,19 @@ describe("RouteStore", () => {
             'const net = require("node:net");',
             "const server = net.createServer();",
             ...signalScript,
-            `server.listen(${listenPort}, "127.0.0.1", () => process.stdout.write("ready"));`,
+            'server.listen(0, "127.0.0.1", () => process.stdout.write(String(server.address().port)));',
           ].join("\n"),
         ],
         { stdio: ["ignore", "pipe", "ignore"] }
       );
-      await new Promise<void>((resolve, reject) => {
+      const port = await new Promise<number>((resolve, reject) => {
         child.once("error", reject);
         child.once("exit", (code) => reject(new Error(`listener exited with code ${code}`)));
-        child.stdout!.once("data", () => resolve());
+        child.stdout!.once("data", (chunk: Buffer) => resolve(Number(chunk.toString("utf-8"))));
       });
       return {
         pid: child.pid!,
+        port,
         stop: async () => {
           if (child.exitCode !== null || child.signalCode !== null) return;
           child.kill(options.drainOnTerm ? "SIGKILL" : "SIGTERM");
@@ -2001,19 +2003,19 @@ describe("RouteStore", () => {
     }
 
     it("reports the hostname conflict instead of an exhausted range", async () => {
-      const owner = await spawnListener(42760);
+      const owner = await spawnListener();
       try {
-        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42760 });
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
         await expect(
           store.register({
             hostnames: ["app.localhost"],
             pid: process.pid,
             strategy: "sequential",
-            range: [42760, 42760],
+            range: [owner.port, owner.port],
           })
         ).rejects.toThrow(RouteConflictError);
         expect(store.loadRoutes()).toMatchObject([
-          { hostname: "app.localhost", port: 42760, pid: owner.pid },
+          { hostname: "app.localhost", port: owner.port, pid: owner.pid },
         ]);
       } finally {
         await owner.stop();
@@ -2021,20 +2023,24 @@ describe("RouteStore", () => {
     });
 
     it("stops the owner and reclaims its port with force", async () => {
-      const owner = await spawnListener(42761);
+      const owner = await spawnListener();
       try {
-        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42761 });
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
         const taken = await store.register({
           hostnames: ["app.localhost"],
           pid: process.pid,
           strategy: "sequential",
-          range: [42761, 42761],
+          range: [owner.port, owner.port],
           force: true,
         });
-        expect(taken.port).toBe(42761);
+        expect(taken.port).toBe(owner.port);
         expect(taken.killedPids).toContain(owner.pid);
         expect(store.loadRoutes()).toEqual([
-          expect.objectContaining({ hostname: "app.localhost", port: 42761, pid: process.pid }),
+          expect.objectContaining({
+            hostname: "app.localhost",
+            port: owner.port,
+            pid: process.pid,
+          }),
         ]);
         await new Promise((resolve) => setTimeout(resolve, 200));
         expect(isAlive(owner.pid)).toBe(false);
@@ -2046,21 +2052,25 @@ describe("RouteStore", () => {
     it.skipIf(process.platform === "win32")(
       "does not reuse a port while the signaled owner drains",
       async () => {
-        const owner = await spawnListener(42762, { drainOnTerm: true });
+        const owner = await spawnListener({ drainOnTerm: true });
         try {
-          await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42762 });
+          await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
           await expect(
             store.register({
               hostnames: ["app.localhost"],
               pid: process.pid,
               strategy: "sequential",
-              range: [42762, 42762],
+              range: [owner.port, owner.port],
               force: true,
             })
-          ).rejects.toThrow("No free port found in range 42762-42762");
+          ).rejects.toThrow(`No free port found in range ${owner.port}-${owner.port}`);
           expect(isAlive(owner.pid)).toBe(true);
           expect(store.loadRoutes({ includeStale: true })).toEqual([
-            expect.objectContaining({ hostname: "app.localhost", port: 42762, pid: owner.pid }),
+            expect.objectContaining({
+              hostname: "app.localhost",
+              port: owner.port,
+              pid: owner.pid,
+            }),
           ]);
         } finally {
           await owner.stop();
@@ -2069,20 +2079,20 @@ describe("RouteStore", () => {
     );
 
     it("does not reuse the port while a recorded tunnel runs", async () => {
-      const owner = await spawnListener(42763);
+      const owner = await spawnListener();
       const tunnel = await spawnTunnel();
       try {
-        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42763 });
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
         store.updateRoute("app.localhost", { ngrokPid: tunnel.pid });
         await expect(
           store.register({
             hostnames: ["app.localhost"],
             pid: process.pid,
             strategy: "sequential",
-            range: [42763, 42763],
+            range: [owner.port, owner.port],
             force: true,
           })
-        ).rejects.toThrow("No free port found in range 42763-42763");
+        ).rejects.toThrow(`No free port found in range ${owner.port}-${owner.port}`);
         expect(isAlive(tunnel.pid)).toBe(true);
         expect(isAlive(owner.pid)).toBe(true);
         await tunnel.stop();
@@ -2091,11 +2101,15 @@ describe("RouteStore", () => {
           hostnames: ["app.localhost"],
           pid: process.pid,
           strategy: "sequential",
-          range: [42763, 42763],
+          range: [owner.port, owner.port],
         });
-        expect(taken.port).toBe(42763);
+        expect(taken.port).toBe(owner.port);
         expect(store.loadRoutes()).toEqual([
-          expect.objectContaining({ hostname: "app.localhost", port: 42763, pid: process.pid }),
+          expect.objectContaining({
+            hostname: "app.localhost",
+            port: owner.port,
+            pid: process.pid,
+          }),
         ]);
       } finally {
         await tunnel.stop();
@@ -2104,24 +2118,24 @@ describe("RouteStore", () => {
     });
 
     it("leaves the owner running while its tunnel is only starting", async () => {
-      const owner = await spawnListener(42764);
+      const owner = await spawnListener();
       try {
-        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42764 });
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
         store.updateRoute("app.localhost", { tunnelPending: true });
         await expect(
           store.register({
             hostnames: ["app.localhost"],
             pid: process.pid,
             strategy: "sequential",
-            range: [42764, 42764],
+            range: [owner.port, owner.port],
             force: true,
           })
-        ).rejects.toThrow("No free port found in range 42764-42764");
+        ).rejects.toThrow(`No free port found in range ${owner.port}-${owner.port}`);
         expect(isAlive(owner.pid)).toBe(true);
         expect(store.loadRoutes({ includeStale: true })).toEqual([
           expect.objectContaining({
             hostname: "app.localhost",
-            port: 42764,
+            port: owner.port,
             pid: owner.pid,
             tunnelPending: true,
           }),
@@ -2131,10 +2145,10 @@ describe("RouteStore", () => {
           hostnames: ["app.localhost"],
           pid: process.pid,
           strategy: "sequential",
-          range: [42764, 42764],
+          range: [owner.port, owner.port],
           force: true,
         });
-        expect(taken.port).toBe(42764);
+        expect(taken.port).toBe(owner.port);
         expect(isAlive(owner.pid)).toBe(false);
       } finally {
         await owner.stop();
@@ -2142,10 +2156,10 @@ describe("RouteStore", () => {
     });
 
     it("keeps a removed port reserved until its recorded tunnel exits", async () => {
-      const owner = await spawnListener(42765);
+      const owner = await spawnListener();
       const tunnel = await spawnTunnel();
       try {
-        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: 42765 });
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
         store.updateRoute("app.localhost", { ngrokPid: tunnel.pid });
         store.remove(["app.localhost"], owner.pid);
         expect(store.loadRoutes()).toEqual([]);
@@ -2155,20 +2169,24 @@ describe("RouteStore", () => {
             hostnames: ["app.localhost"],
             pid: process.pid,
             strategy: "sequential",
-            range: [42765, 42765],
+            range: [owner.port, owner.port],
           })
-        ).rejects.toThrow("No free port found in range 42765-42765");
+        ).rejects.toThrow(`No free port found in range ${owner.port}-${owner.port}`);
         expect(isAlive(tunnel.pid)).toBe(true);
         await tunnel.stop();
         const taken = await store.register({
           hostnames: ["app.localhost"],
           pid: process.pid,
           strategy: "sequential",
-          range: [42765, 42765],
+          range: [owner.port, owner.port],
         });
-        expect(taken.port).toBe(42765);
+        expect(taken.port).toBe(owner.port);
         expect(store.loadRoutes()).toEqual([
-          expect.objectContaining({ hostname: "app.localhost", port: 42765, pid: process.pid }),
+          expect.objectContaining({
+            hostname: "app.localhost",
+            port: owner.port,
+            pid: process.pid,
+          }),
         ]);
       } finally {
         await tunnel.stop();
