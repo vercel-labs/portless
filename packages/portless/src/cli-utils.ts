@@ -44,36 +44,6 @@ import {
   readHostsSyncToken,
 } from "./hosts-sync-auth.js";
 
-export {
-  DEFAULT_HTTP_PORT,
-  DEFAULT_HTTPS_PORT,
-  IPV4_LOOPBACK_PROXY_HOST,
-  IPV6_LOOPBACK_PROXY_HOST,
-  IPV4_LAN_PROXY_HOST,
-  IPV6_LAN_PROXY_HOST,
-  LOOPBACK_BIND_TARGETS,
-  WILDCARD_BIND_TARGETS,
-  getProxyBindTargets,
-  parseProxyEnvRequest,
-  resolveProxyMode,
-  needsLoopbackPeerGuard,
-  isMdnsAnnouncedHostname,
-  selectAppTlds,
-} from "./proxy-mode.js";
-export type {
-  ProxyBindTarget,
-  ProxyBindMode,
-  ProxyPeerPolicy,
-  ProxyElevationPolicy,
-  ProxyStartRequest,
-  ResolveProxyModeOptions,
-  ResolvedProxyMode,
-} from "./proxy-mode.js";
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 /** True when running on Windows. */
 export const isWindows = process.platform === "win32";
 
@@ -601,15 +571,6 @@ export function isUnprivilegedEnvEnabled(): boolean {
   return val === "1" || val === "true";
 }
 
-/**
- * Return whether the proxy should listen on every interface without LAN mode
- * via the PORTLESS_BIND_ALL env var.
- */
-export function isBindAllEnvEnabled(): boolean {
-  const val = process.env.PORTLESS_BIND_ALL;
-  return val === "1" || val === "true";
-}
-
 export function buildProxyStartConfig(options: {
   useHttps: boolean;
   customCertPath?: string | null;
@@ -640,6 +601,7 @@ export function buildProxyStartConfig(options: {
         : normalizeTlds([...requestedTlds, "local"])
     : requestedTlds;
   const effectiveTld = primaryTld(effectiveTlds);
+  const defaultOnlyTld = options.lanMode ? "local" : DEFAULT_TLD;
   const args: string[] = [];
 
   if (options.foreground) {
@@ -663,18 +625,11 @@ export function buildProxyStartConfig(options: {
   if (options.lanMode) {
     args.push("--lan");
     if (options.lanIp) {
-      if (options.lanIpExplicit) {
-        args.push("--ip", options.lanIp);
-      } else {
-        args.push(INTERNAL_LAN_IP_FLAG, options.lanIp);
-      }
+      args.push(options.lanIpExplicit ? "--ip" : INTERNAL_LAN_IP_FLAG, options.lanIp);
     }
-    if (effectiveTlds.length > 1 || effectiveTlds[0] !== "local") {
-      for (const tld of effectiveTlds) {
-        args.push("--tld", tld);
-      }
-    }
-  } else if (effectiveTlds.length > 1 || effectiveTld !== DEFAULT_TLD) {
+  }
+
+  if (effectiveTlds.length > 1 || effectiveTld !== defaultOnlyTld) {
     for (const tld of effectiveTlds) {
       args.push("--tld", tld);
     }
@@ -746,10 +701,12 @@ export interface ProxyStatus {
 
 function parseEnvRequestForInspect(env: NodeJS.ProcessEnv): ProxyStartRequest {
   const safe: NodeJS.ProcessEnv = { ...env };
-  const port = safe.PORTLESS_PORT?.trim();
-  if (port && parsePort(port) === null) delete safe.PORTLESS_PORT;
-  const redirectPort = safe.PORTLESS_REDIRECT_PORT?.trim();
-  if (redirectPort && parsePort(redirectPort) === null) delete safe.PORTLESS_REDIRECT_PORT;
+  const dropInvalidPort = (name: string): void => {
+    const raw = safe[name]?.trim();
+    if (raw && parsePort(raw) === null) delete safe[name];
+  };
+  dropInvalidPort("PORTLESS_PORT");
+  dropInvalidPort("PORTLESS_REDIRECT_PORT");
   const httpRedirect = safe.PORTLESS_HTTP_REDIRECT?.trim();
   if (httpRedirect === "0" || httpRedirect === "false") delete safe.PORTLESS_REDIRECT_PORT;
   const tld = safe.PORTLESS_TLD?.trim();
@@ -817,25 +774,42 @@ async function inspectProxyInternal(
     const holders = existingHolders ?? findPidsOnPort(port);
     return { pid, occupantPid: holders[0] ?? pid };
   };
-  const stoppedResult = async (
+  const running = (
+    settings: ProxySettings,
+    port: number,
+    stateDir: string | null,
+    pid: number | null,
+    occupantPid: number | null
+  ): ProxyInspection => ({
+    running: true,
+    pid,
+    port,
+    settings,
+    stateDir,
+    intendedPort,
+    occupantPid,
+    occupantIsPortless: true,
+  });
+  const stopped = (
     port: number,
     stateDir: string,
-    targetIntendedPort: number
-  ): Promise<ProxyInspection> => {
-    const stopped = (occupantPid: number | null, occupantIsPortless: boolean | null) => ({
-      running: false,
-      pid: null,
-      port,
-      settings: defaultSettings,
-      stateDir,
-      intendedPort: targetIntendedPort,
-      occupantPid,
-      occupantIsPortless,
-    });
-    if (!includeOccupant) return stopped(null, null);
-    if (await isProxyRunning(port)) return stopped(findPidOnPort(port), true);
-    if (await isPortListening(port)) return stopped(findPidOnPort(port), false);
-    return stopped(null, null);
+    occupantPid: number | null = null,
+    occupantIsPortless: boolean | null = null
+  ): ProxyInspection => ({
+    running: false,
+    pid: null,
+    port,
+    settings: defaultSettings,
+    stateDir,
+    intendedPort: port,
+    occupantPid,
+    occupantIsPortless,
+  });
+  const stoppedResult = async (port: number, stateDir: string): Promise<ProxyInspection> => {
+    if (!includeOccupant) return stopped(port, stateDir);
+    if (await isProxyRunning(port)) return stopped(port, stateDir, findPidOnPort(port), true);
+    if (await isPortListening(port)) return stopped(port, stateDir, findPidOnPort(port), false);
+    return stopped(port, stateDir);
   };
 
   if (env.PORTLESS_STATE_DIR) {
@@ -847,16 +821,7 @@ async function inspectProxyInternal(
       defaultSettings.lanIp === null &&
       (recordedPort === null || recordedPort === intendedPort)
     ) {
-      return {
-        running: false,
-        pid: null,
-        port: intendedPort,
-        settings: defaultSettings,
-        stateDir,
-        intendedPort,
-        occupantPid: null,
-        occupantIsPortless: null,
-      };
+      return stopped(intendedPort, stateDir);
     }
     if (
       recordedPort !== null &&
@@ -865,32 +830,19 @@ async function inspectProxyInternal(
     ) {
       const { pid, occupantPid } = resolveRunningPids(defaultSettings, recordedPort);
       if (isOwnedByStateDir(defaultSettings, recordedPort, pid)) {
-        return {
-          running: true,
-          pid,
-          port: recordedPort,
-          settings: defaultSettings,
-          stateDir,
-          intendedPort,
-          occupantPid,
-          occupantIsPortless: true,
-        };
+        return running(defaultSettings, recordedPort, stateDir, pid, occupantPid);
       }
       if (recordedPort === intendedPort) {
-        return {
-          running: false,
-          pid: null,
-          port: intendedPort,
-          settings: defaultSettings,
-          stateDir,
+        return stopped(
           intendedPort,
-          occupantPid: includeOccupant ? (occupantPid ?? findPidOnPort(intendedPort)) : null,
-          occupantIsPortless: true,
-        };
+          stateDir,
+          includeOccupant ? (occupantPid ?? findPidOnPort(intendedPort)) : null,
+          true
+        );
       }
     }
     const targetPort = options?.port ?? intendedPort;
-    return stoppedResult(targetPort, stateDir, targetPort);
+    return stoppedResult(targetPort, stateDir);
   }
 
   const legacySettings = new ProxyState(LEGACY_SYSTEM_STATE_DIR, {
@@ -909,16 +861,7 @@ async function inspectProxyInternal(
     ] as const) {
       const { pid, occupantPid } = resolveRunningPids(settings, probePort, holders);
       if (!claimsProbePort(settings, pid)) continue;
-      return {
-        running: true,
-        pid,
-        port: probePort,
-        settings,
-        stateDir: dir,
-        intendedPort,
-        occupantPid: occupantPid ?? holderPid,
-        occupantIsPortless: true,
-      };
+      return running(settings, probePort, dir, pid, occupantPid ?? holderPid);
     }
     const tls = probePort === DEFAULT_HTTPS_PORT || (await isProxyRunning(probePort, true));
     const inferred: ProxySettings = {
@@ -935,52 +878,31 @@ async function inspectProxyInternal(
       httpRedirectPort:
         tls && probePort !== DEFAULT_HTTP_REDIRECT_PORT ? DEFAULT_HTTP_REDIRECT_PORT : null,
     };
-    return {
-      running: true,
-      pid: holderPid,
-      port: probePort,
-      settings: inferred,
-      stateDir: null,
-      intendedPort,
-      occupantPid: holderPid,
-      occupantIsPortless: true,
-    };
+    return running(inferred, probePort, null, holderPid, holderPid);
   };
 
   if (options?.port !== undefined) {
     if (await isProxyRunning(options.port)) return matchAttributedRunning(options.port);
-    return stoppedResult(options.port, USER_STATE_DIR, options.port);
+    return stoppedResult(options.port, USER_STATE_DIR);
   }
 
   if (defaultSettings.port !== null && (await isProxyRunning(defaultSettings.port))) {
     const { pid, occupantPid } = resolveRunningPids(defaultSettings, defaultSettings.port);
     if (isOwnedByStateDir(defaultSettings, defaultSettings.port, pid)) {
-      return {
-        running: true,
-        pid,
-        port: defaultSettings.port,
-        settings: defaultSettings,
-        stateDir: USER_STATE_DIR,
-        intendedPort,
-        occupantPid,
-        occupantIsPortless: true,
-      };
+      return running(defaultSettings, defaultSettings.port, USER_STATE_DIR, pid, occupantPid);
     }
   }
 
   if (legacySettings.port !== null && (await isProxyRunning(legacySettings.port))) {
     const { pid, occupantPid } = resolveRunningPids(legacySettings, legacySettings.port);
     if (isOwnedByStateDir(legacySettings, legacySettings.port, pid)) {
-      return {
-        running: true,
+      return running(
+        legacySettings,
+        legacySettings.port,
+        LEGACY_SYSTEM_STATE_DIR,
         pid,
-        port: legacySettings.port,
-        settings: legacySettings,
-        stateDir: LEGACY_SYSTEM_STATE_DIR,
-        intendedPort,
-        occupantPid,
-        occupantIsPortless: true,
-      };
+        occupantPid
+      );
     }
   }
 
@@ -994,7 +916,7 @@ async function inspectProxyInternal(
     if (await isProxyRunning(probePort)) return matchAttributedRunning(probePort);
   }
 
-  return stoppedResult(intendedPort, USER_STATE_DIR, intendedPort);
+  return stoppedResult(intendedPort, USER_STATE_DIR);
 }
 
 /**
