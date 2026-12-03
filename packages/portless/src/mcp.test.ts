@@ -19,6 +19,7 @@ import {
   type ToolDef,
 } from "./mcp.js";
 import { META_RELATED_TASK } from "./mcp-tasks.js";
+import type { ElicitationCategory } from "./mcp-elicitation.js";
 import { RouteStore } from "./routes.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -56,6 +57,8 @@ type McpReply = {
     task: { taskId: string; status: string; [key: string]: unknown };
     tasks: { taskId: string; status: string; [key: string]: unknown }[];
     execution?: { taskSupport: string };
+    inputRequests?: Record<string, { method: string; params: Record<string, unknown> }>;
+    requestState?: string;
     result?: { isError?: boolean; content?: { text: string }[]; _meta?: Record<string, unknown> };
   };
   error?: { code: number; message: string; data?: unknown };
@@ -137,6 +140,40 @@ async function waitForTask(
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error(`Task ${taskId} did not finish: ${last?.result.status ?? "no response"}`);
+}
+
+async function withCliEntry<T>(run: () => Promise<T>): Promise<T> {
+  const previousArgv = process.argv[1];
+  const previousPnpm = process.env.PNPM_SCRIPT_SRC_DIR;
+  const previousNpmCmd = process.env.npm_command;
+  process.argv[1] = CLI_PATH;
+  delete process.env.PNPM_SCRIPT_SRC_DIR;
+  if (process.env.npm_command === "exec") delete process.env.npm_command;
+  try {
+    return await run();
+  } finally {
+    process.argv[1] = previousArgv;
+    if (previousPnpm === undefined) delete process.env.PNPM_SCRIPT_SRC_DIR;
+    else process.env.PNPM_SCRIPT_SRC_DIR = previousPnpm;
+    if (previousNpmCmd === undefined) delete process.env.npm_command;
+    else process.env.npm_command = previousNpmCmd;
+  }
+}
+
+function tamperRequestState(state: string): string {
+  return `${state.slice(0, -1)}${state.endsWith("A") ? "B" : "A"}`;
+}
+
+async function registerAlias(dir: string, name: string): Promise<void> {
+  await new RouteStore(dir).register({
+    hostnames: [`${name}.localhost`],
+    pid: 0,
+    port: 5432,
+  });
+}
+
+function hasAlias(dir: string, name: string): boolean {
+  return new RouteStore(dir).findActiveRoute(`${name}.localhost`) !== undefined;
 }
 
 /** Valid arguments built from a tool's schema: true, 1, ["sample"], or "Sample". */
@@ -855,6 +892,245 @@ describe("MCP tasks", () => {
       } finally {
         await closeServer(backend);
       }
+    });
+  });
+});
+
+describe("elicitation over MCP", () => {
+  const modernElicitMeta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {
+      elicitation: { form: {} },
+    },
+  };
+  const modernPlainMeta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+  };
+  const legacyCapabilities = { elicitation: { form: {} } };
+
+  function confirmation(reply: McpReply) {
+    const entries = Object.entries(reply.result.inputRequests ?? {});
+    expect(entries).toHaveLength(1);
+    return { key: entries[0][0], request: entries[0][1], state: reply.result.requestState! };
+  }
+
+  it("round-trips MRTR state and only applies an accepted alias_remove", async () => {
+    await withStateDir(async (dir) => {
+      await registerAlias(dir, "db");
+      const server = createServer(["core"]);
+      const invoke = (extra: Record<string, unknown> = {}) =>
+        request(server, "tools/call", {
+          _meta: modernElicitMeta,
+          name: "alias_remove",
+          arguments: { name: "db" },
+          ...extra,
+        });
+
+      const initial = await invoke();
+      expect(initial!.result.resultType).toBe("input_required");
+      const first = confirmation(initial!);
+      expect(first.request.method).toBe("elicitation/create");
+      expect(first.request.params).toMatchObject({ mode: "form" });
+      expect(first.state).toEqual(expect.any(String));
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const tampered = await invoke({ requestState: tamperRequestState(first.state) });
+      expect(tampered!.error?.code).toBe(-32602);
+
+      const refreshed = await invoke({ requestState: first.state });
+      const second = confirmation(refreshed!);
+      expect(second.state).not.toBe(first.state);
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const declined = await invoke({
+        requestState: second.state,
+        inputResponses: { [second.key]: { action: "decline" } },
+      });
+      expect(declined!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "decline" } },
+      });
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const replay = await invoke({
+        requestState: second.state,
+        inputResponses: { [second.key]: { action: "accept", content: { approve: true } } },
+      });
+      expect(replay!.error?.code).toBe(-32602);
+
+      const cancelStart = confirmation((await invoke())!);
+      const cancelled = await invoke({
+        requestState: cancelStart.state,
+        inputResponses: { [cancelStart.key]: { action: "cancel" } },
+      });
+      expect(cancelled!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "cancel" } },
+      });
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const acceptStart = confirmation((await invoke())!);
+      const accepted = await withCliEntry(() =>
+        invoke({
+          requestState: acceptStart.state,
+          inputResponses: {
+            [acceptStart.key]: { action: "accept", content: { approve: true } },
+          },
+        })
+      );
+      expect(accepted!.result.resultType).toBe("complete");
+      expect(accepted!.result.isError).toBe(false);
+      expect(hasAlias(dir, "db")).toBe(false);
+    });
+  });
+
+  it("requires elicitation when configured", async () => {
+    const modern = createServer(["core"], { requireElicitation: true });
+    const modernRes = await request(modern, "tools/call", {
+      _meta: modernPlainMeta,
+      name: "alias_remove",
+      arguments: { name: "db" },
+    });
+    expect(modernRes!.error).toMatchObject({
+      code: -32021,
+      data: { requiredCapabilities: { elicitation: { form: {} } } },
+    });
+
+    const legacy = createServer(["core"], { requireElicitation: true });
+    await request(legacy, "initialize", { protocolVersion: "2025-11-25" });
+    const legacyRes = await request(legacy, "tools/call", {
+      name: "alias_remove",
+      arguments: { name: "db" },
+    });
+    expect(legacyRes!.result).toMatchObject({
+      isError: true,
+      structuredContent: { elicitation: { decision: "unsupported" } },
+    });
+  });
+
+  it("answers legacy elicitation/create over stdio for decline and accept", async () => {
+    await withStateDir(async (dir) => {
+      await registerAlias(dir, "db");
+      const emitted: Record<string, unknown>[] = [];
+      const server = createServer(["core"], { emit: (message) => emitted.push(message) });
+      await request(server, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: legacyCapabilities,
+      });
+
+      const pending = server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "alias_remove", arguments: { name: "db" } },
+        })
+      );
+      await waitUntil(() => emitted.some((message) => message.method === "elicitation/create"));
+      const ask = emitted.find((message) => message.method === "elicitation/create") as {
+        id: string;
+        params: { message: string };
+      };
+      expect(ask.params.message).toContain('the alias "db"');
+      await server.handleLine(
+        JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { action: "decline" } })
+      );
+      const declined = JSON.parse((await pending)!) as McpReply;
+      expect(declined.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "decline" } },
+      });
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const before = emitted.length;
+      const accepted = await withCliEntry(async () => {
+        const nextPending = server.handleLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "alias_remove", arguments: { name: "db" } },
+          })
+        );
+        await waitUntil(() =>
+          emitted.slice(before).some((message) => message.method === "elicitation/create")
+        );
+        const nextAsk = emitted
+          .slice(before)
+          .find((message) => message.method === "elicitation/create") as { id: string };
+        await server.handleLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: nextAsk.id,
+            result: { action: "accept", content: { approve: true } },
+          })
+        );
+        return JSON.parse((await nextPending)!) as McpReply;
+      });
+      expect(accepted.result.isError).toBe(false);
+      expect(hasAlias(dir, "db")).toBe(false);
+    });
+  });
+
+  it("links legacy task elicitation to its task", async () => {
+    await withStateDir(async () => {
+      const emitted: Record<string, unknown>[] = [];
+      const server = createServer(["all"], { emit: (message) => emitted.push(message) });
+      await request(server, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: legacyCapabilities,
+      });
+      const created = await request(server, "tools/call", {
+        name: "prune",
+        arguments: {},
+        task: { ttl: 5_000 },
+      });
+      const taskId = created!.result.task.taskId;
+      await waitUntil(() => emitted.some((message) => message.method === "elicitation/create"));
+      const ask = emitted.find((message) => message.method === "elicitation/create") as {
+        id: string;
+        params: { _meta?: Record<string, { taskId?: string }> };
+      };
+      expect(ask.params._meta?.[META_RELATED_TASK]).toEqual({ taskId });
+      await server.handleLine(
+        JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { action: "decline" } })
+      );
+      const failed = await waitForTask(server, taskId);
+      expect(failed.result.status).toBe("failed");
+    });
+  });
+
+  it("does not elicit non-gated calls or empty categories", async () => {
+    await withStateDir(async (dir) => {
+      await withCliEntry(async () => {
+        const server = createServer(["core"]);
+        const added = await request(server, "tools/call", {
+          _meta: modernElicitMeta,
+          name: "alias_add",
+          arguments: { name: "db", port: 5432 },
+        });
+        expect(added!.result.inputRequests).toBeUndefined();
+        expect(added!.result.isError).toBe(false);
+        expect(hasAlias(dir, "db")).toBe(true);
+
+        const listed = await request(server, "tools/call", {
+          _meta: modernElicitMeta,
+          name: "list",
+          arguments: {},
+        });
+        expect(listed!.result.inputRequests).toBeUndefined();
+
+        const bypass = createServer(["core"], { elicitCategories: new Set<ElicitationCategory>() });
+        const removed = await request(bypass, "tools/call", {
+          _meta: modernElicitMeta,
+          name: "alias_remove",
+          arguments: { name: "db" },
+        });
+        expect(removed!.result.inputRequests).toBeUndefined();
+        expect(removed!.result.isError).toBe(false);
+      });
+      expect(hasAlias(dir, "db")).toBe(false);
     });
   });
 });
