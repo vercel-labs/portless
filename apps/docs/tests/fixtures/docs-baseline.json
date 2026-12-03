@@ -8,8 +8,8 @@
       "title": "portless | Named .localhost URLs for Development",
       "markdownTitle": "Getting Started",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "a74562039ae152749e6dd146addb142730de2c3e97371c64b16eec7d4464cbde",
-      "markdownBodySha256": "a74562039ae152749e6dd146addb142730de2c3e97371c64b16eec7d4464cbde",
+      "mdxSha256": "cbe59467db6d1c04116255d8d7954570ee05e8c117b875fc672131871fb66736",
+      "markdownBodySha256": "cbe59467db6d1c04116255d8d7954570ee05e8c117b875fc672131871fb66736",
       "ssr": [
         "Portless replaces port numbers with stable, named .localhost URLs for local development.",
         "npm install -g portless",
@@ -61,8 +61,8 @@
       "title": "Commands | portless",
       "markdownTitle": "Commands",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "71576b9795c5a2bb9fad5361c1533cf7d8a5911abbc4242846818d402393e1a5",
-      "markdownBodySha256": "71576b9795c5a2bb9fad5361c1533cf7d8a5911abbc4242846818d402393e1a5",
+      "mdxSha256": "1287bec9ff6845c873c4c437bb23c1659e780d1fd178523cff9205abc6923d88",
+      "markdownBodySha256": "1287bec9ff6845c873c4c437bb23c1659e780d1fd178523cff9205abc6923d88",
       "ssr": ["portless", "portless doctor", "portless hosts sync"],
       "headings": [
         [1, "Commands", "commands"],
@@ -126,8 +126,8 @@
       "title": "Configuration | portless",
       "markdownTitle": "Configuration",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "9a022e62d6d70e5c1671e67496f21473512a823306d063d0c63aa87464f54ebc",
-      "markdownBodySha256": "9a022e62d6d70e5c1671e67496f21473512a823306d063d0c63aa87464f54ebc",
+      "mdxSha256": "a3f72404e5ca2a64d6f5b86c9e0862f6c3af912c304ae431154cba0a0ec6d71d",
+      "markdownBodySha256": "a3f72404e5ca2a64d6f5b86c9e0862f6c3af912c304ae431154cba0a0ec6d71d",
       "ssr": [
         "Bare portless works out of the box.",
         "PORTLESS_SYNC_HOSTS",

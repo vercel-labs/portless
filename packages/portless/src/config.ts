@@ -9,17 +9,32 @@ export class ConfigValidationError extends Error {
   }
 }
 
+/** Prefix styles used to name a linked git work tree. */
+export const WORKTREE_PREFIX_STYLES = ["last-segment", "branch", "directory"] as const;
+
+export type WorktreePrefixStyle = (typeof WORKTREE_PREFIX_STYLES)[number];
+
 export interface WorktreeConfig {
-  prefix?: "last-segment" | "branch";
+  prefix?: WorktreePrefixStyle;
   hostnameTemplate?: string;
   flat?: boolean;
   base?: string;
 }
 
+/** Port strategies used to pick an app port when none is fixed. */
+export const APP_PORT_STRATEGIES = ["random", "stable", "sequential"] as const;
+
+export type AppPortStrategy = (typeof APP_PORT_STRATEGIES)[number];
+
+/** Default port range searched by the random and sequential app port strategies. */
+export const DEFAULT_APP_PORT_RANGE: readonly [number, number] = [4000, 4999];
+
 export interface AppConfig {
   name?: string;
   script?: string;
   appPort?: number;
+  appPortStrategy?: AppPortStrategy;
+  appPortRange?: [number, number];
   proxy?: boolean;
   portVar?: string;
   hostVar?: string;
@@ -116,7 +131,17 @@ export function resolveAppConfig(
         if (config.apps[candidate]) {
           const app = config.apps[candidate];
           const worktree = mergeWorktreeConfig(config.worktree, app.worktree);
-          return worktree ? { ...app, worktree } : app;
+          const inheritedStrategy =
+            app.appPort === undefined && app.appPortStrategy === undefined
+              ? config.appPortStrategy
+              : undefined;
+          const inheritedRange = app.appPortRange === undefined ? config.appPortRange : undefined;
+          return {
+            ...app,
+            ...(worktree ? { worktree } : {}),
+            ...(inheritedStrategy !== undefined ? { appPortStrategy: inheritedStrategy } : {}),
+            ...(inheritedRange !== undefined ? { appPortRange: inheritedRange } : {}),
+          };
         }
         const parent = path.dirname(candidate);
         if (parent === "." || parent === candidate) break;
@@ -124,17 +149,96 @@ export function resolveAppConfig(
       }
     }
     const worktree = mergeWorktreeConfig(config.worktree);
-    return worktree ? { worktree } : {};
+    const strategy = config.appPortStrategy;
+    const range = config.appPortRange;
+    return {
+      ...(worktree ? { worktree } : {}),
+      ...(strategy !== undefined ? { appPortStrategy: strategy } : {}),
+      ...(range !== undefined ? { appPortRange: range } : {}),
+    };
   }
   return {
     name: config.name,
     script: config.script,
     appPort: config.appPort,
+    appPortStrategy: config.appPortStrategy,
+    appPortRange: config.appPortRange,
     proxy: config.proxy,
     portVar: config.portVar,
     hostVar: config.hostVar,
     worktree: config.worktree,
   };
+}
+
+/** Port, strategy, and range an app should use after environment overrides are applied. */
+export interface AppPortAllocation {
+  port?: number;
+  strategy: AppPortStrategy;
+  range: readonly [number, number];
+}
+
+const APP_PORT_STRATEGY_SET = new Set<string>(APP_PORT_STRATEGIES);
+
+function parseValidPort(value: string): number | null {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const port = Number(trimmed);
+  return port >= 1 && port <= 65535 ? port : null;
+}
+
+/**
+ * Resolve the port, strategy, and range for an app, with PORTLESS_APP_PORT,
+ * PORTLESS_APP_PORT_STRATEGY, and PORTLESS_APP_PORT_RANGE overriding config.
+ * A fixed port wins over any strategy.
+ */
+export function resolveAppAllocation(
+  config?: Pick<AppConfig, "appPort" | "appPortStrategy" | "appPortRange"> | null,
+  env: NodeJS.ProcessEnv = process.env
+): AppPortAllocation {
+  let envPort: number | undefined;
+  const rawPort = env.PORTLESS_APP_PORT;
+  if (typeof rawPort === "string" && rawPort.length > 0) {
+    const parsed = parseValidPort(rawPort);
+    if (parsed === null) {
+      throw new Error(`Invalid PORTLESS_APP_PORT="${rawPort}". Must be 1-65535.`);
+    }
+    envPort = parsed;
+  }
+
+  let envStrategy: AppPortStrategy | undefined;
+  const rawStrategy = env.PORTLESS_APP_PORT_STRATEGY;
+  if (typeof rawStrategy === "string" && rawStrategy.length > 0) {
+    const normalized = rawStrategy.trim().toLowerCase();
+    if (!APP_PORT_STRATEGY_SET.has(normalized)) {
+      throw new Error(
+        `Invalid PORTLESS_APP_PORT_STRATEGY="${rawStrategy}". Must be one of: random, stable, sequential.`
+      );
+    }
+    envStrategy = normalized as AppPortStrategy;
+  }
+
+  let envRange: [number, number] | undefined;
+  const rawRange = env.PORTLESS_APP_PORT_RANGE;
+  if (typeof rawRange === "string" && rawRange.length > 0) {
+    const match = rawRange.trim().match(/^(\d+)\s*-\s*(\d+)$/);
+    const min = match ? parseValidPort(match[1]) : null;
+    const max = match ? parseValidPort(match[2]) : null;
+    if (min === null || max === null || min > max) {
+      throw new Error(
+        `Invalid PORTLESS_APP_PORT_RANGE="${rawRange}". Must be min-max with ports between 1 and 65535, e.g. 4200-4999.`
+      );
+    }
+    envRange = [min, max];
+  }
+
+  const range = envRange ?? config?.appPortRange ?? DEFAULT_APP_PORT_RANGE;
+  const allocation: AppPortAllocation = {
+    strategy: envStrategy ?? config?.appPortStrategy ?? "random",
+    range: [range[0], range[1]],
+  };
+  const port = envPort ?? config?.appPort;
+  if (port !== undefined) allocation.port = port;
+  return allocation;
 }
 
 /**
@@ -387,26 +491,19 @@ function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
   return err instanceof Error && "code" in err;
 }
 
-const KNOWN_TOP_KEYS = new Set([
+const APP_KEYS = [
   "name",
   "script",
   "appPort",
-  "proxy",
-  "portVar",
-  "hostVar",
-  "apps",
-  "turbo",
-  "worktree",
-]);
-const KNOWN_APP_KEYS = new Set([
-  "name",
-  "script",
-  "appPort",
+  "appPortStrategy",
+  "appPortRange",
   "proxy",
   "portVar",
   "hostVar",
   "worktree",
-]);
+] as const;
+const KNOWN_APP_KEYS = new Set<string>(APP_KEYS);
+const KNOWN_TOP_KEYS = new Set<string>([...APP_KEYS, "apps", "turbo"]);
 const KNOWN_WORKTREE_KEYS = new Set(["prefix", "hostnameTemplate", "flat", "base"]);
 
 function validateConfig(config: unknown, configPath: string): asserts config is PortlessConfig {
@@ -454,6 +551,7 @@ function validateConfig(config: unknown, configPath: string): asserts config is 
   }
 
   validateEnvVarFields(obj, undefined, configPath);
+  validateAppPortKeys(obj, "", configPath);
 
   if (obj.worktree !== undefined) validateWorktreeConfig(obj.worktree, "worktree", configPath);
 
@@ -506,12 +604,58 @@ function validateAppConfig(obj: Record<string, unknown>, prefix: string, configP
   }
 
   validateEnvVarFields(obj, prefix, configPath);
+  validateAppPortKeys(obj, `${prefix}.`, configPath);
 
   if (obj.worktree !== undefined) {
     validateWorktreeConfig(obj.worktree, `${prefix}.worktree`, configPath);
   }
 
   warnUnknownKeys(obj, KNOWN_APP_KEYS, configPath, prefix);
+}
+
+/**
+ * Validate the app port strategy and range fields, and reject a fixed
+ * `appPort` combined with `appPortStrategy`.
+ */
+function validateAppPortKeys(
+  obj: Record<string, unknown>,
+  prefix: string,
+  configPath: string
+): void {
+  const label = (key: string) => `${prefix}${key}`;
+
+  if (obj.appPortStrategy !== undefined) {
+    if (
+      typeof obj.appPortStrategy !== "string" ||
+      !APP_PORT_STRATEGY_SET.has(obj.appPortStrategy)
+    ) {
+      throw new ConfigValidationError(
+        `"${label("appPortStrategy")}" in ${configPath} must be one of: "random", "stable", "sequential".`
+      );
+    }
+  }
+
+  if (obj.appPortStrategy !== undefined && obj.appPort !== undefined) {
+    throw new ConfigValidationError(
+      `"${label("appPort")}" fixes the port, so "${label("appPortStrategy")}" has nothing to decide; set one of them in ${configPath}.`
+    );
+  }
+
+  if (obj.appPortRange !== undefined) {
+    const range = obj.appPortRange;
+    const isPort = (value: unknown): boolean =>
+      typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535;
+    if (!Array.isArray(range) || range.length !== 2 || !range.every(isPort)) {
+      throw new ConfigValidationError(
+        `"${label("appPortRange")}" in ${configPath} must be [min, max] with integers between 1 and 65535.`
+      );
+    }
+    if (range[0] > range[1]) {
+      throw new ConfigValidationError(
+        `"${label("appPortRange")}" in ${configPath} must have min <= max.`
+      );
+    }
+  }
 }
 
 function validateEnvVarFields(
@@ -547,9 +691,12 @@ function validateWorktreeConfig(value: unknown, prefix: string, configPath: stri
   }
   const obj = value as Record<string, unknown>;
 
-  if (obj.prefix !== undefined && obj.prefix !== "last-segment" && obj.prefix !== "branch") {
+  if (
+    obj.prefix !== undefined &&
+    !WORKTREE_PREFIX_STYLES.includes(obj.prefix as WorktreePrefixStyle)
+  ) {
     throw new ConfigValidationError(
-      `"${prefix}.prefix" in ${configPath} must be "last-segment" or "branch".`
+      `"${prefix}.prefix" in ${configPath} must be "last-segment", "branch", or "directory".`
     );
   }
 

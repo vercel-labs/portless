@@ -349,6 +349,39 @@ describe("createProxyServer", () => {
       });
     });
 
+    it("keeps internal route fields out of the dashboard JSON", async () => {
+      type InternalRoute = RouteInfo & { ngrokPid: number };
+      const routes = [
+        {
+          hostname: "app0.localhost",
+          port: 4000,
+          registeredAt: 1_700_000_000_000,
+          pid: 1234,
+          cwd: "/Users/me/project",
+          worktreeRoot: "/Users/me/project",
+          branch: "feature/login",
+          ngrokPid: 4321,
+        },
+      ] as InternalRoute[];
+      const server = trackServer(
+        createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT, tld: "test" })
+      );
+      await listen(server);
+
+      const res = await request(server, { host: "portless.test", accept: "application/json" });
+      expect(res.status).toBe(200);
+      const parsed = JSON.parse(res.body) as { routes: RouteInfo[] };
+      expect(parsed.routes).toEqual([
+        { hostname: "app0.localhost", port: 4000, registeredAt: 1_700_000_000_000, pid: 1234 },
+      ]);
+      expect(res.body).not.toContain("/Users/me/project");
+      expect(res.body).not.toContain("feature/login");
+      expect(parsed.routes[0]).not.toHaveProperty("cwd");
+      expect(parsed.routes[0]).not.toHaveProperty("worktreeRoot");
+      expect(parsed.routes[0]).not.toHaveProperty("branch");
+      expect(parsed.routes[0]).not.toHaveProperty("ngrokPid");
+    });
+
     it("prefers an explicit portless.localhost route over the dashboard", async () => {
       const backend = trackServer(http.createServer((_req, res) => res.end("backend")));
       await listen(backend);

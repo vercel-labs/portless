@@ -5,6 +5,7 @@ import * as os from "node:os";
 import {
   loadConfig,
   resolveAppConfig,
+  resolveAppAllocation,
   resolveScript,
   resolveScriptCommand,
   scriptRunCommand,
@@ -16,6 +17,7 @@ import {
   isServerCommand,
   ConfigValidationError,
 } from "./config.js";
+import type { PortlessConfig } from "./config.js";
 
 function createTmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "portless-config-test-"));
@@ -336,7 +338,7 @@ describe("loadConfig validation", () => {
   it("rejects invalid worktree options", () => {
     const cases: [unknown, RegExp][] = [
       ["branch", /must be an object/],
-      [{ prefix: "full" }, /last-segment/],
+      [{ prefix: "full" }, /"last-segment", "branch", or "directory"/],
       [{ hostnameTemplate: "tenant.{name}" }, /\{worktree\}/],
       [{ hostnameTemplate: "" }, /hostnameTemplate/],
       [{ flat: "true" }, /worktree.flat/],
@@ -541,6 +543,77 @@ describe("loadConfig validation", () => {
     expect(spy).toHaveBeenCalledWith(expect.stringContaining('"apps.apps/web.port"'));
     spy.mockRestore();
   });
+
+  it("accepts the directory worktree prefix style", () => {
+    const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    fs.writeFileSync(
+      path.join(tmpDir, "portless.json"),
+      JSON.stringify({ worktree: { prefix: "directory" } })
+    );
+    expect(loadConfig(tmpDir)?.config.worktree).toEqual({ prefix: "directory" });
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it("accepts every app port strategy and range at top level and in apps", () => {
+    const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const configFile = path.join(tmpDir, "portless.json");
+    for (const strategy of ["random", "stable", "sequential"] as const) {
+      fs.writeFileSync(configFile, JSON.stringify({ appPortStrategy: strategy }));
+      expect(loadConfig(tmpDir)?.config.appPortStrategy, strategy).toBe(strategy);
+
+      fs.writeFileSync(
+        configFile,
+        JSON.stringify({ apps: { "apps/web": { appPortStrategy: strategy } } })
+      );
+      expect(loadConfig(tmpDir)?.config.apps?.["apps/web"].appPortStrategy).toBe(strategy);
+    }
+
+    fs.writeFileSync(configFile, JSON.stringify({ appPortRange: [4200, 4999] }));
+    expect(loadConfig(tmpDir)?.config.appPortRange).toEqual([4200, 4999]);
+
+    fs.writeFileSync(
+      configFile,
+      JSON.stringify({ apps: { "apps/web": { appPortRange: [5000, 5000] } } })
+    );
+    expect(loadConfig(tmpDir)?.config.apps?.["apps/web"].appPortRange).toEqual([5000, 5000]);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it("rejects invalid app port strategies, ranges, and fixed ports", () => {
+    const configFile = path.join(tmpDir, "portless.json");
+    const cases: [Record<string, unknown>, RegExp][] = [
+      [{ appPortStrategy: "fixed" }, /"appPortStrategy" in .* must be one of/],
+      [{ appPortStrategy: "Random" }, /"appPortStrategy" in .* must be one of/],
+      [{ appPort: 4000, appPortStrategy: "random" }, /fixes the port/],
+      [{ appPortRange: [4200] }, /"appPortRange" in .* must be \[min, max\]/],
+      [{ appPortRange: [4200, 4300, 4400] }, /"appPortRange" in .* must be \[min, max\]/],
+      [{ appPortRange: ["4200", "4300"] }, /"appPortRange" in .* must be \[min, max\]/],
+      [{ appPortRange: [0, 4300] }, /"appPortRange" in .* must be \[min, max\]/],
+      [{ appPortRange: [5000, 4200] }, /"appPortRange" in .* must have min <= max/],
+      [{ apps: { "apps/web": { appPortStrategy: "nope" } } }, /"apps\.apps\/web\.appPortStrategy"/],
+      [{ apps: { "apps/web": { appPort: 3000, appPortStrategy: "stable" } } }, /fixes the port/],
+      [{ apps: { "apps/web": { appPortRange: [5000, 4200] } } }, /min <= max/],
+    ];
+    for (const [config, message] of cases) {
+      fs.writeFileSync(configFile, JSON.stringify(config));
+      expect(() => loadConfig(tmpDir), JSON.stringify(config)).toThrow(message);
+    }
+  });
+
+  it("allows a top-level app port strategy with per-app fixed ports", () => {
+    const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    fs.writeFileSync(
+      path.join(tmpDir, "portless.json"),
+      JSON.stringify({ appPortStrategy: "stable", apps: { "apps/api": { appPort: 4100 } } })
+    );
+    const loaded = loadConfig(tmpDir);
+    expect(loaded?.config.appPortStrategy).toBe("stable");
+    expect(loaded?.config.apps?.["apps/api"].appPort).toBe(4100);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
 });
 
 describe("resolveAppConfig", () => {
@@ -637,6 +710,141 @@ describe("resolveAppConfig", () => {
     // path.relative on Windows returns backslashes
     const result = resolveAppConfig(config, "/repo", "/repo/apps/web");
     expect(result).toEqual({ name: "web" });
+  });
+
+  it("inherits root port strategy and range into matched and unmatched packages", () => {
+    const config: PortlessConfig = {
+      appPortStrategy: "stable",
+      appPortRange: [4200, 4299],
+      apps: {
+        "apps/web": { name: "web" },
+        "apps/api": { name: "api", appPort: 4100 },
+        "apps/strategy-only": { name: "strategy-only", appPortStrategy: "sequential" },
+        "apps/range-only": { name: "range-only", appPortRange: [4600, 4699] },
+        "apps/pinned": {
+          name: "pinned",
+          appPortStrategy: "sequential",
+          appPortRange: [4500, 4599],
+        },
+      },
+    };
+
+    expect(resolveAppConfig(config, "/repo", "/repo/apps/web")).toEqual({
+      name: "web",
+      appPortStrategy: "stable",
+      appPortRange: [4200, 4299],
+    });
+    expect(resolveAppConfig(config, "/repo", "/repo/apps/web/src/routes")).toEqual({
+      name: "web",
+      appPortStrategy: "stable",
+      appPortRange: [4200, 4299],
+    });
+    expect(resolveAppConfig(config, "/repo", "/repo/packages/shared")).toEqual({
+      appPortStrategy: "stable",
+      appPortRange: [4200, 4299],
+    });
+    expect(resolveAppConfig(config, "/repo", "/repo/apps/api")).toEqual({
+      name: "api",
+      appPort: 4100,
+      appPortRange: [4200, 4299],
+    });
+    expect(resolveAppConfig(config, "/repo", "/repo/apps/strategy-only")).toEqual({
+      name: "strategy-only",
+      appPortStrategy: "sequential",
+      appPortRange: [4200, 4299],
+    });
+    expect(resolveAppConfig(config, "/repo", "/repo/apps/range-only")).toEqual({
+      name: "range-only",
+      appPortStrategy: "stable",
+      appPortRange: [4600, 4699],
+    });
+    expect(resolveAppConfig(config, "/repo", "/repo/apps/pinned")).toEqual({
+      name: "pinned",
+      appPortStrategy: "sequential",
+      appPortRange: [4500, 4599],
+    });
+  });
+
+  it("keeps strategy and range keys out when nothing sets them", () => {
+    const config: PortlessConfig = { apps: { "apps/web": { name: "web" } } };
+    expect(resolveAppConfig(config, "/repo", "/repo/apps/web")).toStrictEqual({ name: "web" });
+    expect(resolveAppConfig(config, "/repo", "/repo/packages/shared")).toStrictEqual({});
+  });
+
+  it("returns top-level strategy and range in single-app mode", () => {
+    const config: PortlessConfig = {
+      name: "myapp",
+      appPortStrategy: "sequential",
+      appPortRange: [4300, 4399],
+    };
+    const result = resolveAppConfig(config, "/repo", "/repo");
+    expect(result.appPortStrategy).toBe("sequential");
+    expect(result.appPortRange).toEqual([4300, 4399]);
+  });
+});
+
+describe("resolveAppAllocation", () => {
+  const noEnv: NodeJS.ProcessEnv = {};
+
+  it("defaults to a random port in the 4000-4999 range", () => {
+    expect(resolveAppAllocation(undefined, noEnv)).toEqual({
+      strategy: "random",
+      range: [4000, 4999],
+    });
+  });
+
+  it("uses config values and lets a fixed port win", () => {
+    expect(
+      resolveAppAllocation({ appPortStrategy: "stable", appPortRange: [4200, 4299] }, noEnv)
+    ).toEqual({ strategy: "stable", range: [4200, 4299] });
+
+    expect(resolveAppAllocation({ appPort: 4100, appPortStrategy: "stable" }, noEnv)).toEqual({
+      port: 4100,
+      strategy: "stable",
+      range: [4000, 4999],
+    });
+  });
+
+  it("lets environment variables override config", () => {
+    const env = {
+      PORTLESS_APP_PORT: " 4300 ",
+      PORTLESS_APP_PORT_STRATEGY: " Sequential ",
+      PORTLESS_APP_PORT_RANGE: "  4400 - 4500 ",
+    };
+    expect(
+      resolveAppAllocation({ appPort: 4100, appPortStrategy: "stable", appPortRange: [1, 2] }, env)
+    ).toEqual({ port: 4300, strategy: "sequential", range: [4400, 4500] });
+  });
+
+  it("treats empty environment values as unset", () => {
+    const env = {
+      PORTLESS_APP_PORT: "",
+      PORTLESS_APP_PORT_STRATEGY: "",
+      PORTLESS_APP_PORT_RANGE: "",
+    };
+    expect(resolveAppAllocation({ appPortStrategy: "stable" }, env)).toEqual({
+      strategy: "stable",
+      range: [4000, 4999],
+    });
+  });
+
+  it("rejects invalid and whitespace-only environment values", () => {
+    const cases: [NodeJS.ProcessEnv, RegExp][] = [
+      [{ PORTLESS_APP_PORT: "0" }, /Invalid PORTLESS_APP_PORT=/],
+      [{ PORTLESS_APP_PORT: "70000" }, /Invalid PORTLESS_APP_PORT=/],
+      [{ PORTLESS_APP_PORT: "   " }, /Invalid PORTLESS_APP_PORT=/],
+      [{ PORTLESS_APP_PORT_STRATEGY: "fixed" }, /Invalid PORTLESS_APP_PORT_STRATEGY=/],
+      [{ PORTLESS_APP_PORT_STRATEGY: "   " }, /Invalid PORTLESS_APP_PORT_STRATEGY=/],
+      [{ PORTLESS_APP_PORT: "4300", PORTLESS_APP_PORT_STRATEGY: "nope" }, /STRATEGY/],
+      [{ PORTLESS_APP_PORT_RANGE: "4200" }, /Invalid PORTLESS_APP_PORT_RANGE=/],
+      [{ PORTLESS_APP_PORT_RANGE: "5000-4200" }, /Invalid PORTLESS_APP_PORT_RANGE=/],
+      [{ PORTLESS_APP_PORT_RANGE: "4300-4400-4500" }, /Invalid PORTLESS_APP_PORT_RANGE=/],
+      [{ PORTLESS_APP_PORT_RANGE: "0-4300" }, /Invalid PORTLESS_APP_PORT_RANGE=/],
+      [{ PORTLESS_APP_PORT_RANGE: "   " }, /Invalid PORTLESS_APP_PORT_RANGE=/],
+    ];
+    for (const [env, message] of cases) {
+      expect(() => resolveAppAllocation(undefined, env), JSON.stringify(env)).toThrow(message);
+    }
   });
 });
 

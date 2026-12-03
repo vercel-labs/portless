@@ -5,7 +5,14 @@ import * as net from "node:net";
 import * as os from "node:os";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { RouteStore, RouteConflictError, RoutesFileError } from "./routes.js";
+import {
+  RouteStore,
+  RouteConflictError,
+  RoutesFileError,
+  classifyRoute,
+  portCandidates,
+  type RouteMapping,
+} from "./routes.js";
 import { ensureStateDir } from "./utils.js";
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -1188,6 +1195,7 @@ describe("RouteStore", () => {
         ngrokPid: 123,
         cloudflareUrl: "https://abc.trycloudflare.com",
         cloudflarePid: 456,
+        tunnelPending: true,
         tailscaleUrl: "https://dev.tail1234.ts.net",
         tailscaleHttpsPort: 8443,
         tailscaleFunnel: true,
@@ -1198,6 +1206,7 @@ describe("RouteStore", () => {
       expect(route.ngrokPid).toBeUndefined();
       expect(route.cloudflareUrl).toBeUndefined();
       expect(route.cloudflarePid).toBeUndefined();
+      expect(route.tunnelPending).toBeUndefined();
       expect(route.tailscaleUrl).toBeUndefined();
       expect(route.tailscaleHttpsPort).toBeUndefined();
       expect(route.tailscaleFunnel).toBeUndefined();
@@ -1560,5 +1569,745 @@ describe("RouteStore", () => {
       expect(routes[0].ngrokUrl).toBeUndefined();
       expect(routes[0].ngrokPid).toBeUndefined();
     });
+  });
+
+  describe("route origin", () => {
+    it("persists cwd, worktreeRoot and branch and omits absent ones", async () => {
+      const appDir = path.join(tmpDir, "app");
+      fs.mkdirSync(appDir);
+      await store.register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 4001,
+        cwd: appDir,
+        worktreeRoot: tmpDir,
+        branch: "feature/login",
+      });
+      await store.register({
+        hostnames: ["bare.localhost"],
+        pid: process.pid,
+        port: 4002,
+        branch: "",
+      });
+
+      if (process.platform !== "win32") {
+        expect(fs.statSync(store.getRoutesPath()).mode & 0o777).toBe(0o600);
+      }
+
+      const raw = JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8")) as Array<{
+        hostname: string;
+        [key: string]: unknown;
+      }>;
+      const app = raw.find((entry) => entry.hostname === "app.localhost");
+      expect(app).toMatchObject({ cwd: appDir, worktreeRoot: tmpDir, branch: "feature/login" });
+      const bare = raw.find((entry) => entry.hostname === "bare.localhost");
+      expect(bare).toBeDefined();
+      expect(bare).not.toHaveProperty("cwd");
+      expect(bare).not.toHaveProperty("worktreeRoot");
+      expect(bare).not.toHaveProperty("branch");
+      expect(store.findActiveRoute("app.localhost")).toMatchObject({
+        cwd: appDir,
+        worktreeRoot: tmpDir,
+        branch: "feature/login",
+      });
+    });
+
+    it("skips stored entries with non-string or empty origin fields", () => {
+      const valid = {
+        hostname: "valid.localhost",
+        port: 4001,
+        pid: process.pid,
+        cwd: tmpDir,
+        worktreeRoot: tmpDir,
+        branch: "main",
+      };
+      const plain = { hostname: "plain.localhost", port: 4002, pid: process.pid };
+      const routes = [
+        valid,
+        plain,
+        { ...valid, hostname: "cwd-number.localhost", cwd: 42 },
+        { ...valid, hostname: "cwd-empty.localhost", cwd: "" },
+        { ...valid, hostname: "worktree-empty.localhost", worktreeRoot: "" },
+        { ...valid, hostname: "branch-number.localhost", branch: 7 },
+      ];
+      store.ensureDir();
+      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
+      expect(store.loadRoutes()).toEqual([valid, plain]);
+    });
+  });
+
+  describe("RouteConflictError", () => {
+    const conflictFor = async (input: Parameters<RouteStore["register"]>[0]): Promise<unknown> => {
+      try {
+        await store.register(input);
+        return undefined;
+      } catch (err) {
+        return err;
+      }
+    };
+
+    it("carries the stored route and the state it was in", async () => {
+      const appDir = path.join(tmpDir, "app");
+      fs.mkdirSync(appDir);
+      await store.register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 4001,
+        cwd: appDir,
+        worktreeRoot: tmpDir,
+        branch: "main",
+      });
+
+      const active = await conflictFor({
+        hostnames: ["app.localhost"],
+        pid: process.ppid,
+        port: 4002,
+      });
+      expect(active).toBeInstanceOf(RouteConflictError);
+      expect((active as RouteConflictError).state).toBe("active");
+      expect((active as RouteConflictError).route).toMatchObject({
+        hostname: "app.localhost",
+        port: 4001,
+        pid: process.pid,
+        cwd: appDir,
+        worktreeRoot: tmpDir,
+        branch: "main",
+      });
+
+      fs.rmSync(appDir, { recursive: true });
+      const missing = await conflictFor({
+        hostnames: ["app.localhost"],
+        pid: process.ppid,
+        port: 4002,
+      });
+      expect(missing).toBeInstanceOf(RouteConflictError);
+      expect((missing as RouteConflictError).state).toBe("live-missing-dir");
+      expect((missing as RouteConflictError).route.cwd).toBe(appDir);
+    });
+  });
+
+  describe("findActiveRoute", () => {
+    it("returns the live route for a hostname", async () => {
+      await store.register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 4001,
+        cwd: tmpDir,
+      });
+
+      expect(store.findActiveRoute("app.localhost")).toMatchObject({
+        hostname: "app.localhost",
+        port: 4001,
+      });
+      expect(store.findActiveRoute("missing.localhost")).toBeUndefined();
+    });
+
+    it("keeps a live route whose directory was deleted", async () => {
+      const appDir = path.join(tmpDir, "app");
+      fs.mkdirSync(appDir);
+      await store.register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 4001,
+        cwd: appDir,
+      });
+      fs.rmSync(appDir, { recursive: true });
+
+      expect(store.findActiveRoute("app.localhost")).toMatchObject({
+        hostname: "app.localhost",
+        cwd: appDir,
+      });
+    });
+
+    it("ignores dead and retired routes", () => {
+      store.ensureDir();
+      fs.writeFileSync(
+        store.getRoutesPath(),
+        JSON.stringify([
+          { hostname: "dead.localhost", port: 4002, pid: 999999 },
+          { hostname: "retired.localhost", port: 4003, pid: process.pid, retired: true },
+        ])
+      );
+      expect(store.findActiveRoute("dead.localhost")).toBeUndefined();
+      expect(store.findActiveRoute("retired.localhost")).toBeUndefined();
+    });
+
+    it("throws RoutesFileError for a corrupt routes file", () => {
+      store.ensureDir();
+      fs.writeFileSync(store.getRoutesPath(), "not json");
+      expect(() => store.findActiveRoute("app.localhost")).toThrow(RoutesFileError);
+      expect(fs.readFileSync(store.getRoutesPath(), "utf-8")).toBe("not json");
+    });
+
+    it("returns undefined when the state directory does not exist", () => {
+      const missingStore = new RouteStore(path.join(tmpDir, "missing", "state"));
+      expect(missingStore.findActiveRoute("app.localhost")).toBeUndefined();
+    });
+
+    it("throws when routes.json is not a regular file", () => {
+      store.ensureDir();
+      fs.mkdirSync(store.getRoutesPath());
+      expect(() => store.findActiveRoute("app.localhost")).toThrow(
+        /Refusing non-regular file|Could not read routes file/
+      );
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "throws when the state directory cannot be trusted",
+      async () => {
+        await store.register({ hostnames: ["app.localhost"], pid: process.pid, port: 4001 });
+        fs.chmodSync(tmpDir, 0o777);
+        try {
+          expect(() => store.findActiveRoute("app.localhost")).toThrow(
+            /Cannot use state directory/
+          );
+        } finally {
+          fs.chmodSync(tmpDir, 0o755);
+        }
+      }
+    );
+  });
+
+  describe("inspectForPrune", () => {
+    it("reports nothing for an empty table", () => {
+      expect(store.inspectForPrune()).toEqual({ stale: [], missingDir: [] });
+    });
+
+    it("splits dead shares from live routes whose directory is gone", () => {
+      const appDir = path.join(tmpDir, "app");
+      fs.mkdirSync(appDir);
+      store.ensureDir();
+      const routes = [
+        { hostname: "active.localhost", port: 4001, pid: process.pid, cwd: appDir },
+        {
+          hostname: "missing.localhost",
+          port: 4002,
+          pid: process.pid,
+          cwd: path.join(tmpDir, "gone"),
+        },
+        { hostname: "dead.localhost", port: 4003, pid: 999999 },
+        { hostname: "shared.localhost", port: 4004, pid: 999999, tailscaleHttpsPort: 8443 },
+        {
+          hostname: "retired.localhost",
+          port: 4005,
+          pid: process.pid,
+          retired: true,
+          tailscaleHttpsPort: 8444,
+        },
+      ];
+      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(routes));
+
+      const { stale, missingDir } = store.inspectForPrune();
+      expect(stale.map((route) => route.hostname)).toEqual([
+        "dead.localhost",
+        "shared.localhost",
+        "retired.localhost",
+      ]);
+      expect(missingDir.map((route) => route.hostname)).toEqual(["missing.localhost"]);
+      expect(JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8"))).toEqual(routes);
+    });
+  });
+
+  describe("app port strategies", () => {
+    it("allocates from the bottom of the range and advances past held ports", async () => {
+      const range: readonly [number, number] = [24345, 24346];
+      const first = await store.register({
+        hostnames: ["one.localhost"],
+        pid: process.pid,
+        strategy: "sequential",
+        range,
+      });
+      const second = await store.register({
+        hostnames: ["two.localhost"],
+        pid: process.pid,
+        strategy: "sequential",
+        range,
+      });
+      expect(first.port).toBe(24345);
+      expect(second.port).toBe(24346);
+    });
+
+    it("skips a port held by a bound socket", async () => {
+      const server = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const heldPort = (server.address() as net.AddressInfo).port;
+      try {
+        const { port } = await store.register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          strategy: "sequential",
+          range: [heldPort, heldPort + 5],
+        });
+        expect(port).toBeGreaterThan(heldPort);
+        expect(port).toBeLessThanOrEqual(heldPort + 5);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it("treats blocked ports as unavailable", async () => {
+      await expect(
+        store.register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          strategy: "sequential",
+          range: [6665, 6665],
+        })
+      ).rejects.toThrow("No free port found in range 6665-6665");
+    });
+
+    it("keeps a hostname on the same port across runs", async () => {
+      const range: readonly [number, number] = [24400, 24450];
+      const first = await store.register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        strategy: "stable",
+        range,
+      });
+
+      const raw = JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8")) as Array<{
+        pid: number;
+      }>;
+      fs.writeFileSync(
+        store.getRoutesPath(),
+        JSON.stringify(raw.map((entry) => ({ ...entry, pid: 999999 })))
+      );
+
+      const second = await store.register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        strategy: "stable",
+        range,
+      });
+      expect(second.port).toBe(first.port);
+      expect(second.killedPids).toEqual([]);
+    });
+
+    it("moves a stable hostname off a port another route holds", async () => {
+      const range: readonly [number, number] = [24400, 24450];
+      const preferred = await store.register({
+        hostnames: ["b.localhost"],
+        pid: process.pid,
+        strategy: "stable",
+        range,
+      });
+      store.remove(["b.localhost"]);
+      await store.register({ hostnames: ["held.localhost"], pid: 0, port: preferred.port });
+
+      const moved = await store.register({
+        hostnames: ["b.localhost"],
+        pid: process.pid,
+        strategy: "stable",
+        range,
+      });
+      expect(moved.port).not.toBe(preferred.port);
+      expect(moved.port).toBeGreaterThanOrEqual(range[0]);
+      expect(moved.port).toBeLessThanOrEqual(range[1]);
+    });
+
+    it("gives distinct hostnames distinct ports in a shared stable range", async () => {
+      const range: readonly [number, number] = [24400, 24450];
+      const ports: number[] = [];
+      for (const hostname of ["alpha.localhost", "beta.localhost", "gamma.localhost"]) {
+        const { port } = await store.register({
+          hostnames: [hostname],
+          pid: process.pid,
+          strategy: "stable",
+          range,
+        });
+        ports.push(port);
+      }
+      expect(new Set(ports).size).toBe(3);
+    });
+
+    it("keeps random allocations inside a custom range", async () => {
+      const { port } = await store.register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        strategy: "random",
+        range: [24500, 24505],
+      });
+      expect(port).toBeGreaterThanOrEqual(24500);
+      expect(port).toBeLessThanOrEqual(24505);
+    });
+
+    it("reports the exhausted range and leaves storage untouched", async () => {
+      store.ensureDir();
+      const held = Array.from({ length: 6 }, (_, i) => ({
+        hostname: `held-${i}.localhost`,
+        port: 24500 + i,
+        pid: 0,
+      }));
+      fs.writeFileSync(store.getRoutesPath(), JSON.stringify(held));
+
+      await expect(
+        store.register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          strategy: "random",
+          range: [24500, 24505],
+        })
+      ).rejects.toThrow("No free port found in range 24500-24505");
+      expect(store.loadRoutes()).toEqual(held);
+    });
+  });
+
+  describe("single-port range held by a live owner", () => {
+    function isAlive(pid: number): boolean {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    async function spawnListener(
+      options: { drainOnTerm?: boolean } = {}
+    ): Promise<{ pid: number; port: number; stop: () => Promise<void> }> {
+      const signalScript = options.drainOnTerm
+        ? ['process.on("SIGTERM", () => server.close());', "setInterval(() => {}, 1000);"]
+        : ['process.on("SIGTERM", () => server.close(() => process.exit(0)));'];
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          [
+            'const net = require("node:net");',
+            "const server = net.createServer();",
+            ...signalScript,
+            'server.listen(0, "127.0.0.1", () => process.stdout.write(String(server.address().port)));',
+          ].join("\n"),
+        ],
+        { stdio: ["ignore", "pipe", "ignore"] }
+      );
+      const port = await new Promise<number>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", (code) => reject(new Error(`listener exited with code ${code}`)));
+        child.stdout!.once("data", (chunk: Buffer) => resolve(Number(chunk.toString("utf-8"))));
+      });
+      return {
+        pid: child.pid!,
+        port,
+        stop: async () => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          child.kill(options.drainOnTerm ? "SIGKILL" : "SIGTERM");
+          await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+        },
+      };
+    }
+
+    async function spawnTunnel(): Promise<{ pid: number; stop: () => Promise<void> }> {
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+        stdio: "ignore",
+      });
+      await new Promise<void>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("spawn", () => resolve());
+      });
+      return {
+        pid: child.pid!,
+        stop: async () => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          child.kill("SIGTERM");
+          await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+        },
+      };
+    }
+
+    it("reports the hostname conflict instead of an exhausted range", async () => {
+      const owner = await spawnListener();
+      try {
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
+        await expect(
+          store.register({
+            hostnames: ["app.localhost"],
+            pid: process.pid,
+            strategy: "sequential",
+            range: [owner.port, owner.port],
+          })
+        ).rejects.toThrow(RouteConflictError);
+        expect(store.loadRoutes()).toMatchObject([
+          { hostname: "app.localhost", port: owner.port, pid: owner.pid },
+        ]);
+      } finally {
+        await owner.stop();
+      }
+    });
+
+    it("stops the owner and reclaims its port with force", async () => {
+      const owner = await spawnListener();
+      try {
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
+        const taken = await store.register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          strategy: "sequential",
+          range: [owner.port, owner.port],
+          force: true,
+        });
+        expect(taken.port).toBe(owner.port);
+        expect(taken.killedPids).toContain(owner.pid);
+        expect(store.loadRoutes()).toEqual([
+          expect.objectContaining({
+            hostname: "app.localhost",
+            port: owner.port,
+            pid: process.pid,
+          }),
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(isAlive(owner.pid)).toBe(false);
+      } finally {
+        await owner.stop();
+      }
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "does not reuse a port while the signaled owner drains",
+      async () => {
+        const owner = await spawnListener({ drainOnTerm: true });
+        try {
+          await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
+          await expect(
+            store.register({
+              hostnames: ["app.localhost"],
+              pid: process.pid,
+              strategy: "sequential",
+              range: [owner.port, owner.port],
+              force: true,
+            })
+          ).rejects.toThrow(`No free port found in range ${owner.port}-${owner.port}`);
+          expect(isAlive(owner.pid)).toBe(true);
+          expect(store.loadRoutes({ includeStale: true })).toEqual([
+            expect.objectContaining({
+              hostname: "app.localhost",
+              port: owner.port,
+              pid: owner.pid,
+            }),
+          ]);
+        } finally {
+          await owner.stop();
+        }
+      }
+    );
+
+    it("does not reuse the port while a recorded tunnel runs", async () => {
+      const owner = await spawnListener();
+      const tunnel = await spawnTunnel();
+      try {
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
+        store.updateRoute("app.localhost", { ngrokPid: tunnel.pid });
+        await expect(
+          store.register({
+            hostnames: ["app.localhost"],
+            pid: process.pid,
+            strategy: "sequential",
+            range: [owner.port, owner.port],
+            force: true,
+          })
+        ).rejects.toThrow(`No free port found in range ${owner.port}-${owner.port}`);
+        expect(isAlive(tunnel.pid)).toBe(true);
+        expect(isAlive(owner.pid)).toBe(true);
+        await tunnel.stop();
+        await owner.stop();
+        const taken = await store.register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          strategy: "sequential",
+          range: [owner.port, owner.port],
+        });
+        expect(taken.port).toBe(owner.port);
+        expect(store.loadRoutes()).toEqual([
+          expect.objectContaining({
+            hostname: "app.localhost",
+            port: owner.port,
+            pid: process.pid,
+          }),
+        ]);
+      } finally {
+        await tunnel.stop();
+        await owner.stop();
+      }
+    });
+
+    it("leaves the owner running while its tunnel is only starting", async () => {
+      const owner = await spawnListener();
+      try {
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
+        store.updateRoute("app.localhost", { tunnelPending: true });
+        await expect(
+          store.register({
+            hostnames: ["app.localhost"],
+            pid: process.pid,
+            strategy: "sequential",
+            range: [owner.port, owner.port],
+            force: true,
+          })
+        ).rejects.toThrow(`No free port found in range ${owner.port}-${owner.port}`);
+        expect(isAlive(owner.pid)).toBe(true);
+        expect(store.loadRoutes({ includeStale: true })).toEqual([
+          expect.objectContaining({
+            hostname: "app.localhost",
+            port: owner.port,
+            pid: owner.pid,
+            tunnelPending: true,
+          }),
+        ]);
+        store.updateRoute("app.localhost", { tunnelPending: null });
+        const taken = await store.register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          strategy: "sequential",
+          range: [owner.port, owner.port],
+          force: true,
+        });
+        expect(taken.port).toBe(owner.port);
+        expect(isAlive(owner.pid)).toBe(false);
+      } finally {
+        await owner.stop();
+      }
+    });
+
+    it("keeps a removed port reserved until its recorded tunnel exits", async () => {
+      const owner = await spawnListener();
+      const tunnel = await spawnTunnel();
+      try {
+        await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
+        store.updateRoute("app.localhost", { ngrokPid: tunnel.pid });
+        store.remove(["app.localhost"], owner.pid);
+        expect(store.loadRoutes()).toEqual([]);
+        await owner.stop();
+        await expect(
+          store.register({
+            hostnames: ["app.localhost"],
+            pid: process.pid,
+            strategy: "sequential",
+            range: [owner.port, owner.port],
+          })
+        ).rejects.toThrow(`No free port found in range ${owner.port}-${owner.port}`);
+        expect(isAlive(tunnel.pid)).toBe(true);
+        await tunnel.stop();
+        const taken = await store.register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          strategy: "sequential",
+          range: [owner.port, owner.port],
+        });
+        expect(taken.port).toBe(owner.port);
+        expect(store.loadRoutes()).toEqual([
+          expect.objectContaining({
+            hostname: "app.localhost",
+            port: owner.port,
+            pid: process.pid,
+          }),
+        ]);
+      } finally {
+        await tunnel.stop();
+        await owner.stop();
+      }
+    });
+  });
+});
+
+describe("classifyRoute", () => {
+  let workDir: string;
+
+  beforeEach(() => {
+    workDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-classify-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  });
+
+  const route = (
+    overrides: { pid?: number; cwd?: string; retired?: true; tailscaleHttpsPort?: number } = {}
+  ): RouteMapping => {
+    const entry: RouteMapping = {
+      hostname: "app.localhost",
+      port: 4000,
+      pid: overrides.pid ?? process.pid,
+    };
+    if (overrides.cwd !== undefined) entry.cwd = overrides.cwd;
+    if (overrides.retired !== undefined) entry.retired = overrides.retired;
+    if (overrides.tailscaleHttpsPort !== undefined) {
+      entry.tailscaleHttpsPort = overrides.tailscaleHttpsPort;
+    }
+    return entry;
+  };
+
+  it("returns active for a live route whose directory exists", () => {
+    expect(classifyRoute(route({ cwd: workDir }))).toBe("active");
+  });
+
+  it("returns active for a live route with no recorded directory", () => {
+    expect(classifyRoute(route())).toBe("active");
+  });
+
+  it("returns active for a static alias even when its directory is gone", () => {
+    expect(classifyRoute(route({ pid: 0, cwd: path.join(workDir, "gone") }))).toBe("active");
+  });
+
+  it("returns live-missing-dir once the recorded directory is deleted", () => {
+    const appDir = path.join(workDir, "app");
+    fs.mkdirSync(appDir);
+    expect(classifyRoute(route({ cwd: appDir }))).toBe("active");
+    fs.rmSync(appDir, { recursive: true });
+    expect(classifyRoute(route({ cwd: appDir }))).toBe("live-missing-dir");
+  });
+
+  it("returns live-missing-dir when the recorded path sits below a file", () => {
+    const file = path.join(workDir, "file");
+    fs.writeFileSync(file, "");
+    expect(classifyRoute(route({ cwd: path.join(file, "app") }))).toBe("live-missing-dir");
+  });
+
+  it("returns live-missing-dir when a file replaces the recorded directory", () => {
+    const appDir = path.join(workDir, "app");
+    fs.mkdirSync(appDir);
+    expect(classifyRoute(route({ cwd: appDir }))).toBe("active");
+    fs.rmSync(appDir, { recursive: true });
+    fs.writeFileSync(appDir, "");
+    expect(classifyRoute(route({ cwd: appDir }))).toBe("live-missing-dir");
+  });
+
+  it("returns dead for a dead or retired owner without a share", () => {
+    expect(classifyRoute(route({ pid: 999999 }))).toBe("dead");
+    expect(classifyRoute(route({ retired: true, cwd: workDir }))).toBe("dead");
+  });
+
+  it("returns stale-with-share for a dead or retired owner with a share", () => {
+    expect(classifyRoute(route({ pid: 999999, tailscaleHttpsPort: 8443 }))).toBe(
+      "stale-with-share"
+    );
+    expect(classifyRoute(route({ retired: true, tailscaleHttpsPort: 8443 }))).toBe(
+      "stale-with-share"
+    );
+  });
+});
+
+describe("portCandidates", () => {
+  const range: readonly [number, number] = [4000, 4003];
+
+  it("scans a sequential range from the bottom", () => {
+    expect([...portCandidates("sequential", range, "app.localhost")]).toEqual([
+      4000, 4001, 4002, 4003,
+    ]);
+  });
+
+  it("yields every stable port exactly once in a repeatable order", () => {
+    const ports = [...portCandidates("stable", range, "app.localhost")];
+    expect([...ports].sort((a, b) => a - b)).toEqual([4000, 4001, 4002, 4003]);
+    expect(ports).toEqual([...portCandidates("stable", range, "app.localhost")]);
+  });
+
+  it("keeps random candidates inside the range before scanning it linearly", () => {
+    const ports = [...portCandidates("random", range, "app.localhost")];
+    expect(ports.length).toBeGreaterThan(4);
+    expect(ports.every((port) => port >= 4000 && port <= 4003)).toBe(true);
+    expect(ports.slice(-4)).toEqual([4000, 4001, 4002, 4003]);
   });
 });

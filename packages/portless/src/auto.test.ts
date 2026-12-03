@@ -8,6 +8,8 @@ import {
   truncateLabel,
   inferProjectName,
   resolveWorktreeNaming,
+  resolveWorktreeIdentity,
+  routeOriginFromIdentity,
   composeHostname,
 } from "./auto.js";
 
@@ -339,6 +341,100 @@ describe("resolveWorktreeNaming", () => {
   });
 });
 
+describe("resolveWorktreeIdentity (filesystem fallback)", () => {
+  let tmpDir: string;
+  let worktreeDir: string;
+  let gitDir: string;
+
+  const directoryConfig = { prefix: "directory" } as const;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-test-"));
+    vi.stubEnv("PORTLESS_PREFIX", undefined);
+    worktreeDir = path.join(tmpDir, "Review_Login");
+    gitDir = path.join(tmpDir, "fake-bare.git", "worktrees", "wt");
+    fs.mkdirSync(gitDir, { recursive: true });
+    fs.mkdirSync(worktreeDir, { recursive: true });
+    fs.writeFileSync(path.join(worktreeDir, ".git"), `gitdir: ${gitDir}\n`);
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
+
+  function writeHead(content: string): void {
+    fs.writeFileSync(path.join(gitDir, "HEAD"), content);
+  }
+
+  it("labels a linked worktree by its directory across branches and detached HEAD", () => {
+    const root = fs.realpathSync.native(worktreeDir);
+    writeHead("ref: refs/heads/feature/login\n");
+    expect(resolveWorktreeIdentity(worktreeDir, directoryConfig)).toEqual({
+      root,
+      branch: "feature/login",
+      label: "review-login",
+    });
+    expect(resolveWorktreeNaming({ cwd: worktreeDir, config: directoryConfig })).toMatchObject({
+      prefix: "review-login",
+      source: "git worktree directory",
+    });
+
+    for (const branch of ["feature/other", "main", "master"]) {
+      writeHead(`ref: refs/heads/${branch}\n`);
+      expect(resolveWorktreeIdentity(worktreeDir, directoryConfig)?.label).toBe("review-login");
+    }
+
+    writeHead("abc123def456\n");
+    expect(resolveWorktreeIdentity(worktreeDir, directoryConfig)).toEqual({
+      root,
+      branch: null,
+      label: "review-login",
+    });
+  });
+
+  it("keeps PORTLESS_PREFIX above the directory label", () => {
+    writeHead("ref: refs/heads/feature/login\n");
+    vi.stubEnv("PORTLESS_PREFIX", "from-env");
+    expect(resolveWorktreeNaming({ cwd: worktreeDir, config: directoryConfig })).toMatchObject({
+      prefix: "from-env",
+      source: "PORTLESS_PREFIX",
+    });
+  });
+
+  it("returns a null label for the main checkout", () => {
+    const mainDir = path.join(tmpDir, "main-repo");
+    fs.mkdirSync(path.join(mainDir, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(mainDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+    expect(resolveWorktreeIdentity(mainDir, directoryConfig)).toEqual({
+      root: fs.realpathSync.native(mainDir),
+      branch: "main",
+      label: null,
+    });
+    expect(resolveWorktreeNaming({ cwd: mainDir, config: directoryConfig })).toBeNull();
+  });
+
+  it("returns null outside git and builds an origin with only the directory", () => {
+    const plainDir = path.join(tmpDir, "plain");
+    fs.mkdirSync(plainDir, { recursive: true });
+    expect(resolveWorktreeIdentity(plainDir)).toBeNull();
+    expect(routeOriginFromIdentity(plainDir, resolveWorktreeIdentity(plainDir))).toEqual({
+      cwd: fs.realpathSync.native(plainDir),
+    });
+  });
+
+  it("uses a precomputed identity instead of running git", () => {
+    const mainDir = path.join(tmpDir, "main-repo");
+    fs.mkdirSync(path.join(mainDir, ".git"), { recursive: true });
+    expect(resolveWorktreeNaming({ cwd: mainDir, config: directoryConfig })).toBeNull();
+
+    const identity = { root: mainDir, branch: "feature/login", label: "from-identity" };
+    expect(
+      resolveWorktreeNaming({ cwd: mainDir, config: directoryConfig, identity })
+    ).toMatchObject({ prefix: "from-identity", source: "git worktree directory" });
+  });
+});
+
 // ---------------------------------------------------------------------------
 // resolveWorktreeNaming (git CLI path)
 // ---------------------------------------------------------------------------
@@ -481,6 +577,76 @@ describe("resolveWorktreeNaming (git CLI path)", { timeout: 15_000 }, () => {
     expect(result).not.toBeNull();
     expect(result!.prefix.length).toBeLessThanOrEqual(63);
     expect(result!.source).toBe("git branch");
+  });
+
+  it("labels a linked worktree by directory and keeps it across branches and detached HEAD", () => {
+    const directoryConfig = { prefix: "directory" } as const;
+    const repo = path.join(tmpDir, "repo");
+    initRepoWithCommit(repo);
+    runGit(repo, ["branch", "feature-login"]);
+    const wtDir = path.join(tmpDir, "Review_Login");
+    runGit(repo, ["worktree", "add", wtDir, "feature-login"]);
+
+    const root = fs.realpathSync.native(wtDir);
+    expect(resolveWorktreeIdentity(wtDir, directoryConfig)).toEqual({
+      root,
+      branch: "feature-login",
+      label: "review-login",
+    });
+    expect(resolveWorktreeNaming({ cwd: wtDir, config: directoryConfig })).toMatchObject({
+      prefix: "review-login",
+      source: "git worktree directory",
+    });
+
+    runGit(wtDir, ["checkout", "-b", "feature-other"]);
+    expect(resolveWorktreeIdentity(wtDir, directoryConfig)).toEqual({
+      root,
+      branch: "feature-other",
+      label: "review-login",
+    });
+
+    runGit(wtDir, ["checkout", "--detach"]);
+    expect(resolveWorktreeIdentity(wtDir, directoryConfig)).toEqual({
+      root,
+      branch: null,
+      label: "review-login",
+    });
+
+    const identity = resolveWorktreeIdentity(wtDir, directoryConfig);
+    expect(resolveWorktreeNaming({ cwd: wtDir, config: directoryConfig, identity })).toEqual(
+      resolveWorktreeNaming({ cwd: wtDir, config: directoryConfig })
+    );
+  });
+
+  it("reports the main checkout identity without a label", () => {
+    const repo = path.join(tmpDir, "repo");
+    initRepoWithCommit(repo);
+    expect(resolveWorktreeIdentity(repo, { prefix: "directory" })).toEqual({
+      root: fs.realpathSync.native(repo),
+      branch: "main",
+      label: null,
+    });
+    expect(resolveWorktreeNaming({ cwd: repo, config: { prefix: "directory" } })).toBeNull();
+  });
+
+  it("builds a route origin with the worktree root and branch", () => {
+    const repo = path.join(tmpDir, "repo");
+    initRepoWithCommit(repo);
+    runGit(repo, ["branch", "feature-login"]);
+    const wtDir = path.join(tmpDir, "wt-login");
+    runGit(repo, ["worktree", "add", wtDir, "feature-login"]);
+
+    expect(routeOriginFromIdentity(wtDir, resolveWorktreeIdentity(wtDir))).toEqual({
+      cwd: fs.realpathSync.native(wtDir),
+      worktreeRoot: fs.realpathSync.native(wtDir),
+      branch: "feature-login",
+    });
+
+    runGit(wtDir, ["checkout", "--detach"]);
+    expect(routeOriginFromIdentity(wtDir, resolveWorktreeIdentity(wtDir))).toEqual({
+      cwd: fs.realpathSync.native(wtDir),
+      worktreeRoot: fs.realpathSync.native(wtDir),
+    });
   });
 });
 

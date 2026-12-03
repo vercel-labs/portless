@@ -45,7 +45,7 @@ portless myapp next dev
 
 HTTPS with HTTP/2 is enabled by default. On first run, portless generates a local CA, trusts it, and binds port 443 (auto-elevates with sudo on macOS/Linux). Use `--no-tls` for plain HTTP.
 
-When you run an app, portless starts the proxy if needed and sets the `PORT` environment variable, using a random port from 4000 to 4999 by default. Most frameworks, including Next.js and Nuxt, read `PORT` automatically. For server commands in supported frameworks that ignore `PORT`, such as Vite, Vinext, Astro, Angular, Expo, and Wrangler, portless injects `--port` and, when needed, `--host` (`--ip` for Wrangler). See [Port assignment](/configuration#port-assignment) for supported frameworks, non-serving commands, custom variable names, `{PORT}` placeholders, `$PORT` expansion, `sh -c`, and Turborepo workspaces.
+When you run an app, portless starts the proxy if needed and sets the `PORT` environment variable, using a random port from 4000 to 4999 by default. Set `appPortStrategy` to `"stable"` to keep the same port across restarts, or `"sequential"` for the lowest free port, and `appPortRange` to change the range. Most frameworks, including Next.js and Nuxt, read `PORT` automatically. For server commands in supported frameworks that ignore `PORT`, such as Vite, Vinext, Astro, Angular, Expo, and Wrangler, portless injects `--port` and, when needed, `--host` (`--ip` for Wrangler). See [Port assignment](/configuration#port-assignment) for port strategies, supported frameworks, non-serving commands, custom variable names, `{PORT}` placeholders, `$PORT` expansion, `sh -c`, and Turborepo workspaces.
 
 ## Use in package.json
 
@@ -109,7 +109,7 @@ Repeat `--name` to serve one dev server on multiple hostnames. Each name gets th
 portless run --name myapp next dev   # -> https://fix-ui.myapp.localhost
 ```
 
-Use `--prefix <label>` (or `PORTLESS_PREFIX`) to set the label yourself, with `""` for none. See [Configuration](/configuration) to change the label style or the whole hostname.
+Use `--prefix <label>` (or `PORTLESS_PREFIX`) to set the label yourself, with `""` for none. `worktree.prefix` also accepts `"directory"` to label each worktree by its directory name, which keeps the hostname stable across branch switches. See [Configuration](/configuration) to change the label style or the whole hostname.
 
 ## Custom TLD
 

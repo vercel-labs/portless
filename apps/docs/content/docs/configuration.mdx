@@ -22,7 +22,7 @@ portless        # runs "dev" script, https://myapp.localhost
 
 In each project directory, portless checks `portless.json`, `.config/portless.json`, and the `package.json` `"portless"` key in that order. Only a missing standalone file advances to the next source; an invalid or unreadable file fails. Paths in `apps` are relative to the project directory, including when the config is in `.config`.
 
-The name is inferred from `package.json` if not set in config. The script defaults to `"dev"`. Only `worktree` options inherit from the workspace root into package directories; `name`, `script`, `appPort`, and `proxy` remain cwd-only.
+The name is inferred from `package.json` if not set in config. The script defaults to `"dev"`. `worktree` options inherit from the workspace root into package directories. Top-level `appPortStrategy` inherits into apps entries that set neither `appPort` nor `appPortStrategy`, and top-level `appPortRange` inherits into entries that set no `appPortRange`. `name`, `script`, `appPort`, and `proxy` remain cwd-only.
 
 ### Fields
 
@@ -53,6 +53,20 @@ The name is inferred from `package.json` if not set in config. The script defaul
       <td>number</td>
       <td>auto</td>
       <td>Fixed port for the child process.</td>
+    </tr>
+    <tr>
+      <td>`appPortStrategy`</td>
+      <td>string</td>
+      <td>`"random"`</td>
+      <td>
+        How to pick the app port when `appPort` is unset: `"random"`, `"stable"`, or `"sequential"`.
+      </td>
+    </tr>
+    <tr>
+      <td>`appPortRange`</td>
+      <td>`[number, number]`</td>
+      <td>`[4000, 4999]`</td>
+      <td>Inclusive port range for automatic assignment.</td>
     </tr>
     <tr>
       <td>`portVar`</td>
@@ -103,11 +117,11 @@ The name is inferred from `package.json` if not set in config. The script defaul
   </tbody>
 </table>
 
-Each `apps` entry has the same shape (`name`, `script`, `appPort`, `portVar`, `hostVar`, `proxy`, `worktree`). When `apps` is present, top-level fields apply only in single-app mode, except `worktree`, which sets defaults for every app that `apps` entries override by key.
+Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `portVar`, `hostVar`, `proxy`, `worktree`). When `apps` is present, top-level fields apply only in single-app mode, except `worktree`, `appPortStrategy`, and `appPortRange`, which set defaults for `apps` entries as described above.
 
 ### Worktree hostnames
 
-In a linked worktree, `worktree.prefix` selects the label: `last-segment` (default) uses the last `/` segment of the branch, and `branch` keeps the whole branch, so `team-a/login` becomes `team-a-login`. `portless run --prefix` or `PORTLESS_PREFIX` sets the label directly, overrides `worktree.prefix`, and works outside a worktree; `""` removes the label. Repeat `--name` to serve one dev server on multiple hostnames; each name gets the same worktree prefix or `worktree.hostnameTemplate`, and the first sets `PORTLESS_URL` and receives any tunnel.
+In a linked worktree, `worktree.prefix` selects the label: `last-segment` (default) uses the last `/` segment of the branch, and `branch` keeps the whole branch, so `team-a/login` becomes `team-a-login`. `directory` uses the worktree directory name, so the hostname stays the same across branch switches, a detached HEAD, and `main` or `master`. All three styles apply only in linked worktrees; a main checkout has no worktree label. `portless run --prefix` or `PORTLESS_PREFIX` sets the label directly, overrides `worktree.prefix`, and works outside a worktree; `""` removes the label. Repeat `--name` to serve one dev server on multiple hostnames; each name gets the same worktree prefix or `worktree.hostnameTemplate`, and the first sets `PORTLESS_URL` and receives any tunnel.
 
 When a label exists, portless chooses the hostname layout in this order:
 
@@ -135,7 +149,7 @@ Instead of a separate `portless.json`, you can add a `"portless"` key to your `p
 }
 ```
 
-An object supports all per-app fields (`name`, `script`, `appPort`, `portVar`, `hostVar`, `proxy`, `worktree`):
+An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `portVar`, `hostVar`, `proxy`, `worktree`):
 
 ```json
 {
@@ -205,11 +219,13 @@ For `script`: CLI `--script` flag > package config > root `portless.json` `apps`
 
 For `appPort`: CLI `--app-port` flag > `PORTLESS_APP_PORT` env var > package config > root `portless.json` `apps` entry > auto-assigned.
 
+For `appPortStrategy` and `appPortRange`: `PORTLESS_APP_PORT_STRATEGY` and `PORTLESS_APP_PORT_RANGE` env vars > package config > root `portless.json` `apps` entry > `"random"` and `[4000, 4999]`. A fixed port from `--app-port`, `PORTLESS_APP_PORT`, or `appPort` wins over the strategy. Setting `appPort` and `appPortStrategy` in the same config object is a validation error.
+
 For `portVar` and `hostVar`: CLI `--port-var` and `--host-var` flags > `PORTLESS_PORT_VAR` and `PORTLESS_HOST_VAR` env vars > package config > root `portless.json` `apps` entry > `PORT` and `HOST`. For Laravel, run `portless run --port-var SERVER_PORT --host-var SERVER_HOST php artisan serve`.
 
 The package config is the first available source in the package directory: `portless.json`, `.config/portless.json`, or the `package.json` `"portless"` key. The root `apps` entry applies when you run portless from the workspace root.
 
-For the worktree label: `--no-worktree` > CLI `--prefix` flag (`portless run`) > `PORTLESS_PREFIX` env var > branch of a linked worktree.
+For the worktree label: `--no-worktree` > CLI `--prefix` flag (`portless run`) > `PORTLESS_PREFIX` env var > the linked worktree label from `worktree.prefix` (`last-segment`, `branch`, or `directory`).
 
 ### Peer URLs
 
@@ -258,6 +274,16 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
       <td>`PORTLESS_APP_PORT`</td>
       <td>Use a fixed port for the app (skip auto-assignment)</td>
       <td>random 4000 to 4999</td>
+    </tr>
+    <tr>
+      <td>`PORTLESS_APP_PORT_STRATEGY`</td>
+      <td>How to pick the app port: `random`, `stable`, or `sequential`</td>
+      <td>`random`</td>
+    </tr>
+    <tr>
+      <td>`PORTLESS_APP_PORT_RANGE`</td>
+      <td>Port range for automatic assignment, as `min-max` (e.g. `4200-4999`)</td>
+      <td>4000 to 4999</td>
     </tr>
     <tr>
       <td>`PORTLESS_QUIET`</td>
@@ -469,7 +495,7 @@ Portless stores state (routes, PID file, port file, TLS marker) in `~/.portless`
 
 ## Port assignment
 
-Apps get a random port in the 4000 to 4999 range. Portless sets `PORT` and usually `HOST` (or the names chosen by `portVar` and `hostVar`) before running your command. Most frameworks respect `PORT` automatically. For frameworks that ignore it (Vite, VitePlus, VitePress, Vinext, Astro, React Router, Angular, Expo, React Native, Wrangler), portless auto-injects the right `--port` flag and, when needed, a matching `--host` flag (`--ip` for Wrangler; `wrangler dev` also gets `--inspector-port 0` so parallel worktrees do not collide on port 9229, unless `--inspector-port`, `--inspectorPort`, or `dev.inspector_port` in `wrangler.json`, `wrangler.jsonc`, or `wrangler.toml` is already set). Injection reaches through a package script whose command starts with the framework or a known runner (`"dev": "vite"`, `"dev": "bunx vite"`). Portless unwraps `bun`, `bunx`, `npx`, `pnpx`, `yarn`, `pnpm`, and `npm` before the command, so `bun vite dev`, `bun --bun vite dev`, and `bun run --bun dev` all receive the flags. Only the framework's server commands get the flags (`dev`, `serve`, `preview`, `start`, a bare `vite`, or `vite [root]`); a command that does not serve, such as `vite build`, `vite optimize`, `vp test` or `astro check`, rejects them and is left alone. `vinext dev` gets `--port` and `--host`, `vinext start` gets `--port` and `--hostname`, and `vinext init`, `vinext build`, `vinext check`, and `vinext lint` are left alone. Expo connection modes (`--localhost`, `--lan`, `--tunnel`) are preserved while the assigned port is still injected. A script portless cannot classify is left alone too: a flag before the subcommand on a CLI whose flag grammar it does not track (`vp --mode dev build`). Portless also leaves a script alone when appending flags to it would not work: a compound command (`&&`, `|`, `;`), a trailing `#` comment, its own `--` option terminator, an env prefix (`NODE_ENV=production vite`), or delegation to another script (`"dev": "npm run dev:vite"`). Known runner flags before the script name are skipped, but an unrecognized runner flag or one that targets another workspace (`--filter`, `--cwd`) is left alone. Those keep their own port, so set it in the script yourself. At a workspace root that uses Turbo, Turbo starts each package script itself, so portless sets `PORT` and `HOST` but adds no flags. Read them in the framework config (for Vite, set `server.port` and `server.host` from `process.env`), or set `"turbo": false` in the root portless configuration so portless starts the apps and adds the flags.
+Apps get a free port in the 4000 to 4999 range. `appPortStrategy` chooses how: `"random"` (default) takes any free port, `"stable"` derives a start port from the app's primary hostname so an app keeps the same port across restarts while neighboring checkouts spread across the range, and `"sequential"` takes the lowest free port. `appPortRange` sets an inclusive `[min, max]` range. Every strategy skips ports that browsers block and ports held by active routes or stale Tailscale shares. Portless sets `PORT` and usually `HOST` (or the names chosen by `portVar` and `hostVar`) before running your command. Most frameworks respect `PORT` automatically. For frameworks that ignore it (Vite, VitePlus, VitePress, Vinext, Astro, React Router, Angular, Expo, React Native, Wrangler), portless auto-injects the right `--port` flag and, when needed, a matching `--host` flag (`--ip` for Wrangler; `wrangler dev` also gets `--inspector-port 0` so parallel worktrees do not collide on port 9229, unless `--inspector-port`, `--inspectorPort`, or `dev.inspector_port` in `wrangler.json`, `wrangler.jsonc`, or `wrangler.toml` is already set). Injection reaches through a package script whose command starts with the framework or a known runner (`"dev": "vite"`, `"dev": "bunx vite"`). Portless unwraps `bun`, `bunx`, `npx`, `pnpx`, `yarn`, `pnpm`, and `npm` before the command, so `bun vite dev`, `bun --bun vite dev`, and `bun run --bun dev` all receive the flags. Only the framework's server commands get the flags (`dev`, `serve`, `preview`, `start`, a bare `vite`, or `vite [root]`); a command that does not serve, such as `vite build`, `vite optimize`, `vp test` or `astro check`, rejects them and is left alone. `vinext dev` gets `--port` and `--host`, `vinext start` gets `--port` and `--hostname`, and `vinext init`, `vinext build`, `vinext check`, and `vinext lint` are left alone. Expo connection modes (`--localhost`, `--lan`, `--tunnel`) are preserved while the assigned port is still injected. A script portless cannot classify is left alone too: a flag before the subcommand on a CLI whose flag grammar it does not track (`vp --mode dev build`). Portless also leaves a script alone when appending flags to it would not work: a compound command (`&&`, `|`, `;`), a trailing `#` comment, its own `--` option terminator, an env prefix (`NODE_ENV=production vite`), or delegation to another script (`"dev": "npm run dev:vite"`). Known runner flags before the script name are skipped, but an unrecognized runner flag or one that targets another workspace (`--filter`, `--cwd`) is left alone. Those keep their own port, so set it in the script yourself. At a workspace root that uses Turbo, Turbo starts each package script itself, so portless sets `PORT` and `HOST` but adds no flags. Read them in the framework config (for Vite, set `server.port` and `server.host` from `process.env`), or set `"turbo": false` in the root portless configuration so portless starts the apps and adds the flags.
 
 Command arguments can use `{PORT}`, `{HOST}`, and `{PORTLESS_URL}` placeholders, for example `portless run my-server --port {PORT} --host {HOST}` or `--port={PORT}`. Placeholders expand before framework flag injection and do not disable the remaining flags, so a Vite command still receives `--strictPort` and `--host`. They apply to single-app runs and direct-spawn multi-app runs (`"turbo": false`); in Turbo mode, Turbo starts each package script itself, so read `PORT`, `HOST`, and `PORTLESS_URL` from the task's environment instead.
 
