@@ -16,6 +16,7 @@ import {
 import {
   DEFAULT_HTTP_REDIRECT_PORT,
   DEFAULT_TLD,
+  defaultProxySettings,
   normalizeTlds,
   parseTldList,
   primaryTld,
@@ -123,19 +124,7 @@ const DEFAULT_SERVICE_CONFIG: ServiceInstallConfig = {
   extraEnv: {},
 };
 
-const EMPTY_PERSISTED_SETTINGS: ProxySettings = {
-  pid: null,
-  startTime: null,
-  port: null,
-  tls: true,
-  customCert: false,
-  unprivileged: false,
-  bindAll: false,
-  bind: "loopback",
-  lanIp: null,
-  tlds: [DEFAULT_TLD],
-  httpRedirectPort: null,
-};
+const EMPTY_PERSISTED_SETTINGS: ProxySettings = defaultProxySettings({ tls: true });
 
 export type ServiceSpec =
   | {
@@ -298,6 +287,16 @@ function serviceInstallSpec(allowRuntimeFlags: boolean | undefined): Record<stri
   return { ...SERVICE_INSTALL_FLAGS, ...SERVICE_RUNTIME_FLAGS };
 }
 
+const SERVICE_BOOLEAN_ENV: ReadonlyArray<
+  [string, "tls" | "lanMode" | "useWildcard" | "unprivileged" | "bindAll"]
+> = [
+  ["PORTLESS_HTTPS", "tls"],
+  ["PORTLESS_LAN", "lanMode"],
+  ["PORTLESS_WILDCARD", "useWildcard"],
+  ["PORTLESS_UNPRIVILEGED", "unprivileged"],
+  ["PORTLESS_BIND_ALL", "bindAll"],
+];
+
 export function parseServiceInstallConfig(
   args: string[],
   env: NodeJS.ProcessEnv | Record<string, string> = process.env,
@@ -306,11 +305,10 @@ export function parseServiceInstallConfig(
   const request: ProxyStartRequest = {};
   let stateDir = env.PORTLESS_STATE_DIR || undefined;
 
-  const envHttps = parseBooleanEnv(env.PORTLESS_HTTPS);
-  if (envHttps !== null) request.tls = envHttps;
-
-  const envLan = parseBooleanEnv(env.PORTLESS_LAN);
-  if (envLan !== null) request.lanMode = envLan;
+  for (const [key, field] of SERVICE_BOOLEAN_ENV) {
+    const enabled = parseBooleanEnv(env[key]);
+    if (enabled !== null) request[field] = enabled;
+  }
 
   if (env.PORTLESS_LAN_IP) {
     request.lanMode = true;
@@ -320,15 +318,6 @@ export function parseServiceInstallConfig(
   if (env.PORTLESS_TLD) {
     request.tlds = normalizeTlds(parseTldList(env.PORTLESS_TLD, "PORTLESS_TLD"));
   }
-
-  const envWildcard = parseBooleanEnv(env.PORTLESS_WILDCARD);
-  if (envWildcard !== null) request.useWildcard = envWildcard;
-
-  const envUnprivileged = parseBooleanEnv(env.PORTLESS_UNPRIVILEGED);
-  if (envUnprivileged !== null) request.unprivileged = envUnprivileged;
-
-  const envBindAll = parseBooleanEnv(env.PORTLESS_BIND_ALL);
-  if (envBindAll !== null) request.bindAll = envBindAll;
 
   if (env.PORTLESS_PORT) {
     request.port = parsePortValue(env.PORTLESS_PORT, "PORTLESS_PORT");

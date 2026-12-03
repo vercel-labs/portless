@@ -49,7 +49,7 @@ export const LOOPBACK_BIND_TARGETS: readonly ProxyBindTarget[] = [
 ];
 
 /** Listener targets for a proxy reachable from every interface. */
-export const WILDCARD_BIND_TARGETS: readonly ProxyBindTarget[] = [
+const WILDCARD_BIND_TARGETS: readonly ProxyBindTarget[] = [
   { host: IPV4_LAN_PROXY_HOST },
   { host: IPV6_LAN_PROXY_HOST, ipv6Only: true },
 ];

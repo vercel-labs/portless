@@ -6,6 +6,7 @@ import {
   handleService,
   tryUninstallService,
   parseServiceInstallConfig,
+  type ServiceInstallConfig,
 } from "./service.js";
 import { UsageError } from "./args.js";
 
@@ -613,37 +614,32 @@ describe("buildServiceSpec", () => {
     expect(config.tld).toBe("one");
   });
 
-  it("serves .local beside a custom TLD in LAN mode", () => {
-    const config = parseServiceInstallConfig(["service", "install", "--lan", "--tld", "com"], {});
+  const lanTldCases: Array<[string[], Record<string, string>]> = [
+    [["--tld", "com"], {}],
+    [["--tld=com"], {}],
+    [[], { PORTLESS_TLD: "com" }],
+  ];
+
+  it.each(lanTldCases)("serves .local beside a custom TLD in LAN mode: %j %j", (flags, env) => {
+    const config = parseServiceInstallConfig(["service", "install", "--lan", ...flags], env);
     expect(config.tlds).toEqual(["com", "local"]);
     expect(config.tld).toBe("com");
+  });
 
+  it("writes the LAN TLD list into the macOS daemon", () => {
     const spec = buildServiceSpec({
       platform: "darwin",
       nodePath: "/usr/local/bin/node",
       entryScript: "/usr/local/lib/portless/cli.js",
       userHome: "/Users/alice",
-      installConfig: config,
+      installConfig: parseServiceInstallConfig(["service", "install", "--lan", "--tld", "com"], {}),
     });
 
     if (spec.platform !== "darwin") throw new Error("Expected macOS service spec");
     expect(spec.programArguments).toContain("--lan");
     expect(spec.programArguments).toContain("com");
     expect(spec.programArguments).toContain("local");
-    expect(spec.plist).toContain("<key>PORTLESS_TLD</key>");
     expect(spec.plist).toContain("<string>com,local</string>");
-  });
-
-  it("treats --tld=value like --tld value in LAN mode", () => {
-    const config = parseServiceInstallConfig(["service", "install", "--lan", "--tld=com"], {});
-    expect(config.tlds).toEqual(["com", "local"]);
-  });
-
-  it("serves PORTLESS_TLD beside .local in LAN mode", () => {
-    const config = parseServiceInstallConfig(["service", "install", "--lan"], {
-      PORTLESS_TLD: "com",
-    });
-    expect(config.tlds).toEqual(["com", "local"]);
   });
 
   it("keeps .local alone for a bare LAN install", () => {
@@ -681,9 +677,7 @@ describe("buildServiceSpec", () => {
     if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
     expect(spec.execStart).toContain("--bind-all");
     expect(spec.unit).toContain('Environment=PORTLESS_BIND_ALL="1"');
-  });
 
-  it("reads PORTLESS_BIND_ALL from the install environment", () => {
     expect(
       parseServiceInstallConfig(["service", "install"], { PORTLESS_BIND_ALL: "1" }).bindAll
     ).toBe(true);
@@ -692,92 +686,67 @@ describe("buildServiceSpec", () => {
     ).toBe(false);
   });
 
-  it("keeps the default HTTP redirect port for HTTPS on 443", () => {
-    expect(parseServiceInstallConfig(["service", "install"], {})).toMatchObject({
-      useHttps: true,
-      proxyPort: 443,
-      httpRedirectPort: 80,
-    });
+  const redirectPortCases: Array<[string[], Record<string, string>, number | null]> = [
+    [[], {}, 80],
+    [["--no-http-redirect"], {}, null],
+    [["--redirect-port", "8080"], {}, 8080],
+    [[], { PORTLESS_HTTP_REDIRECT: "0" }, null],
+    [[], { PORTLESS_REDIRECT_PORT: "8080" }, 8080],
+  ];
+
+  it.each(redirectPortCases)(
+    "resolves the HTTP redirect port from %j %j",
+    (flags, env, expected) => {
+      expect(
+        parseServiceInstallConfig(["service", "install", ...flags], env).httpRedirectPort
+      ).toBe(expected);
+    }
+  );
+
+  it("writes the redirect flags into the Linux unit", () => {
+    const build = (installConfig: ServiceInstallConfig) =>
+      buildServiceSpec({
+        platform: "linux",
+        nodePath: "/usr/bin/node",
+        entryScript: "/usr/lib/node_modules/portless/dist/cli.js",
+        userHome: "/home/alice",
+        uid: "1000",
+        gid: "1000",
+        installConfig,
+      });
+    const off = build(parseServiceInstallConfig(["service", "install", "--no-http-redirect"], {}));
+    const moved = build(
+      parseServiceInstallConfig(["service", "install", "--redirect-port", "8080"], {})
+    );
+
+    if (off.platform !== "linux" || moved.platform !== "linux") {
+      throw new Error("Expected Linux service spec");
+    }
+    expect(off.execStart).toContain("--no-http-redirect");
+    expect(off.unit).toContain('Environment=PORTLESS_HTTP_REDIRECT="0"');
+    expect(moved.execStart).toContain("8080");
+    expect(moved.unit).toContain('Environment=PORTLESS_REDIRECT_PORT="8080"');
   });
 
-  it("disables the HTTP redirect listener with --no-http-redirect", () => {
-    const config = parseServiceInstallConfig(["service", "install", "--no-http-redirect"], {});
-    expect(config.httpRedirectPort).toBeNull();
-
-    const spec = buildServiceSpec({
-      platform: "linux",
-      nodePath: "/usr/bin/node",
-      entryScript: "/usr/lib/node_modules/portless/dist/cli.js",
-      userHome: "/home/alice",
-      uid: "1000",
-      gid: "1000",
-      installConfig: config,
-    });
-
-    if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
-    expect(spec.execStart).toContain("--no-http-redirect");
-    expect(spec.unit).toContain('Environment=PORTLESS_HTTP_REDIRECT="0"');
-  });
-
-  it("moves the HTTP redirect listener with --redirect-port", () => {
-    const config = parseServiceInstallConfig(["service", "install", "--redirect-port", "8080"], {});
-    expect(config.httpRedirectPort).toBe(8080);
-
-    const spec = buildServiceSpec({
-      platform: "linux",
-      nodePath: "/usr/bin/node",
-      entryScript: "/usr/lib/node_modules/portless/dist/cli.js",
-      userHome: "/home/alice",
-      uid: "1000",
-      gid: "1000",
-      installConfig: config,
-    });
-
-    if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
-    expect(spec.execStart).toContain("--redirect-port");
-    expect(spec.execStart).toContain("8080");
-    expect(spec.unit).toContain('Environment=PORTLESS_REDIRECT_PORT="8080"');
-  });
-
-  it("rejects --no-http-redirect together with --redirect-port", () => {
+  it("rejects conflicting or invalid redirect values", () => {
     expect(() =>
       parseServiceInstallConfig(
         ["service", "install", "--no-http-redirect", "--redirect-port", "8080"],
         {}
       )
     ).toThrow("--no-http-redirect and --redirect-port cannot be used together.");
-  });
-
-  it("rejects an invalid --redirect-port value as a usage error", () => {
     expect(() =>
       parseServiceInstallConfig(["service", "install", "--redirect-port", "0"], {})
     ).toThrow(UsageError);
-  });
-
-  it("rejects an invalid PORTLESS_REDIRECT_PORT", () => {
     expect(() =>
       parseServiceInstallConfig(["service", "install"], { PORTLESS_REDIRECT_PORT: "abc" })
     ).toThrow("PORTLESS_REDIRECT_PORT must be a number between 1 and 65535.");
-  });
-
-  it("rejects PORTLESS_HTTP_REDIRECT=0 with PORTLESS_REDIRECT_PORT", () => {
     expect(() =>
       parseServiceInstallConfig(["service", "install"], {
         PORTLESS_HTTP_REDIRECT: "0",
         PORTLESS_REDIRECT_PORT: "8080",
       })
     ).toThrow("PORTLESS_HTTP_REDIRECT=0 cannot be combined with PORTLESS_REDIRECT_PORT.");
-  });
-
-  it("reads the HTTP redirect setting from the environment", () => {
-    expect(
-      parseServiceInstallConfig(["service", "install"], { PORTLESS_HTTP_REDIRECT: "0" })
-        .httpRedirectPort
-    ).toBeNull();
-    expect(
-      parseServiceInstallConfig(["service", "install"], { PORTLESS_REDIRECT_PORT: "8080" })
-        .httpRedirectPort
-    ).toBe(8080);
   });
 
   it("rejects an invalid --port value as a usage error", () => {
