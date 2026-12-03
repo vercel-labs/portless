@@ -420,6 +420,16 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
       <td>off</td>
     </tr>
     <tr>
+      <td>`PORTLESS_LOCALTUNNEL`</td>
+      <td>Set to `1` to share apps publicly via localtunnel</td>
+      <td>off</td>
+    </tr>
+    <tr>
+      <td>`PORTLESS_LOCALTUNNEL_URL`</td>
+      <td>localtunnel share URL set on the child process.</td>
+      <td>unset</td>
+    </tr>
+    <tr>
       <td>`PORTLESS`</td>
       <td>Set to `0` to bypass the proxy</td>
       <td>enabled</td>
@@ -427,7 +437,7 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
   </tbody>
 </table>
 
-See [sharing commands](/commands#share-on-tailscale) for Tailscale requirements, fallback behavior, and cleanup, or [NetBird sharing](/commands#share-with-netbird) for setup and tunnel cleanup.
+See [sharing commands](/commands#share-on-tailscale) for Tailscale requirements, fallback behavior, and cleanup, or [NetBird sharing](/commands#share-with-netbird) for setup and tunnel cleanup. The [localtunnel](/commands#share-with-localtunnel) section covers its setup and the CLI it needs.
 
 Portless also sets variables in the child process. `PORT` and `HOST` carry the assigned port and host, under the names chosen by `portVar` and `hostVar`. `PORTLESS_URL` holds the URL you open in the browser, and a monorepo run adds `PORTLESS_URL_<APP>` for every proxied app. For `bun --bun` (or `-b`), portless omits `HOST` from the child environment, as it does for Expo in LAN mode, so Bun's WebSocket origin check does not break Next.js fast refresh; frameworks that need an explicit host flag still receive `--host 127.0.0.1`.
 

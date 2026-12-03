@@ -44,36 +44,6 @@ import {
   readHostsSyncToken,
 } from "./hosts-sync-auth.js";
 
-export {
-  DEFAULT_HTTP_PORT,
-  DEFAULT_HTTPS_PORT,
-  IPV4_LOOPBACK_PROXY_HOST,
-  IPV6_LOOPBACK_PROXY_HOST,
-  IPV4_LAN_PROXY_HOST,
-  IPV6_LAN_PROXY_HOST,
-  LOOPBACK_BIND_TARGETS,
-  WILDCARD_BIND_TARGETS,
-  getProxyBindTargets,
-  parseProxyEnvRequest,
-  resolveProxyMode,
-  needsLoopbackPeerGuard,
-  isMdnsAnnouncedHostname,
-  selectAppTlds,
-} from "./proxy-mode.js";
-export type {
-  ProxyBindTarget,
-  ProxyBindMode,
-  ProxyPeerPolicy,
-  ProxyElevationPolicy,
-  ProxyStartRequest,
-  ResolveProxyModeOptions,
-  ResolvedProxyMode,
-} from "./proxy-mode.js";
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 /** True when running on Windows. */
 export const isWindows = process.platform === "win32";
 
@@ -300,7 +270,7 @@ export function listenOnProxyInterface(
  * groups, and child.kill() only terminates the cmd.exe wrapper, which leaves
  * the dev server running and attached to the console.
  */
-function killWindowsTree(pid: number): void {
+export function killWindowsTree(pid: number): void {
   try {
     execFileSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
       stdio: "ignore",
@@ -601,15 +571,6 @@ export function isUnprivilegedEnvEnabled(): boolean {
   return val === "1" || val === "true";
 }
 
-/**
- * Return whether the proxy should listen on every interface without LAN mode
- * via the PORTLESS_BIND_ALL env var.
- */
-export function isBindAllEnvEnabled(): boolean {
-  const val = process.env.PORTLESS_BIND_ALL;
-  return val === "1" || val === "true";
-}
-
 export function buildProxyStartConfig(options: {
   useHttps: boolean;
   customCertPath?: string | null;
@@ -640,6 +601,7 @@ export function buildProxyStartConfig(options: {
         : normalizeTlds([...requestedTlds, "local"])
     : requestedTlds;
   const effectiveTld = primaryTld(effectiveTlds);
+  const defaultOnlyTld = options.lanMode ? "local" : DEFAULT_TLD;
   const args: string[] = [];
 
   if (options.foreground) {
@@ -663,18 +625,11 @@ export function buildProxyStartConfig(options: {
   if (options.lanMode) {
     args.push("--lan");
     if (options.lanIp) {
-      if (options.lanIpExplicit) {
-        args.push("--ip", options.lanIp);
-      } else {
-        args.push(INTERNAL_LAN_IP_FLAG, options.lanIp);
-      }
+      args.push(options.lanIpExplicit ? "--ip" : INTERNAL_LAN_IP_FLAG, options.lanIp);
     }
-    if (effectiveTlds.length > 1 || effectiveTlds[0] !== "local") {
-      for (const tld of effectiveTlds) {
-        args.push("--tld", tld);
-      }
-    }
-  } else if (effectiveTlds.length > 1 || effectiveTld !== DEFAULT_TLD) {
+  }
+
+  if (effectiveTlds.length > 1 || effectiveTld !== defaultOnlyTld) {
     for (const tld of effectiveTlds) {
       args.push("--tld", tld);
     }
@@ -746,10 +701,12 @@ export interface ProxyStatus {
 
 function parseEnvRequestForInspect(env: NodeJS.ProcessEnv): ProxyStartRequest {
   const safe: NodeJS.ProcessEnv = { ...env };
-  const port = safe.PORTLESS_PORT?.trim();
-  if (port && parsePort(port) === null) delete safe.PORTLESS_PORT;
-  const redirectPort = safe.PORTLESS_REDIRECT_PORT?.trim();
-  if (redirectPort && parsePort(redirectPort) === null) delete safe.PORTLESS_REDIRECT_PORT;
+  const dropInvalidPort = (name: string): void => {
+    const raw = safe[name]?.trim();
+    if (raw && parsePort(raw) === null) delete safe[name];
+  };
+  dropInvalidPort("PORTLESS_PORT");
+  dropInvalidPort("PORTLESS_REDIRECT_PORT");
   const httpRedirect = safe.PORTLESS_HTTP_REDIRECT?.trim();
   if (httpRedirect === "0" || httpRedirect === "false") delete safe.PORTLESS_REDIRECT_PORT;
   const tld = safe.PORTLESS_TLD?.trim();
@@ -817,25 +774,42 @@ async function inspectProxyInternal(
     const holders = existingHolders ?? findPidsOnPort(port);
     return { pid, occupantPid: holders[0] ?? pid };
   };
-  const stoppedResult = async (
+  const running = (
+    settings: ProxySettings,
+    port: number,
+    stateDir: string | null,
+    pid: number | null,
+    occupantPid: number | null
+  ): ProxyInspection => ({
+    running: true,
+    pid,
+    port,
+    settings,
+    stateDir,
+    intendedPort,
+    occupantPid,
+    occupantIsPortless: true,
+  });
+  const stopped = (
     port: number,
     stateDir: string,
-    targetIntendedPort: number
-  ): Promise<ProxyInspection> => {
-    const stopped = (occupantPid: number | null, occupantIsPortless: boolean | null) => ({
-      running: false,
-      pid: null,
-      port,
-      settings: defaultSettings,
-      stateDir,
-      intendedPort: targetIntendedPort,
-      occupantPid,
-      occupantIsPortless,
-    });
-    if (!includeOccupant) return stopped(null, null);
-    if (await isProxyRunning(port)) return stopped(findPidOnPort(port), true);
-    if (await isPortListening(port)) return stopped(findPidOnPort(port), false);
-    return stopped(null, null);
+    occupantPid: number | null = null,
+    occupantIsPortless: boolean | null = null
+  ): ProxyInspection => ({
+    running: false,
+    pid: null,
+    port,
+    settings: defaultSettings,
+    stateDir,
+    intendedPort: port,
+    occupantPid,
+    occupantIsPortless,
+  });
+  const stoppedResult = async (port: number, stateDir: string): Promise<ProxyInspection> => {
+    if (!includeOccupant) return stopped(port, stateDir);
+    if (await isProxyRunning(port)) return stopped(port, stateDir, findPidOnPort(port), true);
+    if (await isPortListening(port)) return stopped(port, stateDir, findPidOnPort(port), false);
+    return stopped(port, stateDir);
   };
 
   if (env.PORTLESS_STATE_DIR) {
@@ -847,16 +821,7 @@ async function inspectProxyInternal(
       defaultSettings.lanIp === null &&
       (recordedPort === null || recordedPort === intendedPort)
     ) {
-      return {
-        running: false,
-        pid: null,
-        port: intendedPort,
-        settings: defaultSettings,
-        stateDir,
-        intendedPort,
-        occupantPid: null,
-        occupantIsPortless: null,
-      };
+      return stopped(intendedPort, stateDir);
     }
     if (
       recordedPort !== null &&
@@ -865,32 +830,19 @@ async function inspectProxyInternal(
     ) {
       const { pid, occupantPid } = resolveRunningPids(defaultSettings, recordedPort);
       if (isOwnedByStateDir(defaultSettings, recordedPort, pid)) {
-        return {
-          running: true,
-          pid,
-          port: recordedPort,
-          settings: defaultSettings,
-          stateDir,
-          intendedPort,
-          occupantPid,
-          occupantIsPortless: true,
-        };
+        return running(defaultSettings, recordedPort, stateDir, pid, occupantPid);
       }
       if (recordedPort === intendedPort) {
-        return {
-          running: false,
-          pid: null,
-          port: intendedPort,
-          settings: defaultSettings,
-          stateDir,
+        return stopped(
           intendedPort,
-          occupantPid: includeOccupant ? (occupantPid ?? findPidOnPort(intendedPort)) : null,
-          occupantIsPortless: true,
-        };
+          stateDir,
+          includeOccupant ? (occupantPid ?? findPidOnPort(intendedPort)) : null,
+          true
+        );
       }
     }
     const targetPort = options?.port ?? intendedPort;
-    return stoppedResult(targetPort, stateDir, targetPort);
+    return stoppedResult(targetPort, stateDir);
   }
 
   const legacySettings = new ProxyState(LEGACY_SYSTEM_STATE_DIR, {
@@ -909,16 +861,7 @@ async function inspectProxyInternal(
     ] as const) {
       const { pid, occupantPid } = resolveRunningPids(settings, probePort, holders);
       if (!claimsProbePort(settings, pid)) continue;
-      return {
-        running: true,
-        pid,
-        port: probePort,
-        settings,
-        stateDir: dir,
-        intendedPort,
-        occupantPid: occupantPid ?? holderPid,
-        occupantIsPortless: true,
-      };
+      return running(settings, probePort, dir, pid, occupantPid ?? holderPid);
     }
     const tls = probePort === DEFAULT_HTTPS_PORT || (await isProxyRunning(probePort, true));
     const inferred: ProxySettings = {
@@ -935,52 +878,31 @@ async function inspectProxyInternal(
       httpRedirectPort:
         tls && probePort !== DEFAULT_HTTP_REDIRECT_PORT ? DEFAULT_HTTP_REDIRECT_PORT : null,
     };
-    return {
-      running: true,
-      pid: holderPid,
-      port: probePort,
-      settings: inferred,
-      stateDir: null,
-      intendedPort,
-      occupantPid: holderPid,
-      occupantIsPortless: true,
-    };
+    return running(inferred, probePort, null, holderPid, holderPid);
   };
 
   if (options?.port !== undefined) {
     if (await isProxyRunning(options.port)) return matchAttributedRunning(options.port);
-    return stoppedResult(options.port, USER_STATE_DIR, options.port);
+    return stoppedResult(options.port, USER_STATE_DIR);
   }
 
   if (defaultSettings.port !== null && (await isProxyRunning(defaultSettings.port))) {
     const { pid, occupantPid } = resolveRunningPids(defaultSettings, defaultSettings.port);
     if (isOwnedByStateDir(defaultSettings, defaultSettings.port, pid)) {
-      return {
-        running: true,
-        pid,
-        port: defaultSettings.port,
-        settings: defaultSettings,
-        stateDir: USER_STATE_DIR,
-        intendedPort,
-        occupantPid,
-        occupantIsPortless: true,
-      };
+      return running(defaultSettings, defaultSettings.port, USER_STATE_DIR, pid, occupantPid);
     }
   }
 
   if (legacySettings.port !== null && (await isProxyRunning(legacySettings.port))) {
     const { pid, occupantPid } = resolveRunningPids(legacySettings, legacySettings.port);
     if (isOwnedByStateDir(legacySettings, legacySettings.port, pid)) {
-      return {
-        running: true,
+      return running(
+        legacySettings,
+        legacySettings.port,
+        LEGACY_SYSTEM_STATE_DIR,
         pid,
-        port: legacySettings.port,
-        settings: legacySettings,
-        stateDir: LEGACY_SYSTEM_STATE_DIR,
-        intendedPort,
-        occupantPid,
-        occupantIsPortless: true,
-      };
+        occupantPid
+      );
     }
   }
 
@@ -994,7 +916,7 @@ async function inspectProxyInternal(
     if (await isProxyRunning(probePort)) return matchAttributedRunning(probePort);
   }
 
-  return stoppedResult(intendedPort, USER_STATE_DIR, intendedPort);
+  return stoppedResult(intendedPort, USER_STATE_DIR);
 }
 
 /**
@@ -1523,6 +1445,259 @@ export function getProcessCommand(pid: number): string | null {
   }
 }
 
+const SCRIPT_EXTENSIONS: readonly string[] = [".js", ".cjs", ".mjs"];
+
+const WINDOWS_SHIM_EXTENSIONS: readonly string[] = [".cmd", ".bat", ".exe", ".com"];
+
+function isScriptInterpreter(name: string): boolean {
+  return ["node", "sh", "bash", "dash", "zsh", "bun", "deno"].includes(name);
+}
+
+function isJsInterpreter(name: string): boolean {
+  return ["node", "bun", "deno"].includes(name);
+}
+
+function isInlineCodeOption(token: string): boolean {
+  return (
+    ["-e", "--eval", "-p", "--print", "-c"].includes(token) ||
+    token.startsWith("--eval=") ||
+    token.startsWith("--print=")
+  );
+}
+
+function isInterpreterOptionWithArgument(token: string): boolean {
+  return ["-r", "--require", "--import", "--loader", "--conditions"].includes(token);
+}
+
+/** The script a command line runs, or undefined for a non-script or inline code. */
+function findScriptArgument(tokens: readonly string[]): string | undefined {
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (isInlineCodeOption(token)) return undefined;
+    if (isInterpreterOptionWithArgument(token)) {
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    return token;
+  }
+  return undefined;
+}
+
+/**
+ * Outcome of checking what a pid runs: a confirmed match, a match on a Windows
+ * shim wrapper whose tree should be killed, a mismatch, or an unreadable command.
+ */
+export type ProcessCommandVerdict = "match" | "match-tree" | "mismatch" | "unreadable";
+
+/** Split a Windows command line into tokens, keeping each double-quoted span as one token. */
+function tokenizeWindowsCommandLine(commandLine: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quoted = false;
+  for (const char of commandLine) {
+    if (char === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (!quoted && /\s/.test(char)) {
+      if (current) tokens.push(current);
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+/** The executable a cmd.exe `/c` command line runs, with any outer quoting removed. */
+function cmdExecutableToken(commandLine: string): string {
+  const match = commandLine.match(/(?:^|\s)\/c\s+([\s\S]+)$/i);
+  if (!match) return "";
+  const prefix = commandLine.slice(0, match.index ?? 0);
+  const hasStripFlag = /(?:^|\s)\/s(?=\s|$)/i.test(prefix);
+  let cmdPart = (match[1] ?? "").trim();
+  if (cmdPart.startsWith('"') && cmdPart.endsWith('"') && cmdPart.length >= 2) {
+    const quotes = cmdPart.split('"').length - 1;
+    if (hasStripFlag || cmdPart.startsWith('""') || quotes > 2) {
+      cmdPart = cmdPart.slice(1, -1).trim();
+    }
+  }
+  if (cmdPart.startsWith('"')) {
+    const close = cmdPart.indexOf('"', 1);
+    return close === -1 ? "" : cmdPart.slice(1, close);
+  }
+  return cmdPart.match(/^(\S+)/)?.[1] ?? "";
+}
+
+/**
+ * Match a Windows process against a tunnel binary. A cmd.exe wrapper counts as
+ * the shim's whole process tree, and a JS interpreter matches by script basename.
+ */
+export function matchWindowsCommandLine(
+  command: string,
+  commandLine: string,
+  binary: string
+): ProcessCommandVerdict {
+  const lowerBinary = binary.toLowerCase();
+  if (command === "cmd") {
+    const token = cmdExecutableToken(commandLine);
+    if (!token) return "mismatch";
+    const base = path.win32.basename(token).toLowerCase();
+    const matches =
+      base === lowerBinary ||
+      WINDOWS_SHIM_EXTENSIONS.some((ext) => base === `${lowerBinary}${ext}`);
+    return matches ? "match-tree" : "mismatch";
+  }
+  if (isJsInterpreter(command)) {
+    const tokens = tokenizeWindowsCommandLine(commandLine);
+    const script = findScriptArgument(tokens.slice(1));
+    if (script === undefined) return "mismatch";
+    const base = path.win32.basename(script).toLowerCase();
+    const matches =
+      base === lowerBinary || SCRIPT_EXTENSIONS.some((ext) => base === `${lowerBinary}${ext}`);
+    return matches ? "match" : "mismatch";
+  }
+  return "mismatch";
+}
+
+/** Read the full command line of a Windows process, or null when it cannot be read. */
+function readWindowsCommandLine(pid: number): string | null {
+  try {
+    const output = execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop).CommandLine`,
+      ],
+      { encoding: "utf-8", windowsHide: true, timeout: PID_LOOKUP_TIMEOUT_MS }
+    );
+    return output.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `script` is `binary`, or `binary` plus a JS extension for a JS interpreter. */
+function matchesScriptBasename(script: string, interpreter: string, binary: string): boolean {
+  const base = path.basename(script);
+  return (
+    base === binary ||
+    (isJsInterpreter(interpreter) && SCRIPT_EXTENSIONS.some((ext) => base === `${binary}${ext}`))
+  );
+}
+
+/** Exact argv tokens of a live process from procfs, or null when the cmdline cannot be read. */
+function readProcCmdlineTokens(pid: number): string[] | null {
+  try {
+    const tokens = fs.readFileSync(`/proc/${pid}/cmdline`, "utf-8").split("\0");
+    if (tokens.at(-1) === "") tokens.pop();
+    return tokens;
+  } catch {
+    return null;
+  }
+}
+
+function readPsField(pid: number, field: string): string | null {
+  try {
+    const output = execFileSync("ps", ["-ww", "-o", field, "-p", String(pid)], {
+      encoding: "utf-8",
+      timeout: PID_LOOKUP_TIMEOUT_MS,
+    }).trim();
+    return output || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Match a script CLI on Linux from the exact argv the kernel reports, so a path
+ * with spaces needs no re-parsing and a real mismatch is never a guess.
+ */
+function inspectLinuxProcessCommand(pid: number, binary: string): ProcessCommandVerdict {
+  const tokens = readProcCmdlineTokens(pid);
+  if (!tokens || tokens.length === 0) return "unreadable";
+  const interpreter = path.basename(tokens[0] ?? "");
+  if (!isScriptInterpreter(interpreter)) return "mismatch";
+  const script = findScriptArgument(tokens.slice(1));
+  if (script === undefined) return "mismatch";
+  return matchesScriptBasename(script, interpreter, binary) ? "match" : "mismatch";
+}
+
+/**
+ * Match a script CLI on other POSIX systems, where ps prints one command line as
+ * a whitespace-joined string. Interpreter flags are skipped and the script path
+ * is the first whitespace prefix that exists on disk, so spaces survive.
+ */
+function inspectPosixProcessCommand(pid: number, binary: string): ProcessCommandVerdict {
+  const commFull = readPsField(pid, "comm=");
+  const argsLine = readPsField(pid, "args=");
+  if (!commFull || !argsLine) return "unreadable";
+  const argv0 = argsLine.match(/^(\S+)/)?.[1] ?? "";
+  if (argsLine === commFull) return "mismatch";
+  let rest = argsLine.startsWith(`${commFull} `)
+    ? argsLine.slice(commFull.length).trimStart()
+    : argsLine.slice(argv0.length).trimStart();
+  const commInterpreter = path.basename(commFull);
+  const interpreter = isScriptInterpreter(commInterpreter) ? commInterpreter : path.basename(argv0);
+  if (!isScriptInterpreter(interpreter)) return "mismatch";
+  while (rest.startsWith("-")) {
+    const token = rest.match(/^(\S+)/)?.[1] ?? "";
+    if (isInlineCodeOption(token)) return "mismatch";
+    rest = rest.slice(token.length).trimStart();
+    if (isInterpreterOptionWithArgument(token)) rest = rest.replace(/^\S+\s*/, "");
+  }
+  if (!rest) return "mismatch";
+  const ends: number[] = [rest.length];
+  for (let index = 0; index < rest.length; index += 1) {
+    if (/\s/.test(rest[index]!)) ends.push(index);
+  }
+  ends.sort((a, b) => a - b);
+  for (const end of ends) {
+    const candidate = rest.slice(0, end);
+    if (isRegularFile(candidate)) {
+      return matchesScriptBasename(candidate, interpreter, binary) ? "match" : "mismatch";
+    }
+  }
+  const flagBoundary = rest.search(/\s-/);
+  const fallback = (flagBoundary === -1 ? rest : rest.slice(0, flagBoundary)).trim();
+  return matchesScriptBasename(fallback, interpreter, binary) ? "match" : "mismatch";
+}
+
+/**
+ * Check whether a process runs `binary`, distinguishing a confirmed mismatch
+ * from an unreadable process. Script CLIs are matched by script basename using
+ * boundary-preserving kernel arguments on Linux and space-aware path resolution
+ * on other POSIX platforms.
+ */
+export function inspectProcessCommand(pid: number, binary: string): ProcessCommandVerdict {
+  const command = getProcessCommand(pid);
+  if (!command) return "unreadable";
+  if (command === binary || (process.platform === "win32" && command === binary.toLowerCase())) {
+    return "match";
+  }
+  if (process.platform === "win32") {
+    if (command !== "cmd" && !isJsInterpreter(command)) return "mismatch";
+    const commandLine = readWindowsCommandLine(pid);
+    if (!commandLine) return "unreadable";
+    return matchWindowsCommandLine(command, commandLine, binary);
+  }
+  return process.platform === "linux"
+    ? inspectLinuxProcessCommand(pid, binary)
+    : inspectPosixProcessCommand(pid, binary);
+}
+
 /**
  * Read the process group a live pid belongs to. Groups outlive their leader, so
  * a match here is evidence about a process, never proof it belongs to us.
@@ -1777,6 +1952,40 @@ function resolveWindowsExecutable(
   return null;
 }
 
+/** The command, args, and verbatim flag to hand to spawn on Windows. */
+export interface WindowsSpawnCommand {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * Resolve a command for Windows execution, routing `.cmd`/`.bat` shims through
+ * `ComSpec` while leaving direct executables and missing commands unchanged so
+ * missing binaries still report `ENOENT`.
+ */
+export function resolveWindowsSpawn(
+  binary: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env
+): WindowsSpawnCommand {
+  if (process.platform !== "win32") return { command: binary, args: [...args] };
+  const pathValue = getEnvCaseInsensitive(env, "PATH") ?? "";
+  const pathextValue = getEnvCaseInsensitive(env, "PATHEXT");
+  const resolved = resolveWindowsExecutable(binary, pathValue, undefined, pathextValue);
+  if (!resolved) return { command: binary, args: [...args] };
+  const ext = path.extname(resolved).toLowerCase();
+  if (ext === ".exe" || ext === ".com") {
+    return { command: resolved, args: [...args] };
+  }
+  const comSpec = getEnvCaseInsensitive(env, "ComSpec") || "cmd.exe";
+  return {
+    command: comSpec,
+    args: ["/d", "/v:off", "/s", "/c", buildCmdCommandLine([resolved, ...args])],
+    windowsVerbatimArguments: true,
+  };
+}
+
 function planWindowsLaunch(
   argv: readonly string[],
   pathValue: string,
@@ -2006,6 +2215,20 @@ export function collectPortlessEnvArgs(
     }
   }
   return envArgs;
+}
+
+/**
+ * Remove an environment variable, matching names case-insensitively on Windows.
+ */
+export function deleteEnvVar(env: NodeJS.ProcessEnv, name: string): void {
+  if (isWindows) {
+    const normalized = name.toLowerCase();
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === normalized) delete env[key];
+    }
+    return;
+  }
+  delete env[name];
 }
 
 /**

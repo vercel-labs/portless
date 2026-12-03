@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { openTrustedStateDir, type TrustedStateDir } from "./state-dir.js";
+import { PROCESS_TUNNEL_OUTPUT_ENV_VARS } from "./tunnel.js";
 
 export const DEFAULT_PORT_VAR = "PORT";
 export const DEFAULT_HOST_VAR = "HOST";
@@ -67,9 +68,7 @@ const RESERVED_ENV_VAR_NAMES = new Set([
   "PORTLESS_PREFIX",
   "PORTLESS_LAN",
   "PORTLESS_TAILSCALE_URL",
-  "PORTLESS_NGROK_URL",
-  "PORTLESS_CLOUDFLARE_URL",
-  "PORTLESS_NETBIRD_URL",
+  ...PROCESS_TUNNEL_OUTPUT_ENV_VARS,
   "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS",
   "NODE_EXTRA_CA_CERTS",
 ]);

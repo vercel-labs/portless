@@ -271,6 +271,8 @@ With `PORTLESS_STATE_DIR` set, commands see only the proxy that directory starte
 | `PORTLESS_NETBIRD_GROUPS`    | Set comma-separated NetBird user groups; implies `--netbird`                           |
 | `PORTLESS_NETBIRD_URL`       | NetBird URL passed to the child process                                                |
 | `PORTLESS_CLOUDFLARE`        | Set to `1` to share apps publicly via Cloudflare (same as `--cloudflare`)              |
+| `PORTLESS_LOCALTUNNEL`       | Set to `1` to share apps publicly via localtunnel (same as `--localtunnel`)            |
+| `PORTLESS_LOCALTUNNEL_URL`   | localtunnel URL passed to the child process                                            |
 | `PORTLESS_STATE_DIR`         | Override the state directory                                                           |
 | `PORTLESS=0`                 | Bypass the proxy, run the command directly                                             |
 
@@ -361,7 +363,7 @@ Use `--tailscale-service[=<name>]` to expose a Tailscale Service at `https://<se
 
 Set `PORTLESS_TAILSCALE=1` to share every app by default. `portless list` shows both local and tailnet URLs. Portless removes Tailscale shares when the app exits. If removal fails on exit or during `portless prune`, it keeps the stale route so prune can retry. If Tailscale share removal fails during `portless clean`, it keeps `routes.json` so `portless prune` or a later `portless clean` can retry.
 
-With Vite and Tailscale or Funnel, the active share hostname fills `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` (for example `devbox.example.ts.net`), so the shared URL loads. This applies to `--tailscale`, `--funnel`, `PORTLESS_TAILSCALE=1`, and `PORTLESS_FUNNEL=1`. Vite treats the variable as one host before 8.1, so the share hostname takes the slot while `localhost` stays allowed and custom TLDs are not added. ngrok and Cloudflare rewrite the upstream `Host` header to the local app hostname, so the local TLD allowlist already covers them.
+With Vite and Tailscale or Funnel, the active share hostname fills `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` (for example `devbox.example.ts.net`), so the shared URL loads. This applies to `--tailscale`, `--funnel`, `PORTLESS_TAILSCALE=1`, and `PORTLESS_FUNNEL=1`. Vite treats the variable as one host before 8.1, so the share hostname takes the slot while `localhost` stays allowed and custom TLDs are not added. ngrok, Cloudflare, NetBird, and localtunnel rewrite the upstream `Host` header to the local app hostname, so the local TLD allowlist already covers them.
 
 ### ngrok sharing
 
@@ -393,6 +395,16 @@ portless myapp --cloudflare next dev
 ```
 
 `--cloudflare` opens a Cloudflare quick tunnel; no Cloudflare account is needed. Set `PORTLESS_CLOUDFLARE=1` to enable it by default. The app gets `PORTLESS_CLOUDFLARE_URL`, `portless list` shows a `cloudflare:` line, and the tunnel stops when the app exits. It combines with `--ngrok`, `--tailscale` and `--funnel`. Quick tunnels do not support Server-Sent Events, allow at most 200 in-flight requests, and get a new URL every run. Requires the `cloudflared` CLI on PATH (https://developers.cloudflare.com/tunnel/downloads/).
+
+### localtunnel sharing
+
+```bash
+portless myapp --localtunnel next dev
+# -> https://myapp.localhost (local)
+# -> https://<random>.loca.lt (public internet)
+```
+
+`--localtunnel` runs `lt --port <port>` from the `lt` CLI, and no account is needed. Set `PORTLESS_LOCALTUNNEL=1` to enable it by default. The app gets `PORTLESS_LOCALTUNNEL_URL`, `portless list` shows a `localtunnel:` line, and the tunnel stops when the app exits. It combines with other sharing flags such as `--ngrok`, `--cloudflare`, `--netbird`, `--tailscale`, and `--funnel`. Requires the `lt` CLI on PATH, installed with `npm install -g localtunnel` (https://github.com/localtunnel/localtunnel).
 
 ## OS startup service
 
@@ -489,6 +501,7 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 | `portless <name> --ngrok <cmd>`                   | Share the app publicly via ngrok                                                    |
 | `portless <name> --netbird <cmd>`                 | Share the app via NetBird                                                           |
 | `portless <name> --cloudflare <cmd>`              | Share the app publicly via a Cloudflare quick tunnel                                |
+| `portless <name> --localtunnel <cmd>`             | Share the app publicly via localtunnel                                              |
 | `portless <name> --force <cmd>`                   | Kill the existing process and take over its route                                   |
 | `portless --name <name> <cmd>`                    | Force `<name>` as app name (bypasses subcommand dispatch)                           |
 | `portless <name> -- <cmd> [args...]`              | Stop flag parsing; everything after `--` is passed to child                         |
@@ -502,7 +515,7 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 
 `portless proxy status --json` always prints every field. `bind` is `loopback` or `wildcard` and names where the running listener binds: `127.0.0.1` and `::1` for loopback, or `0.0.0.0` and `::` for wildcard, which LAN mode, `--bind-all`, and unprivileged mode on macOS use. It is `null` while the proxy is stopped, and while a running proxy matches no state directory record. The human-readable report prints the same value as `Bind: loopback` or `Bind: wildcard`.
 
-`portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. A live route whose recorded directory no longer exists is reported and kept without signaling its PID; stop the process yourself, or override the route with `portless run --force`. Prune and clean stop recorded ngrok, cloudflared, and NetBird tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
+`portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. A live route whose recorded directory no longer exists is reported and kept without signaling its PID; stop the process yourself, or override the route with `portless run --force`. Prune and clean stop recorded ngrok, cloudflared, NetBird, and localtunnel tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
 
 `portless get <name>` prints a composed URL and exits 0 whether or not anything serves that hostname. With `--running`, it requires an active route for the resolved hostname: a match prints the URL (or JSON with `--json`) and exits 0, and a miss prints nothing to stdout, writes `No active route for <hostname>` to stderr, and exits 1. A live route whose owning process is running but whose recorded directory is gone still counts as active, so a script that needs a working checkout should pass `--json` and check that `state` is not `"live-missing-dir"`. When `routes.json` is unreadable or corrupt, the state directory is untrusted, or the config or hostname is invalid, it prints nothing to stdout, writes the error naming the file, directory, or hostname to stderr, and exits 3. Usage errors exit 2. JSON output includes `cwd`, `worktreeRoot`, and `branch` when the route records them.
 
@@ -714,3 +727,4 @@ Requires the ngrok CLI to be installed (https://ngrok.com/download) and on PATH.
 - `tailscale` CLI (optional, for `--tailscale` and `--funnel`)
 - `ngrok` CLI (optional, for `--ngrok`)
 - `cloudflared` CLI (optional, for `--cloudflare`)
+- `lt` CLI (optional, for `--localtunnel`)

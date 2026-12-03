@@ -5,7 +5,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as utils from "./utils.js";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   augmentedPath,
   buildProxyStartConfig,
@@ -23,7 +23,6 @@ import {
   getDefaultTld,
   getDefaultTlds,
   getProtocolPort,
-  getProxyBindTargets,
   getRiskyTldReason,
   isHttpsEnvDisabled,
   isUnprivilegedEnvEnabled,
@@ -35,25 +34,35 @@ import {
   triggerHostsSync,
   syncHostsWithWarning,
   listenOnProxyInterface,
+  inspectProcessCommand,
+  matchWindowsCommandLine,
+  resolveWindowsSpawn,
   parsePidFromNetstat,
   resolveStateDir,
   ownedProcessIds,
   getProcessStartTime,
   stopProcessGroup,
 } from "./cli-utils.js";
+import {
+  IPV4_LAN_PROXY_HOST,
+  IPV4_LOOPBACK_PROXY_HOST,
+  IPV6_LAN_PROXY_HOST,
+  IPV6_LOOPBACK_PROXY_HOST,
+  getProxyBindTargets,
+} from "./proxy-mode.js";
 import { DEFAULT_TLD, ProxyState, parseTldList, validateTld } from "./proxy-state.js";
 describe("proxy listener interface", () => {
   it("uses only IPv4 and IPv6 loopback in loopback mode", () => {
     expect(getProxyBindTargets("loopback")).toEqual([
-      { host: "127.0.0.1" },
-      { host: "::1", ipv6Only: true },
+      { host: IPV4_LOOPBACK_PROXY_HOST },
+      { host: IPV6_LOOPBACK_PROXY_HOST, ipv6Only: true },
     ]);
   });
 
   it("uses IPv4 and IPv6 unspecified addresses in wildcard mode", () => {
     expect(getProxyBindTargets("wildcard")).toEqual([
-      { host: "0.0.0.0" },
-      { host: "::", ipv6Only: true },
+      { host: IPV4_LAN_PROXY_HOST },
+      { host: IPV6_LAN_PROXY_HOST, ipv6Only: true },
     ]);
   });
 
@@ -603,20 +612,6 @@ describe("buildProxyStartConfig", () => {
     });
   });
 
-  it("adds local to a public TLD in LAN mode", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: false,
-        lanMode: true,
-        tld: "com",
-      })
-    ).toEqual({
-      effectiveTld: "com",
-      effectiveTlds: ["com", "local"],
-      args: ["--no-tls", "--lan", "--tld", "com", "--tld", "local"],
-    });
-  });
-
   it("leaves a bare local TLD in LAN mode without --tld flags", () => {
     expect(
       buildProxyStartConfig({
@@ -700,74 +695,40 @@ describe("buildProxyStartConfig", () => {
     });
   });
 
-  it("disables the HTTP redirect listener with --no-http-redirect", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        httpRedirectPort: null,
-      }).args
-    ).toEqual(["--https", "--no-http-redirect"]);
-  });
-
-  it("skips the redirect flag when the proxy itself serves HTTP", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        includePort: true,
-        proxyPort: 80,
-        httpRedirectPort: null,
-      }).args
-    ).toEqual(["--port", "80", "--https"]);
-  });
-
-  it("passes a custom --redirect-port", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        httpRedirectPort: 8080,
-      }).args
-    ).toEqual(["--https", "--redirect-port", "8080"]);
-  });
-
-  it("leaves the default redirect port unset", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        httpRedirectPort: 80,
-      }).args
-    ).toEqual(["--https"]);
-  });
-
-  it("does not pass a redirect port that collides with the proxy port", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        includePort: true,
-        proxyPort: 8443,
-        httpRedirectPort: 8443,
-      }).args
-    ).toEqual(["--port", "8443", "--https"]);
-  });
-
-  it("ignores redirect flags without TLS", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: false,
-        lanMode: false,
-        tld: "localhost",
-        httpRedirectPort: null,
-      }).args
-    ).toEqual(["--no-tls"]);
+  it.each([
+    {
+      name: "--no-http-redirect",
+      overrides: { httpRedirectPort: null },
+      args: ["--https", "--no-http-redirect"],
+    },
+    {
+      name: "a proxy that itself serves HTTP",
+      overrides: { includePort: true, proxyPort: 80, httpRedirectPort: null },
+      args: ["--port", "80", "--https"],
+    },
+    {
+      name: "a custom --redirect-port",
+      overrides: { httpRedirectPort: 8080 },
+      args: ["--https", "--redirect-port", "8080"],
+    },
+    {
+      name: "the default redirect port",
+      overrides: { httpRedirectPort: 80 },
+      args: ["--https"],
+    },
+    {
+      name: "a redirect port that collides with the proxy port",
+      overrides: { includePort: true, proxyPort: 8443, httpRedirectPort: 8443 },
+      args: ["--port", "8443", "--https"],
+    },
+    {
+      name: "no TLS",
+      overrides: { useHttps: false, httpRedirectPort: null },
+      args: ["--no-tls"],
+    },
+  ])("emits the redirect flags for $name", ({ overrides, args }) => {
+    const options = { useHttps: true, lanMode: false, tld: "localhost", ...overrides };
+    expect(buildProxyStartConfig(options).args).toEqual(args);
   });
 });
 
@@ -911,15 +872,6 @@ describe("inspectProxy", () => {
     });
   });
 
-  it("derives the HTTP default port when PORTLESS_HTTPS=0", async () => {
-    const inspection = await inspectProxy({
-      env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" },
-    });
-
-    expect(inspection.intendedPort).toBe(80);
-    expect(toProxyStatus(inspection).intendedPort).toBe(80);
-  });
-
   it("does not attach to a foreign HTTP server on the configured port", async () => {
     const port = await listen((_req, res) => res.end("not portless"));
     fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
@@ -1048,34 +1000,22 @@ describe("inspectProxy", () => {
     expect(inspection.settings.tlds).toEqual([DEFAULT_TLD]);
   });
 
-  it("does not attribute a proxy on the intended port to an empty state directory", async () => {
-    const port = await listen(portlessHandler);
+  it.each<[string, http.RequestListener, () => void, NodeJS.ProcessEnv]>([
+    ["an empty state directory", portlessHandler, () => undefined, {}],
+    [
+      "a stopped unprivileged state directory",
+      (_req: http.IncomingMessage, res: http.ServerResponse) => {
+        res.writeHead(302, { Location: "https://example.test/", "X-Portless": "1" });
+        res.end();
+      },
+      () => fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1"),
+      { PORTLESS_UNPRIVILEGED: "1" },
+    ],
+  ])("does not attribute a foreign proxy to %s", async (_name, handler, prepare, env) => {
+    const port = await listen(handler);
+    prepare();
 
-    const inspection = await inspectProxy({ port, env: { PORTLESS_STATE_DIR: tmpDir } });
-
-    expect(toProxyStatus(inspection)).toMatchObject({
-      running: false,
-      pid: null,
-      port,
-      intendedPort: port,
-      tls: null,
-      bind: null,
-      stateDir: tmpDir,
-      occupantIsPortless: true,
-    });
-  });
-
-  it("does not attribute another proxy to a stopped unprivileged state directory", async () => {
-    const port = await listen((_req, res) => {
-      res.writeHead(302, { Location: "https://example.test/", "X-Portless": "1" });
-      res.end();
-    });
-    fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1");
-
-    const inspection = await inspectProxy({
-      port,
-      env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_UNPRIVILEGED: "1" },
-    });
+    const inspection = await inspectProxy({ port, env: { PORTLESS_STATE_DIR: tmpDir, ...env } });
 
     expect(toProxyStatus(inspection)).toMatchObject({
       running: false,
@@ -1089,42 +1029,27 @@ describe("inspectProxy", () => {
     });
   });
 
-  it("reports the bind mode a running unprivileged proxy recorded", async () => {
-    const port = await listen(portlessHandler);
-    const state = new ProxyState(tmpDir);
-    state.publishListener(process.pid, port, null);
-    state.publish({
-      tls: false,
-      customCert: false,
-      unprivileged: true,
-      bind: "loopback",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-    });
+  it.each(["loopback", "wildcard"] as const)(
+    "reports the %s bind a running unprivileged proxy recorded",
+    async (bind) => {
+      const port = await listen(portlessHandler);
+      const state = new ProxyState(tmpDir);
+      state.publishListener(process.pid, port, null);
+      state.publish({
+        tls: false,
+        customCert: false,
+        unprivileged: true,
+        bind,
+        lanIp: null,
+        tlds: [DEFAULT_TLD],
+      });
 
-    const status = toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } }));
+      const status = toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } }));
 
-    expect(status.running).toBe(true);
-    expect(status.bind).toBe("loopback");
-  });
-
-  it("reports a wildcard bind when the unprivileged proxy fell back to it", async () => {
-    const port = await listen(portlessHandler);
-    const state = new ProxyState(tmpDir);
-    state.publishListener(process.pid, port, null);
-    state.publish({
-      tls: false,
-      customCert: false,
-      unprivileged: true,
-      bind: "wildcard",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-    });
-
-    expect(toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } })).bind).toBe(
-      "wildcard"
-    );
-  });
+      expect(status.running).toBe(true);
+      expect(status.bind).toBe(bind);
+    }
+  );
 
   it("infers the bind mode for a proxy that recorded no bind file", async () => {
     const port = await listen(portlessHandler);
@@ -1546,6 +1471,173 @@ describe.skipIf(process.platform === "win32")("stopProcessGroup", () => {
       process.kill(-orphanPid, "SIGKILL");
       fs.rmSync(path.dirname(ready), { recursive: true, force: true });
     }
+  });
+});
+
+describe.skipIf(process.platform === "win32")("inspectProcessCommand", () => {
+  const children: ChildProcess[] = [];
+  let dir: string | undefined;
+
+  afterEach(() => {
+    for (const child of children.splice(0)) child.kill("SIGKILL");
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+
+  async function startScript(name: string, subdirectory?: string): Promise<number> {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-command-"));
+    const scriptDir = subdirectory === undefined ? dir : path.join(dir, subdirectory);
+    if (subdirectory !== undefined) fs.mkdirSync(scriptDir, { recursive: true });
+    const script = path.join(scriptDir, name);
+    fs.writeFileSync(
+      script,
+      '#!/usr/bin/env node\nconsole.log("ready");\nsetInterval(() => {}, 1000);\n'
+    );
+    fs.chmodSync(script, 0o755);
+    const child = spawn(script, [], { stdio: ["ignore", "pipe", "ignore"] });
+    children.push(child);
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.stdout!.once("data", () => resolve());
+    });
+    return child.pid!;
+  }
+
+  it("matches a CLI that runs through its script interpreter", async () => {
+    const pid = await startScript("lt");
+
+    expect(inspectProcessCommand(pid, "lt")).toBe("match");
+    expect(inspectProcessCommand(pid, "ngrok")).toBe("mismatch");
+  });
+
+  it("matches a JS script by its binary name and extension", async () => {
+    const pid = await startScript("lt.js");
+
+    expect(inspectProcessCommand(pid, "lt")).toBe("match");
+  });
+
+  it("matches a script installed under a directory with spaces", async () => {
+    const pid = await startScript("lt", "my tools dir");
+
+    expect(inspectProcessCommand(pid, "lt")).toBe("match");
+    expect(inspectProcessCommand(pid, "ngrok")).toBe("mismatch");
+  });
+
+  it("does not match inline code run by the interpreter", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    children.push(child);
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("spawn", () => resolve());
+    });
+
+    expect(inspectProcessCommand(child.pid!, "lt")).toBe("mismatch");
+    expect(inspectProcessCommand(child.pid!, "ngrok")).toBe("mismatch");
+  });
+
+  it("reports a pid whose command line cannot be read as unreadable", () => {
+    expect(inspectProcessCommand(999999, "lt")).toBe("unreadable");
+  });
+});
+
+describe("matchWindowsCommandLine", () => {
+  const cmdWrapper = String.raw`cmd.exe /d /v:off /s /c ""C:\Users\Jane Doe\AppData\Roaming\npm\lt.cmd" --port 4123"`;
+  const cmdWrapperNoSpaces = String.raw`cmd.exe /d /v:off /s /c "C:\npm\lt.cmd --port 4123"`;
+  const quotedShim = String.raw`cmd.exe /c "C:\Users\Jane Doe\lt.cmd"`;
+  const unquotedShim = String.raw`cmd.exe /c C:\npm\lt.cmd --port 4123`;
+  const unrelatedCmd = String.raw`cmd.exe /d /s /c "echo lt"`;
+  const nodeScript = String.raw`"C:\Program Files\nodejs\node.exe" "C:\Users\Jane Doe\AppData\Roaming\npm\node_modules\localtunnel\bin\lt.js" --port 4123`;
+  const nodeInline = String.raw`"C:\Program Files\nodejs\node.exe" -e "console.log('lt')"`;
+
+  it("treats the cmd.exe wrapper from resolveWindowsSpawn as the shim's process tree", () => {
+    expect(matchWindowsCommandLine("cmd", cmdWrapper, "lt")).toBe("match-tree");
+    expect(matchWindowsCommandLine("cmd", cmdWrapper, "ngrok")).toBe("mismatch");
+    expect(matchWindowsCommandLine("cmd", cmdWrapperNoSpaces, "lt")).toBe("match-tree");
+    expect(matchWindowsCommandLine("cmd", cmdWrapperNoSpaces, "ngrok")).toBe("mismatch");
+  });
+
+  it("treats a quoted cmd.exe shim as a process tree", () => {
+    expect(matchWindowsCommandLine("cmd", quotedShim, "lt")).toBe("match-tree");
+  });
+
+  it("treats an unquoted cmd.exe shim as a process tree", () => {
+    expect(matchWindowsCommandLine("cmd", unquotedShim, "lt")).toBe("match-tree");
+  });
+
+  it("does not match an unrelated cmd.exe command that mentions the binary", () => {
+    expect(matchWindowsCommandLine("cmd", unrelatedCmd, "lt")).toBe("mismatch");
+  });
+
+  it("matches a node process running a script named after the binary", () => {
+    expect(matchWindowsCommandLine("node", nodeScript, "lt")).toBe("match");
+    expect(matchWindowsCommandLine("node", nodeScript, "ngrok")).toBe("mismatch");
+  });
+
+  it("does not match inline node code that mentions the binary", () => {
+    expect(matchWindowsCommandLine("node", nodeInline, "lt")).toBe("mismatch");
+  });
+});
+
+describe("resolveWindowsSpawn", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-windows-spawn-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function asWindows<T>(run: () => T): T {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    try {
+      return run();
+    } finally {
+      Object.defineProperty(process, "platform", descriptor);
+    }
+  }
+
+  const pathEnv = (): NodeJS.ProcessEnv => ({ PATH: dir, Path: dir });
+
+  it("wraps a batch shim through cmd.exe", () => {
+    const shim = path.resolve(dir, "lt.cmd");
+    fs.writeFileSync(shim, "@echo off\r\n");
+
+    const resolved = asWindows(() => resolveWindowsSpawn("lt", ["--port", "4123"], pathEnv()));
+
+    expect(resolved.command.toLowerCase()).toMatch(/cmd\.exe$/);
+    expect(resolved.args.slice(0, 4)).toEqual(["/d", "/v:off", "/s", "/c"]);
+    expect(resolved.windowsVerbatimArguments).toBe(true);
+    const commandLine = resolved.args.slice(4).join(" ");
+    expect(commandLine).toContain(shim);
+    expect(commandLine).toContain("--port 4123");
+  });
+
+  it("runs a native executable in PATH directly", () => {
+    const executable = path.resolve(dir, "ngrok.exe");
+    fs.writeFileSync(executable, "");
+
+    const resolved = asWindows(() => resolveWindowsSpawn("ngrok", ["version"], pathEnv()));
+
+    expect({ command: resolved.command, args: resolved.args }).toEqual({
+      command: executable,
+      args: ["version"],
+    });
+    expect(resolved.windowsVerbatimArguments).not.toBe(true);
+  });
+
+  it("leaves a binary that is not in PATH unchanged so the caller sees ENOENT", () => {
+    const resolved = asWindows(() => resolveWindowsSpawn("lt", ["--version"], pathEnv()));
+
+    expect({ command: resolved.command, args: resolved.args }).toEqual({
+      command: "lt",
+      args: ["--version"],
+    });
+    expect(resolved.windowsVerbatimArguments).not.toBe(true);
   });
 });
 

@@ -203,19 +203,33 @@ function writeTldsTo(handle: TrustedStateDir, tlds: readonly string[]): void {
   handle.writeAtomicFile(TLD_FILE, unique[0] ?? DEFAULT_TLD);
 }
 
+/** Build a full settings snapshot, starting from the values an empty state directory reads. */
+export function defaultProxySettings(overrides: Partial<ProxySettings> = {}): ProxySettings {
+  return {
+    pid: null,
+    startTime: null,
+    port: null,
+    tls: false,
+    customCert: false,
+    unprivileged: false,
+    bindAll: false,
+    bind: "loopback",
+    lanIp: null,
+    tlds: [DEFAULT_TLD],
+    httpRedirectPort: null,
+    ...overrides,
+  };
+}
+
 /** Reads and writes the proxy's state directory. */
 export class ProxyState {
   readonly dir: string;
   readonly pidPath: string;
-  readonly portPath: string;
-  readonly startPath: string;
   private readonly followSymlinks: boolean;
 
   constructor(dir: string, options?: { followSymlinks?: boolean }) {
     this.dir = dir;
     this.pidPath = path.join(dir, PID_FILE);
-    this.portPath = path.join(dir, PORT_FILE);
-    this.startPath = path.join(dir, START_FILE);
     this.followSymlinks = options?.followSymlinks ?? true;
   }
 
@@ -267,19 +281,7 @@ export class ProxyState {
 
   /** Read the persisted settings from one pinned handle, falling back to defaults for absent files. */
   read(): ProxySettings {
-    const defaults: ProxySettings = {
-      pid: null,
-      startTime: null,
-      port: null,
-      tls: false,
-      customCert: false,
-      unprivileged: false,
-      bindAll: false,
-      bind: "loopback",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-      httpRedirectPort: null,
-    };
+    const defaults = defaultProxySettings();
     return this.withOpen(defaults, (handle) => {
       const port = parsePort(readText(handle, PORT_FILE));
       const tls = handle.hasRegularFile(TLS_FILE);
@@ -376,63 +378,14 @@ export class ProxyState {
     });
   }
 
-  /** Read the recorded proxy process id, or null when the file is absent or not a positive integer. */
-  readPid(): number | null {
-    return this.withOpen(null, (handle) => parsePid(readText(handle, PID_FILE)));
-  }
-
   /** Read the raw proxy process id, throwing on unsafe or unreadable files. */
   readRawPid(): string | null {
     return this.readRaw(PID_FILE);
   }
 
-  /** Read the recorded proxy start time, or null when the file is absent or unsafe. */
-  readStartTime(): string | null {
-    return this.withOpen(null, (handle) => readText(handle, START_FILE));
-  }
-
-  /** Read the raw proxy start time, throwing on unsafe or unreadable files. */
-  readRawStartTime(): string | null {
-    return this.readRaw(START_FILE);
-  }
-
   /** Return whether a proxy pid file exists. */
   hasPidFile(): boolean {
     return this.withOpen(false, (handle) => handle.hasRegularFile(PID_FILE));
-  }
-
-  /** Return whether a proxy port file exists. */
-  hasPortFile(): boolean {
-    return this.withOpen(false, (handle) => handle.hasRegularFile(PORT_FILE));
-  }
-
-  /** Read the sticky marker for a proxy that listens on the wildcard address. */
-  readBindAll(): boolean {
-    return this.withOpen(false, (handle) => handle.hasRegularFile(BIND_ALL_FILE));
-  }
-
-  /** Read the recorded bind mode, inferring it from the persisted flags when the file is absent. */
-  readBind(): ProxyBindMode {
-    return this.withOpen<ProxyBindMode>("loopback", (handle) =>
-      parseBind(
-        readText(handle, BIND_FILE),
-        inferBind(
-          readText(handle, LAN_FILE),
-          handle.hasRegularFile(BIND_ALL_FILE),
-          handle.hasRegularFile(UNPRIVILEGED_FILE)
-        )
-      )
-    );
-  }
-
-  /**
-   * Read the HTTP port that redirects to HTTPS, or null when redirecting is off.
-   * The default is port 80 unless the proxy itself already serves HTTP on it.
-   */
-  readHttpRedirectPort(tls = this.readTls(), port = this.readPort()): number | null {
-    return this.withOpen(null, (handle) =>
-      parseHttpRedirectPort(readText(handle, REDIRECT_PORT_FILE), tls, port)
-    );
   }
 
   readPort(): number | null {
@@ -441,7 +394,7 @@ export class ProxyState {
 
   /** Read the raw proxy port, throwing on unsafe or unreadable files. */
   readRawPort(): string | null {
-    return readProxyStateFile(this.portPath);
+    return this.readRaw(PORT_FILE);
   }
 
   readTls(): boolean {
@@ -478,16 +431,6 @@ export class ProxyState {
   /** Remove the recorded port. */
   clearPort(): void {
     this.withOpen<void>(undefined, (handle) => removeBestEffort(handle, PORT_FILE));
-  }
-
-  /** Remove every marker that identifies a running listener. */
-  clearListener(): void {
-    this.withOpen<void>(undefined, (handle) => {
-      removeBestEffort(handle, PID_FILE);
-      removeBestEffort(handle, PORT_FILE);
-      removeBestEffort(handle, START_FILE);
-      removeBestEffort(handle, START_TEMP_FILE);
-    });
   }
 
   readTlds(): string[] {

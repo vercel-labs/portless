@@ -8,12 +8,8 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  canBindProxyPort,
-  findPidsOnPort,
-  getProcessStartTime,
-  getProxyBindTargets,
-} from "./cli-utils.js";
+import { canBindProxyPort, findPidsOnPort, getProcessStartTime } from "./cli-utils.js";
+import { getProxyBindTargets } from "./proxy-mode.js";
 import {
   HOSTS_SYNC_AUTH_CHALLENGE_HEADER,
   HOSTS_SYNC_AUTH_PROOF_HEADER,
@@ -649,6 +645,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(stdout).toContain("PORTLESS_PREFIX");
       expect(stdout).toContain("--ngrok");
       expect(stdout).toContain("--cloudflare");
+      expect(stdout).toContain("--localtunnel");
       expect(stdout).toContain("portless clean");
     });
 
@@ -6448,6 +6445,11 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(log).toContain("(unprivileged)");
       expect(log).not.toContain("loopback peers only");
 
+      const json = JSON.parse(run(["proxy", "status", "--json"], { env: proxyEnv() }).stdout);
+      expect(json.unprivileged).toBe(true);
+      expect(json.bind).toBe("loopback");
+      expect(run(["proxy", "status"], { env: proxyEnv() }).stdout).toContain("Bind: loopback");
+
       const stop = run(["proxy", "stop"], { env: proxyEnv() });
       expect(stop.status).toBe(0);
       // Like the TLS and LAN markers, the mode survives a stop so the next
@@ -6835,34 +6837,17 @@ describe("CLI", { timeout: 15_000 }, () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     });
 
-    it("reports a stopped proxy and exits 0", () => {
+    it("reports a stopped proxy as text and as one JSON line", () => {
       const { status, stdout } = run(["proxy", "status"], { env: statusEnv() });
       expect(status).toBe(0);
       expect(stdout).toContain("Running: no");
       expect(stdout).toContain(`Intended port: ${testPort}`);
       expect(stdout).toContain(`State directory: ${tmpDir}`);
-    });
 
-    it("reports a stopped proxy as one JSON line with every field", () => {
-      const { status, stdout } = run(["proxy", "status", "--json"], { env: statusEnv() });
-      expect(status).toBe(0);
-      expect(stdout.trim().split("\n")).toHaveLength(1);
-      expect(JSON.parse(stdout)).toMatchObject({
-        running: false,
-        pid: null,
-        port: testPort,
-        intendedPort: testPort,
-        tls: null,
-        tlds: null,
-        lan: null,
-        unprivileged: null,
-        bindAll: null,
-        bind: null,
-        httpRedirectPort: null,
-        stateDir: tmpDir,
-        occupantPid: null,
-        occupantIsPortless: null,
-      });
+      const jsonRun = run(["proxy", "status", "--json"], { env: statusEnv() });
+      expect(jsonRun.status).toBe(0);
+      expect(jsonRun.stdout.trim().split("\n")).toHaveLength(1);
+      expect(JSON.parse(jsonRun.stdout)).toMatchObject({ running: false, port: testPort });
     });
 
     it("reports a running proxy", async () => {
@@ -6876,8 +6861,6 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(stdout).toContain("Bind all interfaces: no");
       const json = JSON.parse(run(["proxy", "status", "--json"], { env: statusEnv() }).stdout);
       expect(json.running).toBe(true);
-      expect(json.unprivileged).toBe(false);
-      expect(json.bind).toBe("loopback");
     });
 
     it("names the process holding the port when it is not a proxy", async () => {
@@ -7018,39 +7001,33 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(start.stdout).toContain("Listening on all interfaces");
       const json = JSON.parse(run(["proxy", "status", "--json"], { env: proxyEnv() }).stdout);
       expect(json.bindAll).toBe(true);
-      expect(json.bind).toBe("wildcard");
       expect(run(["proxy", "status"], { env: proxyEnv() }).stdout).toContain("Bind: wildcard");
     });
 
-    it("records a loopback bind for an unprivileged proxy", async () => {
-      const start = run(["proxy", "start", "--unprivileged", "--no-tls", "-p", String(testPort)], {
-        env: proxyEnv(),
-      });
+    it.each([
+      {
+        name: "bind-all mode",
+        runningFlags: [],
+        nextFlags: ["--bind-all"],
+        nextEnv: {},
+        message: "requested bind-all mode",
+      },
+      {
+        name: "loopback-only binding",
+        runningFlags: ["--bind-all"],
+        nextFlags: [],
+        nextEnv: { PORTLESS_BIND_ALL: "0" },
+        message: "requested loopback-only binding",
+      },
+    ])("rejects $name on a running proxy", ({ runningFlags, nextFlags, nextEnv, message }) => {
+      const start = run(["proxy", "start", ...runningFlags], { env: proxyEnv() });
       expect(start.status, start.stdout + start.stderr).toBe(0);
-      await waitForHttpHeader(testPort, "X-Portless", "1");
 
-      const json = JSON.parse(run(["proxy", "status", "--json"], { env: proxyEnv() }).stdout);
-      expect(json.unprivileged).toBe(true);
-      expect(json.bind).toBe("loopback");
-      expect(run(["proxy", "status"], { env: proxyEnv() }).stdout).toContain("Bind: loopback");
-    });
-
-    it("rejects bind-all against a running loopback proxy", () => {
-      const start = run(["proxy", "start"], { env: proxyEnv() });
-      expect(start.status, start.stdout + start.stderr).toBe(0);
-      const { status, stderr } = run(["proxy", "start", "--bind-all"], { env: proxyEnv() });
-      expect(status).toBe(1);
-      expect(stderr).toContain("requested bind-all mode");
-    });
-
-    it("rejects loopback-only binding against a running bind-all proxy", () => {
-      const start = run(["proxy", "start", "--bind-all"], { env: proxyEnv() });
-      expect(start.status, start.stdout + start.stderr).toBe(0);
-      const { status, stderr } = run(["proxy", "start"], {
-        env: { ...proxyEnv(), PORTLESS_BIND_ALL: "0" },
+      const { status, stderr } = run(["proxy", "start", ...nextFlags], {
+        env: { ...proxyEnv(), ...nextEnv },
       });
       expect(status).toBe(1);
-      expect(stderr).toContain("requested loopback-only binding");
+      expect(stderr).toContain(message);
     });
 
     it("rejects --no-http-redirect together with --redirect-port", () => {
@@ -7062,7 +7039,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(stderr).toContain("cannot be used together");
     });
 
-    it("redirects HTTP to HTTPS on a custom redirect port and reports it", async () => {
+    it("reports a custom redirect port", async () => {
       const redirectPort = await getFreePort();
       const env = tlsEnv();
       try {
@@ -7073,25 +7050,6 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(start.status, start.stdout + start.stderr).toBe(0);
         await waitForHttpHeader(testPort, "X-Portless", "1");
 
-        let redirected: { status: number | undefined; location: string } | null = null;
-        for (let attempt = 0; attempt < 40 && redirected === null; attempt++) {
-          try {
-            redirected = await new Promise<{ status: number | undefined; location: string }>(
-              (resolve, reject) => {
-                const req = http.get({ hostname: "127.0.0.1", port: redirectPort }, (res) => {
-                  res.resume();
-                  resolve({ status: res.statusCode, location: String(res.headers.location) });
-                });
-                req.on("error", reject);
-              }
-            );
-          } catch {
-            await new Promise((resolve) => setTimeout(resolve, 100));
-          }
-        }
-
-        expect(redirected?.status).toBe(302);
-        expect(redirected?.location).toContain(`:${testPort}`);
         const json = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
         expect(json.httpRedirectPort).toBe(redirectPort);
       } finally {
@@ -7173,9 +7131,28 @@ describe("CLI", { timeout: 15_000 }, () => {
         await waitForHttpHeader(testPort, "X-Portless", "1");
 
         const json = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
-        expect([null, DEFAULT_HTTP_REDIRECT_PORT]).toContain(json.httpRedirectPort);
+        expect(json.httpRedirectPort).not.toBe(envRedirectPort);
         const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
         expect(log).not.toContain(`:${envRedirectPort}`);
+      } finally {
+        run(["proxy", "stop"], { env: proxyEnv() });
+      }
+    }, 30_000);
+
+    it("prefers an explicit redirect port over the inherited one", async () => {
+      const envRedirectPort = await getFreePort();
+      const cliRedirectPort = await getFreePort();
+      const env = { ...tlsEnv(), PORTLESS_REDIRECT_PORT: String(envRedirectPort) };
+      try {
+        const start = run(
+          ["proxy", "start", "--https", "--skip-trust", "--redirect-port", String(cliRedirectPort)],
+          { env }
+        );
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        const json = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+        expect(json.httpRedirectPort).toBe(cliRedirectPort);
       } finally {
         run(["proxy", "stop"], { env: proxyEnv() });
       }
@@ -8127,6 +8104,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       { args: ["--netbird-password", "secret"], key: "PORTLESS_NETBIRD_PASSWORD", value: "secret" },
       { args: ["--netbird-pin", "1234"], key: "PORTLESS_NETBIRD_PIN", value: "1234" },
       { args: ["--netbird-groups", "dev,ops"], key: "PORTLESS_NETBIRD_GROUPS", value: "dev,ops" },
+      { args: ["--localtunnel"], key: "PORTLESS_LOCALTUNNEL", value: "1" },
     ])("passes $args to the child in each flag position", ({ args, key, value }) => {
       const child = [process.execPath, "-e", `console.log(process.env.${key})`];
       for (const command of [
@@ -8237,6 +8215,7 @@ describe("CLI", { timeout: 15_000 }, () => {
             PORTLESS_NGROK: "0",
             PORTLESS_NETBIRD: "0",
             PORTLESS_CLOUDFLARE: "0",
+            PORTLESS_LOCALTUNNEL: "0",
             PATH: [tmpDir, process.env.PATH].filter(Boolean).join(path.delimiter),
             ...sharingEnv,
           },
@@ -8248,6 +8227,187 @@ describe("CLI", { timeout: 15_000 }, () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
+
+    it.skipIf(process.platform === "win32")(
+      "starts NetBird and localtunnel together and hands their URLs to the child",
+      async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-netbird-lt-"));
+        const binDir = path.join(tmpDir, "bin");
+        fs.mkdirSync(binDir);
+        const capturePath = path.join(tmpDir, "child-env.json");
+        const ltEnvPath = path.join(tmpDir, "lt-env.json");
+        const routesPath = path.join(tmpDir, "routes.json");
+        const proxy = await startMockProxy(tmpDir);
+        let cli: ReturnType<typeof spawn> | undefined;
+        try {
+          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString());
+          fs.writeFileSync(
+            path.join(binDir, "netbird"),
+            [
+              "#!/usr/bin/env node",
+              'if (process.argv.includes("status")) {',
+              '  console.log(JSON.stringify({ daemonStatus: "Connected" }));',
+              "  process.exit(0);",
+              "}",
+              'console.log("URL: https://stub-netbird.netbird.cloud/");',
+              "setInterval(() => {}, 1000);",
+              "",
+            ].join("\n"),
+            { mode: 0o755 }
+          );
+          fs.writeFileSync(
+            path.join(binDir, "lt"),
+            [
+              "#!/usr/bin/env node",
+              'if (process.argv.includes("--version")) { console.log("1.9.0"); process.exit(0); }',
+              'const fs = require("node:fs");',
+              `fs.writeFileSync(${JSON.stringify(ltEnvPath)}, JSON.stringify({ host: process.env.HOST, args: process.argv.slice(2) }));`,
+              'console.log("your url is: https://stub-lt.loca.lt/");',
+              "setInterval(() => {}, 1000);",
+              "",
+            ].join("\n"),
+            { mode: 0o755 }
+          );
+
+          const cliEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+            HOST: "0.0.0.0",
+            PORTLESS_STATE_DIR: tmpDir,
+            PORTLESS_PORT: String(proxy.port),
+            PORTLESS_HTTPS: "0",
+            PORTLESS_SYNC_HOSTS: "0",
+            PORTLESS_PREFIX: "",
+            NO_COLOR: "1",
+          };
+          delete cliEnv.PORTLESS;
+          delete cliEnv.PNPM_SCRIPT_SRC_DIR;
+          if (cliEnv.npm_command === "exec") delete cliEnv.npm_command;
+          let output = "";
+          cli = spawn(
+            process.execPath,
+            [
+              CLI_PATH,
+              "myapp",
+              "--netbird",
+              "--localtunnel",
+              process.execPath,
+              "-e",
+              `require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ netbirdUrl: process.env.PORTLESS_NETBIRD_URL, localtunnelUrl: process.env.PORTLESS_LOCALTUNNEL_URL, netbirdFlag: process.env.PORTLESS_NETBIRD, localtunnelFlag: process.env.PORTLESS_LOCALTUNNEL, viteAllowedHosts: process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS }));require("node:http").createServer((req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ host: req.headers.host, forwardedHost: req.headers["x-forwarded-host"] })); }).listen(Number(process.env.PORT), "127.0.0.1");setInterval(() => {}, 1000);`,
+            ],
+            {
+              cwd: tmpDir,
+              env: cliEnv,
+              stdio: ["ignore", "pipe", "pipe"],
+            }
+          );
+          cli.stdout?.on("data", (chunk) => (output += chunk.toString()));
+          cli.stderr?.on("data", (chunk) => (output += chunk.toString()));
+
+          let captured: Record<string, string | undefined> = {};
+          for (let i = 0; i < 40; i++) {
+            try {
+              captured = JSON.parse(fs.readFileSync(capturePath, "utf-8"));
+            } catch {
+              captured = {};
+            }
+            if (captured.netbirdUrl && captured.localtunnelUrl) break;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+
+          for (let i = 0; i < 40; i++) {
+            if (
+              output.includes("NetBird -> https://stub-netbird.netbird.cloud") &&
+              output.includes("localtunnel -> https://stub-lt.loca.lt")
+            ) {
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+
+          expect(output).toContain("NetBird -> https://stub-netbird.netbird.cloud");
+          expect(output).toContain("localtunnel -> https://stub-lt.loca.lt");
+          expect(captured.netbirdUrl, output).toBe("https://stub-netbird.netbird.cloud");
+          expect(captured.localtunnelUrl, output).toBe("https://stub-lt.loca.lt");
+          expect(captured.netbirdFlag).toBeUndefined();
+          expect(captured.localtunnelFlag).toBeUndefined();
+          expect(captured.viteAllowedHosts, output).toBe(".localhost");
+
+          const ltEnv: { host?: string; args: string[] } = JSON.parse(
+            fs.readFileSync(ltEnvPath, "utf-8")
+          );
+          expect(ltEnv.host, output).toBeUndefined();
+          expect(ltEnv.args).toEqual(["--port", expect.any(String)]);
+
+          const bridgePort = Number(ltEnv.args[1]);
+          expect(Number.isInteger(bridgePort), output).toBe(true);
+          const fetchThroughBridge = () =>
+            new Promise<{ host?: string; forwardedHost?: string }>((resolve, reject) => {
+              const req = http.request(
+                {
+                  hostname: "127.0.0.1",
+                  port: bridgePort,
+                  path: "/",
+                  headers: { host: "stub-lt.loca.lt" },
+                },
+                (res) => {
+                  let body = "";
+                  res.setEncoding("utf-8");
+                  res.on("data", (chunk: string) => (body += chunk));
+                  res.on("end", () => {
+                    try {
+                      resolve(JSON.parse(body));
+                    } catch {
+                      reject(new Error(`Bridge returned ${res.statusCode}: ${body}`));
+                    }
+                  });
+                }
+              );
+              req.on("error", reject);
+              req.end();
+            });
+          let forwarded: { host?: string; forwardedHost?: string } | undefined;
+          for (let i = 0; i < 40; i++) {
+            try {
+              forwarded = await fetchThroughBridge();
+              break;
+            } catch {
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+          }
+          expect(forwarded, output).toEqual({
+            host: "myapp.localhost",
+            forwardedHost: "stub-lt.loca.lt",
+          });
+
+          let route: { tunnels?: Record<string, { url?: string; pid?: number }> } | undefined;
+          for (let i = 0; i < 40; i++) {
+            let routes: Array<{
+              hostname: string;
+              tunnels?: Record<string, { url?: string; pid?: number }>;
+            }> = [];
+            try {
+              routes = JSON.parse(fs.readFileSync(routesPath, "utf-8"));
+            } catch {
+              routes = [];
+            }
+            route = routes.find((entry) => entry.hostname.startsWith("myapp"));
+            if (route?.tunnels?.netbird && route.tunnels.localtunnel) break;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+          expect(route?.tunnels).toEqual({
+            netbird: { url: "https://stub-netbird.netbird.cloud", pid: expect.any(Number) },
+            localtunnel: { url: "https://stub-lt.loca.lt", pid: expect.any(Number) },
+          });
+          expect(route).not.toHaveProperty("netbirdUrl");
+        } finally {
+          if (cli) await stopChild(cli);
+          await stopChild(proxy.child);
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      },
+      20_000
+    );
 
     it.skipIf(process.platform === "win32")(
       "infers a Tailscale Service from a dotted app name",

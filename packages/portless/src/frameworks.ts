@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { COMMAND_NAMES } from "./commands.js";
 import { isYarnClassic, resolveScript, resolveScriptRaw } from "./config.js";
+import { PROCESS_TUNNEL_VALUE_FLAGS } from "./tunnel.js";
 
 const isWindows = process.platform === "win32";
 
@@ -1777,10 +1778,7 @@ const PORTLESS_VALUE_FLAGS = new Set([
   "--host-var",
   "--app-port",
   "--tailscale-port",
-  "--ngrok-url",
-  "--netbird-password",
-  "--netbird-pin",
-  "--netbird-groups",
+  ...PROCESS_TUNNEL_VALUE_FLAGS,
 ]);
 
 function skipPortlessFlagValue(
