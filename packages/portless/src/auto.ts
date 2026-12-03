@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { WorktreeConfig } from "./config.js";
+import type { WorktreeConfig, WorktreePrefixStyle } from "./config.js";
 
 // ---------------------------------------------------------------------------
 // Hostname sanitization
@@ -155,8 +155,6 @@ interface WorktreePrefix {
   source: string;
 }
 
-type WorktreePrefixStyle = NonNullable<WorktreeConfig["prefix"]>;
-
 type WorktreeLayout =
   | { kind: "template"; template: string }
   | { kind: "flat"; fullPrefix: string }
@@ -218,14 +216,17 @@ export function resolveWorktreeNaming({
   cwd = process.cwd(),
   config,
   override,
+  identity,
 }: {
   cwd?: string;
   config?: WorktreeConfig;
   override?: string | null;
+  identity?: WorktreeIdentity | null;
 } = {}): WorktreeNaming | null {
   if (override === null) return null;
 
-  let detected: WorktreePrefix | null | undefined;
+  const style = config?.prefix ?? "last-segment";
+  let detected: WorktreePrefix | null;
   if (override !== undefined) {
     detected = { prefix: sanitizeForHostname(override), source: "--prefix flag" };
   } else if (process.env.PORTLESS_PREFIX !== undefined) {
@@ -234,9 +235,13 @@ export function resolveWorktreeNaming({
       source: "PORTLESS_PREFIX",
     };
   } else {
-    const style = config?.prefix ?? "last-segment";
-    detected = detectWorktreeViaCli(cwd, style);
-    if (detected === undefined) detected = detectWorktreeViaFilesystem(cwd, style);
+    const resolved = identity !== undefined ? identity : resolveWorktreeIdentity(cwd, config);
+    detected = resolved?.label
+      ? {
+          prefix: resolved.label,
+          source: style === "directory" ? "git worktree directory" : "git branch",
+        }
+      : null;
   }
   if (!detected?.prefix) return null;
 
@@ -250,14 +255,59 @@ export function resolveWorktreeNaming({
   return { prefix: truncateLabel(detected.prefix), source: detected.source, layout };
 }
 
-function detectWorktreeViaCli(
+/** Git work tree a directory belongs to, with the hostname label it earns. */
+export interface WorktreeIdentity {
+  root: string;
+  branch: string | null;
+  label: string | null;
+}
+
+/** Where a route came from: its directory, plus the work tree and branch when git knows them. */
+export interface RouteOrigin {
+  cwd: string;
+  worktreeRoot?: string;
+  branch?: string;
+}
+
+/** Build the route origin for a service, canonicalizing the directory it started in. */
+export function routeOriginFromIdentity(
+  cwd: string,
+  identity: WorktreeIdentity | null
+): RouteOrigin {
+  const origin: RouteOrigin = { cwd: realPath(cwd) };
+  if (!identity) return origin;
+  origin.worktreeRoot = identity.root;
+  if (identity.branch !== null) origin.branch = identity.branch;
+  return origin;
+}
+
+/** Resolve the git work tree that `cwd` belongs to, or null when it is outside git. */
+export function resolveWorktreeIdentity(
+  cwd: string = process.cwd(),
+  config?: Pick<WorktreeConfig, "prefix">
+): WorktreeIdentity | null {
+  const style = config?.prefix ?? "last-segment";
+  const fromCli = readIdentityFromCli(cwd, style);
+  return fromCli === undefined ? readIdentityFromFilesystem(cwd, style) : fromCli;
+}
+
+function worktreeLabel(
+  style: WorktreePrefixStyle,
+  root: string,
+  branch: string | null
+): string | null {
+  if (style === "directory") return sanitizeForHostname(path.basename(root)) || null;
+  return branch ? branchToPrefix(branch, style) : null;
+}
+
+function readIdentityFromCli(
   cwd: string,
   style: WorktreePrefixStyle
-): WorktreePrefix | null | undefined {
+): WorktreeIdentity | null | undefined {
   try {
     const output = execFileSync(
       "git",
-      ["rev-parse", "--git-dir", "--git-common-dir", "--abbrev-ref", "HEAD"],
+      ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel", "--abbrev-ref", "HEAD"],
       {
         cwd,
         encoding: "utf-8",
@@ -266,54 +316,47 @@ function detectWorktreeViaCli(
         windowsHide: true,
       }
     ).trim();
-    const [gitDir, gitCommonDir, branch] = output.split(/\r?\n/);
-    if (!gitDir || !gitCommonDir || !branch) return undefined;
-    if (path.resolve(cwd, gitDir) === path.resolve(cwd, gitCommonDir)) return null;
+    const [gitDir, gitCommonDir, toplevel, rawBranch] = output.split(/\r?\n/);
+    if (!gitDir || !gitCommonDir || !toplevel || !rawBranch) return undefined;
 
-    const prefix = branchToPrefix(branch, style);
-    return prefix ? { prefix, source: "git branch" } : null;
+    const root = realPath(path.resolve(cwd, toplevel));
+    const branch = rawBranch === "HEAD" ? null : rawBranch;
+    const isLinked =
+      realPath(path.resolve(cwd, gitDir)) !== realPath(path.resolve(cwd, gitCommonDir));
+    const label = isLinked ? worktreeLabel(style, root, branch) : null;
+    return { root, branch, label };
   } catch {
     return undefined;
   }
 }
 
 /**
- * Fallback worktree detection when git CLI is unavailable. Walks up from
- * `startDir` looking for a `.git` file (worktrees have a file, not a
- * directory) and reads the branch name from the gitdir's HEAD file.
+ * Fallback identity when the git CLI is unavailable. Walks up from `startDir`
+ * looking for `.git`, which is a directory for the main checkout and a
+ * `gitdir:` file for a linked work tree or submodule.
  */
-function detectWorktreeViaFilesystem(
+function readIdentityFromFilesystem(
   startDir: string,
   style: WorktreePrefixStyle
-): WorktreePrefix | null {
+): WorktreeIdentity | null {
   let dir = startDir;
   for (;;) {
     const gitPath = path.join(dir, ".git");
-    try {
-      const stat = fs.statSync(gitPath);
-      if (stat.isDirectory()) {
-        // Regular .git directory — not a worktree
-        return null;
-      }
-      if (stat.isFile()) {
-        const content = fs.readFileSync(gitPath, "utf-8").trim();
-        const match = content.match(/^gitdir:\s*(.+)$/);
-        if (!match) return null;
+    const stat = statOrNull(gitPath);
+    if (stat?.isDirectory()) {
+      return { root: realPath(dir), branch: readBranchFromHead(gitPath), label: null };
+    }
+    if (stat?.isFile()) {
+      const content = readFileOrNull(gitPath);
+      const match = content?.trim().match(/^gitdir:\s*(.+)$/);
+      if (!match) return null;
 
-        const gitdir = match[1];
-        // Only treat as a worktree if gitdir points into a /worktrees/ path.
-        // Submodules point to /modules/ instead.
-        if (!gitdir.match(/[/\\]worktrees[/\\][^/\\]+$/)) return null;
-
-        // Read the branch name from the worktree's HEAD file
-        const branch = readBranchFromHead(path.resolve(dir, gitdir));
-        const prefix = branchToPrefix(branch ?? "", style);
-        if (!prefix) return null;
-
-        return { prefix, source: "git branch" };
-      }
-    } catch {
-      // No .git here; keep walking
+      const gitDir = match[1].trim();
+      const root = realPath(dir);
+      const branch = readBranchFromHead(path.resolve(dir, gitDir));
+      const isLinked = /[/\\]worktrees[/\\][^/\\]+$/.test(gitDir);
+      const label = isLinked ? worktreeLabel(style, root, branch) : null;
+      return { root, branch, label };
     }
     const parent = path.dirname(dir);
     if (parent === dir) break;
@@ -323,15 +366,41 @@ function detectWorktreeViaFilesystem(
 }
 
 /**
+ * Resolve a directory to its canonical path.
+ *
+ * The native realpath expands Windows 8.3 short names such as `RUNNER~1`, which matters because
+ * `git rev-parse --show-toplevel` reports the long form. Elsewhere it matches the JS call.
+ */
+function realPath(dir: string): string {
+  try {
+    return fs.realpathSync.native(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+function statOrNull(file: string): fs.Stats | null {
+  try {
+    return fs.statSync(file);
+  } catch {
+    return null;
+  }
+}
+
+function readFileOrNull(file: string): string | null {
+  try {
+    return fs.readFileSync(file, "utf-8");
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Read the current branch name from a gitdir's HEAD file.
  * Returns null for detached HEAD or unreadable files.
  */
 function readBranchFromHead(gitdir: string): string | null {
-  try {
-    const head = fs.readFileSync(path.join(gitdir, "HEAD"), "utf-8").trim();
-    const refMatch = head.match(/^ref: refs\/heads\/(.+)$/);
-    return refMatch ? refMatch[1] : null;
-  } catch {
-    return null;
-  }
+  const head = readFileOrNull(path.join(gitdir, "HEAD"))?.trim();
+  const refMatch = head?.match(/^ref: refs\/heads\/(.+)$/);
+  return refMatch ? refMatch[1] : null;
 }

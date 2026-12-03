@@ -82,6 +82,13 @@ describe("buildArgv", () => {
     ["get", { name: "backend", noWorktree: true }, ["get", "backend", "--no-worktree"]],
     ["get", { name: "backend", noWorktree: false }, ["get", "backend"]],
     ["get", { name: "backend", json: true }, ["get", "backend", "--json"]],
+    ["get", { name: "backend", running: true }, ["get", "backend", "--running"]],
+    ["get", { name: "backend", running: false }, ["get", "backend"]],
+    [
+      "get",
+      { name: "backend", running: true, json: true },
+      ["get", "backend", "--running", "--json"],
+    ],
     ["env", {}, ["env"]],
     ["env", { targets: ["myapp"] }, ["env", "myapp"]],
     [
@@ -230,7 +237,7 @@ describe("tools/call validation", () => {
     });
     expect(res.result.isError).toBe(true);
     expect(res.result.content[0].text).toContain("alpha, zeta");
-    expect(res.result.content[0].text).toContain("Tool arguments: name, noWorktree");
+    expect(res.result.content[0].text).toContain("Tool arguments: name, noWorktree, running, json");
     expect(res.result.content[0].text).not.toMatch(/Unknown argument\(s\)[^.]*cwd/);
 
     const list = await call(["core"], "tools/call", {

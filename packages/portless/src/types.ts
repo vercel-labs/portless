@@ -13,6 +13,12 @@ export interface RouteInfo {
   registeredAt?: number;
   /** Owning process id. Static aliases use 0. */
   pid?: number;
+  /** Real path of the directory the app started in. */
+  cwd?: string;
+  /** Real path of the git work tree root, when the app started inside a git work tree. */
+  worktreeRoot?: string;
+  /** Checked-out git branch at registration. Absent outside git or on a detached HEAD. */
+  branch?: string;
 }
 
 /** Status codes for pages rendered directly by the proxy. */

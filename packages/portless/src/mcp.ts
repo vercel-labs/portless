@@ -148,7 +148,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "list",
     "List routes",
-    `List active routes with their URLs, ports, PIDs, uptime, and upstream settings. Sharing fields appear per route when set: ${formatEnglishList(LIST_SHARING_FIELDS)}.`,
+    `List active routes with their URLs, ports, PIDs, uptime, and upstream settings. Sharing fields appear per route when set: ${formatEnglishList(LIST_SHARING_FIELDS)}. Route origin (cwd, worktreeRoot, branch) and a missing-directory state (state: "live-missing-dir" in JSON, a warning line in text) appear per route when set.`,
     {
       json: { type: "boolean", description: "Return routes as JSON, including upstream settings." },
     },
@@ -163,7 +163,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "get",
     "Get app URL",
-    "Print the URL for an app name using PORTLESS_PREFIX, worktree config, and git worktree detection. In each project directory, config is read from portless.json, then .config/portless.json, then the package.json portless key. Worktree options come from the current directory and workspace root defaults, not the named app; use cwd to select a package. Invalid config fails instead of returning a guessed URL. The hostname layout uses a template, flat name, matching base suffix, or default prefix, in that order. Template and flat labels over 63 characters are shortened with a stable hash. The app does not need to be running.",
+    'Print the URL for an app name using PORTLESS_PREFIX, worktree config, and git worktree detection. In each project directory, config is read from portless.json, then .config/portless.json, then the package.json portless key. Worktree options come from the current directory and workspace root defaults, not the named app; use cwd to select a package. Invalid config fails instead of returning a guessed URL. The hostname layout uses a template, flat name, matching base suffix, or default prefix, in that order. Template and flat labels over 63 characters are shortened with a stable hash. In a linked worktree, worktree.prefix "directory" uses the worktree directory name as the label. The app does not need to be running, unless running is true, which requires an active route and fails with an error and no stdout when nothing serves the resolved hostname. Under running, a live route whose recorded directory is gone still counts as active, so check state in the JSON result when the checkout matters. Unreadable or corrupt routes, an untrusted state directory, or an invalid config or hostname fail with the read error (CLI exit 3) instead of reporting a miss. With json, an active route also reports the port and the recorded cwd, worktreeRoot, and branch, plus state "live-missing-dir" when that directory is missing.',
     {
       name: NAME_PROPERTY,
       noWorktree: {
@@ -171,10 +171,15 @@ export const TOOLS: ToolDef[] = [
         description:
           "Skip config loading and worktree naming, including PORTLESS_PREFIX and git worktree detection, so the URL has no worktree label.",
       },
+      running: {
+        type: "boolean",
+        description:
+          "Require an active route; fail with no stdout when nothing serves the resolved hostname (CLI exit 1). A live route whose recorded directory is gone still counts as active (check state in the JSON result when that matters). Unreadable or corrupt routes or an untrusted state directory fail with the read error (CLI exit 3) instead of reporting a miss.",
+      },
       json: {
         type: "boolean",
         description:
-          "Return the name, hostname, and URL as JSON, including the port when the route is active.",
+          "Return the name, hostname, and URL as JSON, including the port and recorded origin (cwd, worktreeRoot, branch, and state when the directory is missing) when the route is active.",
       },
     },
     ["name"],
@@ -384,7 +389,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "prune",
     "Prune servers",
-    `Remove stale routes and shares, and stop matching recorded process groups. App ports in stale Tailscale Serve or Funnel records stay reserved after the server stops: automatic assignment skips them, and fixed-port registration refuses them even with --force. Prune stale shares before reusing their ports. A group keeps its route and shares while any member is still running, even after it closes its port, and the surviving member is recorded for a retry. A group that cannot be verified is reported and kept, never signaled. A port holder that cannot be proven part of the recorded group is reported and kept, never killed. A stale Tailscale share whose unshare fails is kept, so a later prune retries it. Stop recorded ${formatProcessTunnelBinaries()} tunnels only when their executable names match, including on Windows. Windows process groups and unrelated port holders are not killed. Refuses a state directory that another user owns or can write to, and signals nothing.`,
+    `Remove stale routes and shares, and stop matching recorded process groups. App ports in stale Tailscale Serve or Funnel records stay reserved after the server stops: automatic assignment skips them, and fixed-port registration refuses them even with --force. Prune stale shares before reusing their ports. A group keeps its route and shares while any member is still running, even after it closes its port, and the surviving member is recorded for a retry. A group that cannot be verified is reported and kept, never signaled. A port holder that cannot be proven part of the recorded group is reported and kept, never killed. Live routes whose recorded directory no longer exists are reported and kept, never signaled. A stale Tailscale share whose unshare fails is kept, so a later prune retries it. Stop recorded ${formatProcessTunnelBinaries()} tunnels only when their executable names match, including on Windows. Windows process groups and unrelated port holders are not killed. Refuses a state directory that another user owns or can write to, and signals nothing.`,
     {
       force: {
         type: "boolean",
@@ -553,6 +558,7 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       const name = readRequiredName(args, "name");
       argv.push("get", name);
       if (readBoolean(args, "noWorktree") === true) argv.push("--no-worktree");
+      if (readBoolean(args, "running") === true) argv.push("--running");
       if (readBoolean(args, "json") === true) argv.push("--json");
       break;
     }
@@ -1113,8 +1119,8 @@ export function printMcpHelp(): void {
       ),
       "",
       "Common tools:",
-      "  list            List active routes (json: true for JSON).",
-      "  get             Print an app URL (json: true includes the active route port).",
+      "  list            List active routes (json: true for JSON, origin and live-missing-dir per route).",
+      "  get             Print an app URL (json: true adds port and origin; running: true requires an active route; a live route with a missing directory counts, read errors exit 3).",
       "  env             Print environment variables for sibling processes.",
       "  alias_add       Register a static route with an optional HTTP or HTTPS upstream.",
       "  tools_profiles  Show active and available profiles.",

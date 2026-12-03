@@ -87,7 +87,7 @@ import {
   FILE_MODE,
   RouteConflictError,
   RouteStore,
-  RoutesFileError,
+  classifyRoute,
   isPortFree,
   isValidUpstream,
   type RouteMapping,
@@ -124,9 +124,13 @@ import {
 } from "./tunnel.js";
 import {
   inferProjectName,
+  resolveWorktreeIdentity,
   resolveWorktreeNaming,
+  routeOriginFromIdentity,
   composeHostname,
   sanitizeForHostname,
+  type RouteOrigin,
+  type WorktreeIdentity,
   type WorktreeNaming,
 } from "./auto.js";
 import {
@@ -161,6 +165,7 @@ import {
   isWindows,
   deleteEnvVar,
   killTree,
+  listProcessGroupMembers,
   listenOnProxyInterface,
   prompt,
   resolveStateDir,
@@ -208,7 +213,9 @@ import {
   type CATrustRemovalResult,
 } from "./clean-utils.js";
 import {
+  DEFAULT_APP_PORT_RANGE,
   loadConfig,
+  resolveAppAllocation,
   resolveAppConfig,
   resolveScriptCommand,
   scriptRunCommand,
@@ -220,7 +227,7 @@ import {
   mergeWorktreeConfig,
   ConfigValidationError,
 } from "./config.js";
-import type { AppConfig, LoadedConfig } from "./config.js";
+import type { AppConfig, AppPortAllocation, LoadedConfig } from "./config.js";
 import { findWorkspaceRoot, discoverWorkspacePackages } from "./workspace.js";
 import type { WorkspacePackage } from "./workspace.js";
 import { EnvPublication, buildNodeOptions, hasTurboConfig } from "./turbo.js";
@@ -1584,10 +1591,20 @@ type TunnelUrlView = Partial<Record<`${ProcessTunnelId}Url`, string>>;
 
 type RouteView = Pick<
   RouteMapping,
-  "hostname" | "port" | "pid" | "registeredAt" | "upstream" | "tailscaleUrl" | "tailscaleFunnel"
+  | "hostname"
+  | "port"
+  | "pid"
+  | "registeredAt"
+  | "upstream"
+  | "cwd"
+  | "worktreeRoot"
+  | "branch"
+  | "tailscaleUrl"
+  | "tailscaleFunnel"
 > &
   TunnelUrlView & {
     url: string;
+    state?: "live-missing-dir";
     tailscaleService?: string;
   };
 
@@ -1600,6 +1617,10 @@ function toRouteView(route: RouteMapping, proxyPort: number, tls: boolean): Rout
     pid: route.pid,
     registeredAt: route.registeredAt,
     ...(route.upstream ? { upstream: route.upstream } : {}),
+    ...(route.cwd ? { cwd: route.cwd } : {}),
+    ...(route.worktreeRoot ? { worktreeRoot: route.worktreeRoot } : {}),
+    ...(route.branch ? { branch: route.branch } : {}),
+    ...(classifyRoute(route) === "live-missing-dir" ? { state: "live-missing-dir" as const } : {}),
     ...(route.tailscaleUrl ? { tailscaleUrl: route.tailscaleUrl } : {}),
     ...(tsRecord?.kind === "funnel" || route.tailscaleFunnel ? { tailscaleFunnel: true } : {}),
     ...(tsRecord?.kind === "service" ? { tailscaleService: tsRecord.serviceName } : {}),
@@ -1641,6 +1662,9 @@ function listRoutes(store: RouteStore, proxyPort: number, tls: boolean, json: bo
     );
     if (upstream?.host) {
       console.log(`    ${colors.gray("Host:")} ${colors.white(upstream.host)}`);
+    }
+    if (classifyRoute(route) === "live-missing-dir" && route.cwd) {
+      console.log(`    ${colors.yellow(`Directory no longer exists: ${route.cwd}`)}`);
     }
     if (route.tailscaleUrl) {
       const tsRecord = tailscaleShareFromRoute(route);
@@ -1832,6 +1856,37 @@ function createRunReporter(options: { quiet: boolean }): RunReporter {
   };
 }
 
+/**
+ * Explain a route conflict for every command that can hit one, in the wording
+ * of the caller (plain run or compose) and with the stored route origin.
+ */
+function formatRouteConflict(
+  err: RouteConflictError,
+  mode: "default" | "compose" = "default"
+): string {
+  const compose = mode === "compose";
+  if (err.existingPid === 0) {
+    return compose
+      ? `${err.hostname} is a static alias. Remove it with "portless alias --remove" or rename the service with portless.name.`
+      : `"${err.hostname}" is a static alias. Use --force to replace it; re-add the alias with "portless alias" afterwards.`;
+  }
+  if (err.route.cwd) {
+    const origin = err.route.branch
+      ? `${err.route.cwd} (branch ${err.route.branch})`
+      : err.route.cwd;
+    if (err.state === "live-missing-dir") {
+      return compose
+        ? `${err.hostname} is already registered by a running process (PID ${err.existingPid}) from ${origin}, which no longer exists. It is probably left over from a removed worktree. Stop PID ${err.existingPid}, or rename the service with portless.name.`
+        : `"${err.hostname}" is already registered by a running process (PID ${err.existingPid}) from ${origin}, which no longer exists. It is probably left over from a removed worktree. Use --force to stop it and take over the route, or stop PID ${err.existingPid} yourself.`;
+    }
+    return compose
+      ? `${err.hostname} is already registered by another process (PID ${err.existingPid}) from ${origin}. Stop it, or rename the service with portless.name.`
+      : `"${err.hostname}" is already registered by a running process (PID ${err.existingPid}) from ${origin}. Use --force to override.`;
+  }
+  return compose
+    ? `${err.hostname} is already registered by another process (PID ${err.existingPid}). Stop it, or rename the service with portless.name.`
+    : `"${err.hostname}" is already registered by a running process (PID ${err.existingPid}). Use --force to override.`;
+}
 async function runApp(
   initialStore: RouteStore,
   proxyPort: number,
@@ -1846,7 +1901,8 @@ async function runApp(
   tls: boolean,
   tlds: string[],
   force: boolean,
-  desiredPort: number | undefined,
+  allocation: AppPortAllocation,
+  origin: RouteOrigin,
   lanMode: boolean,
   lanIp: string | null | undefined,
   reporter: RunReporter,
@@ -2032,20 +2088,33 @@ async function runApp(
     const registration = await store.register({
       hostnames,
       pid: process.pid,
-      port: desiredPort,
+      port: allocation.port,
+      strategy: allocation.strategy,
+      range: allocation.range,
       force,
+      ...origin,
     });
     port = registration.port;
     killedPids = registration.killedPids;
-    if (desiredPort) {
+    if (allocation.port !== undefined) {
       reporter.status(colors.green(`  Using port ${port} (fixed)`));
+    } else if (
+      allocation.strategy !== "random" ||
+      allocation.range[0] !== DEFAULT_APP_PORT_RANGE[0] ||
+      allocation.range[1] !== DEFAULT_APP_PORT_RANGE[1]
+    ) {
+      reporter.status(
+        colors.green(
+          `  Using port ${port} (${allocation.strategy} in ${allocation.range[0]}-${allocation.range[1]})`
+        )
+      );
     } else {
       reporter.status(colors.green(`  Using port ${port}`));
     }
     await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
   } catch (err) {
     if (err instanceof RouteConflictError) {
-      console.error(colors.red(`Error: ${err.message}`));
+      console.error(colors.red(`Error: ${formatRouteConflict(err)}`));
       process.exit(1);
     }
     throw err;
@@ -2099,6 +2168,11 @@ async function runApp(
   };
 
   const cleanupTailscaleAndRoutes = () => {
+    try {
+      store.updateRoute(hostname, { tunnelPending: null });
+    } catch {
+      void 0;
+    }
     try {
       if (tailscaleRecord) {
         const result = store.releaseOwnedTailscaleShare(
@@ -2185,6 +2259,14 @@ async function runApp(
     }
   }
 
+  if (tunnelRuns.length > 0) {
+    try {
+      store.updateRoute(hostname, { tunnelPending: true });
+    } catch {
+      void 0;
+    }
+  }
+
   for (const run of tunnelRuns) {
     try {
       run.proc = await run.request.start(port, {
@@ -2222,6 +2304,14 @@ async function runApp(
       for (const started of tunnelRuns) stopTunnelProcess(started.proc?.child);
       cleanupTailscaleAndRoutes();
       process.exit(1);
+    }
+  }
+
+  if (tunnelRuns.length > 0) {
+    try {
+      store.updateRoute(hostname, { tunnelPending: null });
+    } catch {
+      void 0;
     }
   }
 
@@ -2332,17 +2422,6 @@ function parseAppPort(value: string | undefined): number {
   return port;
 }
 
-function appPortFromEnv(): number | undefined {
-  const envVal = process.env.PORTLESS_APP_PORT;
-  if (!envVal) return undefined;
-  const port = parsePort(envVal);
-  if (port === null) {
-    console.error(colors.red(`Error: Invalid PORTLESS_APP_PORT="${envVal}". Must be 1-65535.`));
-    process.exit(1);
-  }
-  return port;
-}
-
 const LAN_FLAG_SPEC = { "--lan": "boolean", "--ip": "value" } as const;
 
 const SHARE_FLAG_SPEC = {
@@ -2428,6 +2507,7 @@ const PRUNE_FLAG_SPEC: Readonly<Record<string, FlagKind>> = { "--force": "boolea
 const LIST_FLAG_SPEC: Readonly<Record<string, FlagKind>> = { "--json": "boolean" };
 const GET_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
   ...WORKTREE_FLAG_SPEC,
+  "--running": "boolean",
   "--json": "boolean",
 };
 const ENV_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
@@ -2620,12 +2700,13 @@ ${colors.bold("Name inference (in order):")}
 
   In git worktrees the branch becomes a subdomain prefix (e.g.
   feature-auth.myapp.localhost); the default label is its last segment. Set
-  "worktree.prefix" to "branch" for the whole branch, or
-  "worktree.hostnameTemplate" with {worktree} and optional {name}. Without
-  a template, "worktree.flat" joins all labels or "worktree.base" inserts the
-  label before a matching suffix. --prefix and PORTLESS_PREFIX override
-  detection; an empty value disables it. Long labels are shortened with a hash.
-  Duplicate proxied hostnames fail before apps start.
+  "worktree.prefix" to "branch" for the whole branch or "directory" for the
+  worktree folder name. "worktree.hostnameTemplate" with {worktree} and
+  optional {name} sets the layout; without one, "worktree.flat" joins all
+  labels or "worktree.base" inserts the label before a matching suffix.
+  --prefix and PORTLESS_PREFIX override detection; an empty value disables it.
+  Long labels are shortened with a hash. Duplicate proxied hostnames fail
+  before apps start.
 
 ${colors.bold("Examples:")}
   portless run                        # Run dev script through proxy
@@ -2680,7 +2761,7 @@ function parseRunArgs(args: string[]): ParsedRunArgs {
 
   return {
     force,
-    appPort: appPort ?? appPortFromEnv(),
+    appPort,
     names,
     prefix,
     noWorktree,
@@ -2720,7 +2801,7 @@ function parseAppArgs(args: string[]): ParsedAppArgs {
 
   return {
     force,
-    appPort: appPort ?? appPortFromEnv(),
+    appPort,
     name,
     commandArgs,
   };
@@ -2816,6 +2897,8 @@ ${colors.bold("Environment variables:")}
   PORTLESS=0                    Run app commands directly without the proxy
   PORTLESS_PORT=<number>        Set the default proxy port
   PORTLESS_APP_PORT=<number>    Set a fixed port for the app
+  PORTLESS_APP_PORT_STRATEGY=<mode>  Pick app port: random, stable, or sequential
+  PORTLESS_APP_PORT_RANGE=<min-max>  Port range for app port strategy (default 4000-4999)
   PORTLESS_PORT_VAR=<name>      Set the app port environment variable name
   PORTLESS_HOST_VAR=<name>      Set the app host environment variable name
   PORTLESS_HTTPS=0              Disable HTTPS for the proxy
@@ -3467,6 +3550,10 @@ App ports in stale Tailscale Serve or Funnel records stay reserved after the
 server stops. Automatic assignment skips them; fixed-port registration refuses
 them even with --force. Prune stale shares before reusing their ports.
 
+A live route whose recorded directory no longer exists is reported and kept,
+never signaled: its process still runs, so stop that process yourself or take
+the route over with portless run --force.
+
 ${colors.bold("Usage:")}
   ${colors.cyan("portless prune")}
   ${colors.cyan("portless prune --force")}     Send SIGKILL instead of SIGTERM
@@ -3490,9 +3577,23 @@ async function handlePrune(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const stale = store.findStaleRoutes();
-  if (stale.length === 0) {
+  const { stale, missingDir } = store.inspectForPrune();
+  const printMissingDirRoutes = () => {
+    for (const route of missingDir) {
+      console.log(
+        `  ${route.hostname} :${route.port} - directory ${route.cwd} no longer exists, but PID ${route.pid} is still running; route kept. Stop that process, or take over the route with portless run --force`
+      );
+    }
+  };
+  if (stale.length === 0 && missingDir.length === 0) {
     console.log("No orphaned routes found.");
+    return;
+  }
+  if (stale.length === 0) {
+    printMissingDirRoutes();
+    console.log(
+      `\nNo stale routes. ${missingDir.length} running ${missingDir.length === 1 ? "route has" : "routes have"} a missing directory and ${missingDir.length === 1 ? "was" : "were"} kept.`
+    );
     return;
   }
 
@@ -3596,9 +3697,14 @@ async function handlePrune(args: string[]): Promise<void> {
   const procWord = killed === 1 ? "process" : "processes";
   const skippedSummary =
     skipped === 0 ? "" : `, skipped ${skipped} ${skipped === 1 ? "route" : "routes"}`;
+  if (missingDir.length > 0) printMissingDirRoutes();
+  const missingSummary =
+    missingDir.length === 0
+      ? ""
+      : `, ${missingDir.length} running ${missingDir.length === 1 ? "route" : "routes"} with a missing directory kept`;
   console.log(
     colors.green(
-      `\nPruned ${pruned} stale ${routeWord}, killed ${killed} orphaned ${procWord}${skippedSummary}.`
+      `\nPruned ${pruned} stale ${routeWord}, killed ${killed} orphaned ${procWord}${skippedSummary}${missingSummary}.`
     )
   );
 }
@@ -3618,7 +3724,7 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless list [--json]")}
 
 ${colors.bold("Options:")}
-  --json                 Print routes as JSON, including upstream settings when set
+  --json                 Print routes as JSON, including upstream settings, the route origin (cwd, worktreeRoot, branch), and a missing directory state when set
   --help, -h             Show this help
 `);
 }
@@ -3628,7 +3734,7 @@ function printGetHelp(): void {
 ${colors.bold("portless get")} - Print the URL for a service.
 
 ${colors.bold("Usage:")}
-  ${colors.cyan("portless get <name>")}
+  ${colors.cyan("portless get <name> [--running] [--no-worktree] [--json]")}
 
 Uses the worktree config in the current directory, including workspace defaults,
 not the named app's package. Run from the target package for its per-app options.
@@ -3638,27 +3744,17 @@ PORTLESS_PREFIX="" skips worktree naming.
   BACKEND_URL=$(portless get backend)
 
 ${colors.bold("Options:")}
+  --running              Require an active route; exit 1 with no stdout if none matches, or exit 3 if routes or config cannot be read. A live route whose recorded directory is gone still counts as active; check state in --json
   --no-worktree          Skip config loading and worktree naming
-  --json                 Print name, hostname, URL, and active route port as JSON
+  --json                 Print name, hostname, URL, and active route details as JSON
   --help, -h             Show this help
 
 ${colors.bold("Examples:")}
   portless get backend                  # -> https://backend.localhost
   portless get backend                  # in worktree -> https://auth.backend.localhost
   portless get backend --no-worktree    # -> https://backend.localhost (skip worktree)
+  portless get backend --running        # exit 1 if inactive, 3 if state or config cannot be read
 `);
-}
-
-/** Return the active route port for `hostname`, or `undefined` when unavailable. */
-function findActiveRoutePort(stateDir: string, hostname: string): number | undefined {
-  const store = new RouteStore(stateDir, { onWarning: () => {} });
-  if (store.untrustedReason()) return undefined;
-  try {
-    return store.loadRoutes().find((route) => route.hostname === hostname)?.port;
-  } catch (err) {
-    if (err instanceof RoutesFileError) return undefined;
-    throw err;
-  }
 }
 
 async function handleGet(args: string[]): Promise<void> {
@@ -3675,26 +3771,56 @@ async function handleGet(args: string[]): Promise<void> {
 
   const skipWorktree = parsed.has("--no-worktree");
   const json = parsed.has("--json");
-  const appConfig = skipWorktree ? null : loadAppConfig();
-  const worktree = resolveWorktreeNaming({
-    config: appConfig?.worktree,
-    override: skipWorktree ? null : undefined,
-  });
-  const { dir, port, tls, tlds } = await discoverState();
-  const appTlds = selectAppTlds(tlds, requestedTldsFromEnv());
-  const hostname = buildHostnames({ baseName: name, naming: worktree }, appTlds)[0]!;
-  const url = formatUrl(hostname, port, tls);
-  const activePort = json ? findActiveRoutePort(dir, hostname) : undefined;
+  const requireRunning = parsed.has("--running");
+  let hostname = "";
+  let url = "";
+  let activeRoute: RouteMapping | undefined;
+  try {
+    const appConfig = skipWorktree
+      ? null
+      : loadAppConfig(process.cwd(), { throwOnInvalid: requireRunning });
+    const worktree = resolveWorktreeNaming({
+      config: appConfig?.worktree,
+      override: skipWorktree ? null : undefined,
+    });
+    const { dir, port, tls, tlds } = await discoverState();
+    const appTlds = selectAppTlds(tlds, requestedTldsFromEnv());
+    hostname = buildHostnames({ baseName: name, naming: worktree }, appTlds)[0]!;
+    url = formatUrl(hostname, port, tls);
+    if (requireRunning) {
+      activeRoute = new RouteStore(dir).findActiveRoute(hostname);
+    } else if (json) {
+      try {
+        activeRoute = new RouteStore(dir, { onWarning: () => {} }).findActiveRoute(hostname);
+      } catch {
+        activeRoute = undefined;
+      }
+    }
+  } catch (err) {
+    if (requireRunning && !(err instanceof UsageError)) {
+      console.error(colors.red("Error:"), err instanceof Error ? err.message : String(err));
+      process.exit(3);
+    }
+    throw err;
+  }
+  if (requireRunning && !activeRoute) {
+    console.error(colors.red(`No active route for ${hostname}`));
+    process.exit(1);
+  }
+  const routeDetails = activeRoute
+    ? {
+        port: activeRoute.port,
+        ...(activeRoute.cwd ? { cwd: activeRoute.cwd } : {}),
+        ...(activeRoute.worktreeRoot ? { worktreeRoot: activeRoute.worktreeRoot } : {}),
+        ...(activeRoute.branch ? { branch: activeRoute.branch } : {}),
+        ...(classifyRoute(activeRoute) === "live-missing-dir"
+          ? { state: "live-missing-dir" as const }
+          : {}),
+      }
+    : {};
   // Print bare URL to stdout so it works in $(portless get <name>)
   process.stdout.write(
-    (json
-      ? JSON.stringify({
-          name,
-          hostname,
-          url,
-          ...(activePort !== undefined ? { port: activePort } : {}),
-        })
-      : url) + "\n"
+    (json ? JSON.stringify({ name, hostname, url, ...routeDetails }) : url) + "\n"
   );
 }
 
@@ -5295,31 +5421,47 @@ async function handleProxy(args: string[]): Promise<void> {
 type AppConfigWithSource = AppConfig & { source: LoadedConfig["source"] };
 
 /**
- * Load the app config for the current directory with workspace worktree defaults.
- * Return the source used for app settings.
+ * Load the app config for the current directory with workspace worktree and app
+ * port defaults, returning the source used for app settings. Invalid config exits
+ * with an error unless `throwOnInvalid` asks the caller to handle it.
  */
-function loadAppConfig(cwd: string = process.cwd()): AppConfigWithSource | null {
+function loadAppConfig(
+  cwd: string = process.cwd(),
+  options?: { throwOnInvalid?: boolean }
+): AppConfigWithSource | null {
   try {
     const loaded = loadConfig(cwd);
     const root = findWorkspaceRoot(cwd);
     const rootConfig = root && root !== cwd ? loadConfig(root) : null;
-    const rootWorktree = mergeWorktreeConfig(
-      rootConfig
-        ? resolveAppConfig(rootConfig.config, rootConfig.configDir, cwd).worktree
-        : undefined
-    );
+    const rootApp = rootConfig
+      ? resolveAppConfig(rootConfig.config, rootConfig.configDir, cwd)
+      : null;
+    const rootWorktree = mergeWorktreeConfig(rootApp?.worktree);
+    const rootStrategy = rootApp?.appPortStrategy;
+    const rootRange = rootApp?.appPortRange;
     if (!loaded) {
-      return rootConfig && rootWorktree
-        ? { worktree: rootWorktree, source: rootConfig.source }
-        : null;
+      if (!rootConfig) return null;
+      const inherited: AppConfig = {
+        ...(rootWorktree ? { worktree: rootWorktree } : {}),
+        ...(rootStrategy === undefined ? {} : { appPortStrategy: rootStrategy }),
+        ...(rootRange === undefined ? {} : { appPortRange: rootRange }),
+      };
+      return Object.keys(inherited).length > 0 ? { ...inherited, source: rootConfig.source } : null;
     }
     const local = resolveAppConfig(loaded.config, loaded.configDir, cwd);
-    const worktree = mergeWorktreeConfig(rootWorktree, local.worktree);
-    return worktree
-      ? { ...local, worktree, source: loaded.source }
-      : { ...local, source: loaded.source };
+    const merged: AppConfig = { ...local };
+    const mergedWorktree = mergeWorktreeConfig(rootWorktree, local.worktree);
+    if (mergedWorktree) merged.worktree = mergedWorktree;
+    if (local.appPort === undefined && local.appPortStrategy === undefined && rootStrategy) {
+      merged.appPortStrategy = rootStrategy;
+    }
+    if (local.appPortRange === undefined && rootRange !== undefined) {
+      merged.appPortRange = rootRange;
+    }
+    return { ...merged, source: loaded.source };
   } catch (err) {
     if (err instanceof ConfigValidationError) {
+      if (options?.throwOnInvalid) throw err;
       console.error(colors.red(`Error: ${err.message}`));
       process.exit(1);
     }
@@ -5462,11 +5604,15 @@ async function handleDefaultSingle(
     nameSource = inferred.source;
   }
 
+  const identity = resolveWorktreeIdentity(cwd, appConfig?.worktree);
   const worktree = resolveWorktreeNaming({
     cwd,
     config: appConfig?.worktree,
     override: worktreeOverride,
+    identity,
   });
+  const origin = routeOriginFromIdentity(cwd, identity);
+  const allocation = resolveAppAllocation(appConfig, process.env);
 
   const { dir, port, tls, tlds, lanMode, lanIp } = await discoverState();
   const store = new RouteStore(dir);
@@ -5479,7 +5625,8 @@ async function handleDefaultSingle(
     tls,
     tlds,
     false,
-    appPortFromEnv() ?? appConfig?.appPort,
+    allocation,
+    origin,
     lanMode,
     lanIp,
     reporter,
@@ -5497,7 +5644,8 @@ interface MultiAppEntry extends WorktreeHostnameInput {
   /** Human-readable package label for display (e.g. "web") */
   label: string;
   commandArgs: string[];
-  appPort?: number;
+  allocation: AppPortAllocation;
+  origin: RouteOrigin;
   proxied: boolean;
   usesPortless: boolean;
   envVarNaming: EnvVarNaming;
@@ -5555,7 +5703,8 @@ async function spawnProxiedApp(
   lanMode: boolean,
   peers: readonly PeerApp[],
   warnPeers: boolean,
-  exitCodes: Map<MultiAppEntry, number | null>
+  exitCodes: Map<MultiAppEntry, number | null>,
+  isStopping: () => boolean
 ): Promise<{
   child: ReturnType<typeof spawn>;
   displayUrl: string;
@@ -5583,7 +5732,16 @@ async function spawnProxiedApp(
 
     hostnames = buildHostnames(app, tlds);
     store.recoverCorruptRoutesFile();
-    appPort = (await store.register({ hostnames, pid: process.pid, port: app.appPort })).port;
+    appPort = (
+      await store.register({
+        hostnames,
+        pid: process.pid,
+        port: app.allocation.port,
+        strategy: app.allocation.strategy,
+        range: app.allocation.range,
+        ...app.origin,
+      })
+    ).port;
     const urls = formatUrls(hostnames, proxyPort, tls);
     const url = urls[0]!;
     displayUrl = url;
@@ -5665,7 +5823,8 @@ async function spawnProxiedApp(
         } else if (signal) {
           console.error(colors.yellow(`[${name}] killed by ${signal}`));
         }
-        if (!store || hostnames.length === 0 || appPort === undefined || signal) return;
+        if (!store || hostnames.length === 0 || appPort === undefined || signal || isStopping())
+          return;
         return transferRoutesToDaemon(
           store,
           hostnames,
@@ -5770,6 +5929,17 @@ function resolveTurboRootStarter(
   };
 }
 
+/** True when a directory between `pkgDir` and `wsRoot` holds its own `.git` entry. */
+function hasNestedGitBoundary(pkgDir: string, wsRoot: string): boolean {
+  const root = path.resolve(wsRoot);
+  let dir = path.resolve(pkgDir);
+  while (dir !== root && dir !== path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, ".git"))) return true;
+    dir = path.dirname(dir);
+  }
+  return false;
+}
+
 async function handleDefaultMulti(
   wsRoot: string,
   globalScript: string | undefined,
@@ -5829,7 +5999,8 @@ async function handleDefaultMulti(
   }
 
   const apps: MultiAppEntry[] = [];
-  const envAppPort = appPortFromEnv();
+  const envAllocation = resolveAppAllocation(null, process.env);
+  const identities = new Map<string, WorktreeIdentity | null>();
 
   for (const pkg of packages) {
     const rel = path.relative(wsRoot, pkg.dir).replace(/\\/g, "/");
@@ -5884,11 +6055,22 @@ async function handleDefaultMulti(
       label = pkg.scope ? `@${pkg.scope}/${pkg.name}` : (pkg.name ?? rel);
     }
 
+    const identityKey = appOverride.worktree?.prefix ?? "last-segment";
+    let identity = identities.get(identityKey);
+    if (identity === undefined) {
+      identity = resolveWorktreeIdentity(wsRoot, appOverride.worktree);
+      identities.set(identityKey, identity);
+    }
     const worktree = resolveWorktreeNaming({
       cwd: wsRoot,
       config: appOverride.worktree,
       override: worktreeOverride,
+      identity,
     });
+    const originIdentity = hasNestedGitBoundary(pkg.dir, wsRoot)
+      ? resolveWorktreeIdentity(pkg.dir, appOverride.worktree)
+      : identity;
+    const origin = routeOriginFromIdentity(pkg.dir, originIdentity);
     const envVarNaming = resolveNamingOrThrow(envVarOverrides, {
       portVar: appOverride.portVar,
       hostVar: appOverride.hostVar,
@@ -5899,7 +6081,8 @@ async function handleDefaultMulti(
       naming: worktree,
       label,
       commandArgs,
-      appPort: envAppPort ?? appOverride.appPort,
+      allocation: resolveAppAllocation(appOverride, process.env),
+      origin,
       proxied,
       usesPortless: scriptUsesPortless(effectiveScript, pkg.dir),
       envVarNaming,
@@ -5915,7 +6098,7 @@ async function handleDefaultMulti(
   const proxiedApps = apps.filter((a) => a.proxied);
   const taskApps = apps.filter((a) => !a.proxied);
 
-  if (envAppPort !== undefined && proxiedApps.length > 1) {
+  if (envAllocation.port !== undefined && proxiedApps.length > 1) {
     throw new UsageError(
       `PORTLESS_APP_PORT sets one port, but this run starts ${proxiedApps.length} apps.`,
       [
@@ -6003,6 +6186,74 @@ async function handleDefaultMulti(
   }
 }
 
+const STOP_GRACE_MS = 1_000;
+const CHILD_STOP_POLL_MS = 50;
+
+/** Remove the routes a multi-app run registered before it failed to start every app. */
+function removeRegisteredRoutes(
+  entries: readonly { store: RouteStore; hostnames: string[] }[]
+): void {
+  for (const { store, hostnames } of entries) {
+    try {
+      store.remove(hostnames, process.pid);
+    } catch {
+      continue;
+    }
+  }
+}
+
+/** Whether a child or anything left behind in its process group is still running. */
+function hasLiveChildTree(child: ReturnType<typeof spawn>): boolean {
+  if (child.exitCode === null && child.signalCode === null) return true;
+  if (isWindows || child.pid === undefined || child.pid <= 1) return false;
+  const members = listProcessGroupMembers(child.pid);
+  if (members !== null) return members.length > 0;
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Stop spawned app children, escalating to SIGKILL while a process group still runs. */
+async function stopSpawnedChildren(
+  children: readonly ReturnType<typeof spawn>[],
+  settlements: readonly Promise<void>[]
+): Promise<void> {
+  for (const child of children) {
+    killTree(child, "SIGTERM");
+  }
+  if (await waitForChildTreesToStop(children, settlements, STOP_GRACE_MS)) return;
+  for (const child of children) {
+    if (hasLiveChildTree(child)) {
+      killTree(child, "SIGKILL");
+    }
+  }
+  await waitForChildTreesToStop(children, settlements, STOP_GRACE_MS);
+}
+
+/**
+ * Resolve true once every child settled and no process group it led keeps a live
+ * member, so a wrapper that exits on SIGTERM cannot hide a running grandchild.
+ */
+async function waitForChildTreesToStop(
+  children: readonly ReturnType<typeof spawn>[],
+  settlements: readonly Promise<void>[],
+  timeoutMs: number
+): Promise<boolean> {
+  let settled = false;
+  void Promise.allSettled(settlements).then(() => {
+    settled = true;
+  });
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const stopped = settled && !children.some(hasLiveChildTree);
+    if (stopped || Date.now() >= deadline) return stopped;
+    await new Promise((resolve) => setTimeout(resolve, CHILD_STOP_POLL_MS));
+  }
+}
+
 async function runWithTurbo(
   wsRoot: string,
   stateDir: string,
@@ -6027,49 +6278,63 @@ async function runWithTurbo(
   const routes: { hostnames: string[] }[] = [];
   const appUrls: { label: string; url: string }[] = [];
 
-  for (const app of proxiedApps) {
-    if (app.usesPortless) {
-      appUrls.push({ label: app.label, url: "(managed by portless)" });
-      const entry = childEnv({ lan: lanMode }, { peers, caPath }).env;
-      if (Object.keys(entry).length > 0) manifest[app.pkg.dir] = entry;
-      continue;
-    }
-
-    const hostnames = buildHostnames(app, tlds);
-    store.recoverCorruptRoutesFile();
-    const appPort = (await store.register({ hostnames, pid: process.pid, port: app.appPort })).port;
-    const urls = formatUrls(hostnames, proxyPort, tls);
-    const url = urls[0]!;
-    appUrls.push({ label: app.label, url });
-
-    await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
-    routes.push({ hostnames });
-
-    const hostBind = bindHostFor({
-      framework: resolveFrameworkBasename(app.commandArgs, app.pkg.dir),
-      runtime: resolveCommandRuntime(app.commandArgs, app.pkg.dir),
-      lanMode: lanMode || isLanEnvEnabled(),
-    });
-    manifest[app.pkg.dir] = childEnv(
-      { port: appPort, host: hostBind, url, tlds, lan: lanMode },
-      {
-        peers,
-        naming: app.envVarNaming,
-        caPath,
-        onWarning:
-          app === peerWarner
-            ? (msg: string) => console.warn(colors.yellow(`[${app.label}] ${msg}`))
-            : undefined,
+  try {
+    for (const app of proxiedApps) {
+      if (app.usesPortless) {
+        appUrls.push({ label: app.label, url: "(managed by portless)" });
+        const entry = childEnv({ lan: lanMode }, { peers, caPath }).env;
+        if (Object.keys(entry).length > 0) manifest[app.pkg.dir] = entry;
+        continue;
       }
-    ).env;
-    if (hostBind === undefined) {
-      Object.defineProperty(manifest[app.pkg.dir], app.envVarNaming.hostVar, {
-        value: null,
-        enumerable: true,
-        writable: true,
-        configurable: true,
+
+      const hostnames = buildHostnames(app, tlds);
+      store.recoverCorruptRoutesFile();
+      const appPort = (
+        await store.register({
+          hostnames,
+          pid: process.pid,
+          port: app.allocation.port,
+          strategy: app.allocation.strategy,
+          range: app.allocation.range,
+          ...app.origin,
+        })
+      ).port;
+      routes.push({ hostnames });
+      const urls = formatUrls(hostnames, proxyPort, tls);
+      const url = urls[0]!;
+      appUrls.push({ label: app.label, url });
+
+      await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
+
+      const hostBind = bindHostFor({
+        framework: resolveFrameworkBasename(app.commandArgs, app.pkg.dir),
+        runtime: resolveCommandRuntime(app.commandArgs, app.pkg.dir),
+        lanMode: lanMode || isLanEnvEnabled(),
       });
+      manifest[app.pkg.dir] = childEnv(
+        { port: appPort, host: hostBind, url, tlds, lan: lanMode },
+        {
+          peers,
+          naming: app.envVarNaming,
+          caPath,
+          onWarning:
+            app === peerWarner
+              ? (msg: string) => console.warn(colors.yellow(`[${app.label}] ${msg}`))
+              : undefined,
+        }
+      ).env;
+      if (hostBind === undefined) {
+        Object.defineProperty(manifest[app.pkg.dir], app.envVarNaming.hostVar, {
+          value: null,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
     }
+  } catch (err) {
+    removeRegisteredRoutes(routes.map((entry) => ({ store, ...entry })));
+    throw err;
   }
 
   const sharedEnv = childEnv({ lan: lanMode }, { peers, caPath }).env;
@@ -6186,23 +6451,32 @@ async function runWithDirectSpawn(
   const settlements: Promise<void>[] = [];
   const peers = collectPeerApps(proxiedApps, tlds, proxyPort, tls);
   const peerWarner = proxiedApps.find((app) => !app.usesPortless);
+  let stopping = false;
 
-  for (const app of proxiedApps) {
-    const { child, displayUrl, route, settled } = await spawnProxiedApp(
-      app,
-      stateDir,
-      proxyPort,
-      tls,
-      tlds,
-      lanMode,
-      peers,
-      app === peerWarner,
-      exitCodes
-    );
-    children.push(child);
-    settlements.push(settled);
-    if (route) routeEntries.push(route);
-    appUrls.push({ label: app.label, url: displayUrl });
+  try {
+    for (const app of proxiedApps) {
+      const { child, displayUrl, route, settled } = await spawnProxiedApp(
+        app,
+        stateDir,
+        proxyPort,
+        tls,
+        tlds,
+        lanMode,
+        peers,
+        app === peerWarner,
+        exitCodes,
+        () => stopping
+      );
+      children.push(child);
+      settlements.push(settled);
+      if (route) routeEntries.push(route);
+      appUrls.push({ label: app.label, url: displayUrl });
+    }
+  } catch (err) {
+    stopping = true;
+    await stopSpawnedChildren(children, settlements);
+    removeRegisteredRoutes(routeEntries);
+    throw err;
   }
 
   const taskLabels: string[] = [];
@@ -6229,13 +6503,14 @@ async function runWithDirectSpawn(
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
+    stopping = true;
 
     for (const child of children) {
       killTree(child, "SIGTERM");
     }
     setTimeout(() => {
       for (const child of children) {
-        if (child.exitCode === null && !child.killed) {
+        if (hasLiveChildTree(child)) {
           killTree(child, "SIGKILL");
         }
       }
@@ -6314,12 +6589,22 @@ async function handleRunMode(
     nameSource = inferred.source;
   }
 
-  if (!parsed.appPort && appConfig?.appPort) {
-    parsed.appPort = appConfig.appPort;
-  }
-
   const override = parsed.noWorktree || worktreeOverride === null ? null : parsed.prefix;
-  const worktree = resolveWorktreeNaming({ config: appConfig?.worktree, override });
+  const cwd = process.cwd();
+  const identity = resolveWorktreeIdentity(cwd, appConfig?.worktree);
+  const worktree = resolveWorktreeNaming({
+    cwd,
+    config: appConfig?.worktree,
+    override,
+    identity,
+  });
+  const origin = routeOriginFromIdentity(cwd, identity);
+  const baseAllocation = resolveAppAllocation(
+    appConfig,
+    parsed.appPort !== undefined ? { ...process.env, PORTLESS_APP_PORT: undefined } : process.env
+  );
+  const allocation: AppPortAllocation =
+    parsed.appPort !== undefined ? { ...baseAllocation, port: parsed.appPort } : baseAllocation;
 
   const { dir, port, tls, tlds, lanMode, lanIp } = await discoverState();
   const store = new RouteStore(dir);
@@ -6332,7 +6617,8 @@ async function handleRunMode(
     tls,
     tlds,
     parsed.force,
-    parsed.appPort,
+    allocation,
+    origin,
     lanMode,
     lanIp,
     reporter,
@@ -6372,12 +6658,19 @@ async function handleNamedMode(
   }
 
   const appConfig = loadAppConfig();
-  if (!parsed.appPort && appConfig?.appPort) {
-    parsed.appPort = appConfig.appPort;
-  }
 
   const nameInput = { baseName: parsed.name, naming: null };
   buildHostnames(nameInput, [DEFAULT_TLD]);
+
+  const cwd = process.cwd();
+  const identity = resolveWorktreeIdentity(cwd);
+  const origin = routeOriginFromIdentity(cwd, identity);
+  const baseAllocation = resolveAppAllocation(
+    appConfig,
+    parsed.appPort !== undefined ? { ...process.env, PORTLESS_APP_PORT: undefined } : process.env
+  );
+  const allocation: AppPortAllocation =
+    parsed.appPort !== undefined ? { ...baseAllocation, port: parsed.appPort } : baseAllocation;
 
   const { dir, port, tls, tlds, lanMode, lanIp } = await discoverState();
   const store = new RouteStore(dir);
@@ -6390,7 +6683,8 @@ async function handleNamedMode(
     tls,
     tlds,
     parsed.force,
-    parsed.appPort,
+    allocation,
+    origin,
     lanMode,
     lanIp,
     reporter,
@@ -6670,6 +6964,10 @@ async function handleCompose(args: string[]): Promise<void> {
     }
     await composeUp(JSON.parse(config.stdout) as ComposeModel, globals, rest);
   } catch (err) {
+    if (err instanceof RouteConflictError) {
+      console.error(colors.red(`Error: ${formatRouteConflict(err, "compose")}`));
+      process.exit(1);
+    }
     console.error(colors.red(`Error: ${(err as Error).message}`));
     process.exit(1);
   }
@@ -6842,11 +7140,7 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
           } catch (err) {
             if (!(err instanceof RouteConflictError)) throw err;
             if (!conflicts.has(primary)) {
-              console.error(
-                colors.red(
-                  `Error: ${primary} is already registered by another process (PID ${err.existingPid}). Stop it, or rename the service with portless.name.`
-                )
-              );
+              console.error(colors.red(`Error: ${formatRouteConflict(err, "compose")}`));
             }
             conflicts.add(primary);
             continue;
@@ -7262,6 +7556,10 @@ main().catch((err: unknown) => {
     console.error(colors.red(`Error: ${err.message}`));
     for (const hint of err.hints) console.error(colors.blue(hint));
     process.exit(2);
+  }
+  if (err instanceof RouteConflictError) {
+    console.error(colors.red(`Error: ${formatRouteConflict(err)}`));
+    process.exit(1);
   }
   const message = err instanceof Error ? err.message : String(err);
   console.error(colors.red("Error:"), message);
