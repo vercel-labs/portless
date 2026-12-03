@@ -7413,7 +7413,7 @@ describe("CLI", { timeout: 15_000 }, () => {
               "--localtunnel",
               process.execPath,
               "-e",
-              `require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ netbirdUrl: process.env.PORTLESS_NETBIRD_URL, localtunnelUrl: process.env.PORTLESS_LOCALTUNNEL_URL, netbirdFlag: process.env.PORTLESS_NETBIRD, localtunnelFlag: process.env.PORTLESS_LOCALTUNNEL, viteAllowedHosts: process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS }));setInterval(() => {}, 1000);`,
+              `require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ netbirdUrl: process.env.PORTLESS_NETBIRD_URL, localtunnelUrl: process.env.PORTLESS_LOCALTUNNEL_URL, netbirdFlag: process.env.PORTLESS_NETBIRD, localtunnelFlag: process.env.PORTLESS_LOCALTUNNEL, viteAllowedHosts: process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS }));require("node:http").createServer((req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ host: req.headers.host, forwardedHost: req.headers["x-forwarded-host"] })); }).listen(Number(process.env.PORT), "127.0.0.1");setInterval(() => {}, 1000);`,
             ],
             {
               cwd: tmpDir,
@@ -7451,15 +7451,54 @@ describe("CLI", { timeout: 15_000 }, () => {
           expect(captured.localtunnelUrl, output).toBe("https://stub-lt.loca.lt");
           expect(captured.netbirdFlag).toBeUndefined();
           expect(captured.localtunnelFlag).toBeUndefined();
-          expect(captured.viteAllowedHosts, output).toBe(
-            "stub-netbird.netbird.cloud,stub-lt.loca.lt"
-          );
+          expect(captured.viteAllowedHosts, output).toBe(".localhost");
 
           const ltEnv: { host?: string; args: string[] } = JSON.parse(
             fs.readFileSync(ltEnvPath, "utf-8")
           );
           expect(ltEnv.host, output).toBeUndefined();
           expect(ltEnv.args).toEqual(["--port", expect.any(String)]);
+
+          const bridgePort = Number(ltEnv.args[1]);
+          expect(Number.isInteger(bridgePort), output).toBe(true);
+          const fetchThroughBridge = () =>
+            new Promise<{ host?: string; forwardedHost?: string }>((resolve, reject) => {
+              const req = http.request(
+                {
+                  hostname: "127.0.0.1",
+                  port: bridgePort,
+                  path: "/",
+                  headers: { host: "stub-lt.loca.lt" },
+                },
+                (res) => {
+                  let body = "";
+                  res.setEncoding("utf-8");
+                  res.on("data", (chunk: string) => (body += chunk));
+                  res.on("end", () => {
+                    try {
+                      resolve(JSON.parse(body));
+                    } catch {
+                      reject(new Error(`Bridge returned ${res.statusCode}: ${body}`));
+                    }
+                  });
+                }
+              );
+              req.on("error", reject);
+              req.end();
+            });
+          let forwarded: { host?: string; forwardedHost?: string } | undefined;
+          for (let i = 0; i < 40; i++) {
+            try {
+              forwarded = await fetchThroughBridge();
+              break;
+            } catch {
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+          }
+          expect(forwarded, output).toEqual({
+            host: "myapp.localhost",
+            forwardedHost: "stub-lt.loca.lt",
+          });
 
           let route: { tunnels?: Record<string, { url?: string; pid?: number }> } | undefined;
           for (let i = 0; i < 40; i++) {

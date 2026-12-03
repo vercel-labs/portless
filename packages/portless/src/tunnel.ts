@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import * as http from "node:http";
 import * as path from "node:path";
 import {
   deleteEnvVar,
@@ -7,6 +8,7 @@ import {
   killWindowsTree,
   resolveWindowsSpawn,
 } from "./cli-utils.js";
+import { createLoopbackConnection } from "./utils.js";
 
 const START_TIMEOUT_MS = 30_000;
 const COMMAND_TIMEOUT_MS = 10_000;
@@ -95,7 +97,7 @@ export interface ProcessTunnelSpec {
   readonly help: string;
   readonly runHelp?: string;
   readonly extraFlags?: readonly ProcessTunnelExtraFlag[];
-  readonly preservesHostHeader?: boolean;
+  readonly rewriteHostViaBridge?: boolean;
   readonly versionArgs: readonly string[];
   readonly validateReady?: (result: TunnelCommandResult) => void;
   readonly prepare?: (options: TunnelStartOptions) => void;
@@ -210,6 +212,275 @@ export function ensureTunnelAvailable(
   spec.validateReady?.(result);
 }
 
+/** A loopback listener that forwards to the app with a rewritten Host header. */
+export interface HostRewriteBridge {
+  readonly port: number;
+  close(): void;
+}
+
+const BRIDGE_HOP_BY_HOP_HEADERS = [
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "upgrade",
+] as const;
+
+const BRIDGE_PROTECTED_HEADERS: ReadonlySet<string> = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-port",
+  "x-forwarded-proto",
+]);
+
+function stripBridgeHopByHop(headers: http.OutgoingHttpHeaders): void {
+  const connection = headers.connection;
+  const listed: string[] = [];
+  if (Array.isArray(connection)) {
+    listed.push(...connection);
+  } else if (typeof connection === "string") {
+    listed.push(...connection.split(","));
+  }
+  for (const name of BRIDGE_HOP_BY_HOP_HEADERS) delete headers[name];
+  for (const entry of listed) {
+    const name = entry.trim().toLowerCase();
+    if (!name || BRIDGE_PROTECTED_HEADERS.has(name)) continue;
+    delete headers[name];
+  }
+}
+
+function buildBridgeHeaders(
+  req: http.IncomingMessage,
+  hostHeader: string,
+  isUpgrade: boolean
+): http.OutgoingHttpHeaders {
+  const headers: http.OutgoingHttpHeaders = { ...req.headers };
+  for (const key of Object.keys(headers)) {
+    if (key.startsWith(":")) delete headers[key];
+  }
+  if (isUpgrade) {
+    delete headers.trailer;
+  } else {
+    stripBridgeHopByHop(headers);
+  }
+  const incomingHost = typeof req.headers.host === "string" ? req.headers.host : "";
+  headers.host = hostHeader;
+  const forwardedHost = headers["x-forwarded-host"];
+  if (!(typeof forwardedHost === "string" && forwardedHost.length > 0) && incomingHost) {
+    headers["x-forwarded-host"] = incomingHost;
+  }
+  const forwardedProto = headers["x-forwarded-proto"];
+  if (!(typeof forwardedProto === "string" && forwardedProto.length > 0)) {
+    headers["x-forwarded-proto"] = "https";
+  }
+  const forwardedFor = headers["x-forwarded-for"];
+  const remoteAddress = req.socket.remoteAddress || "127.0.0.1";
+  headers["x-forwarded-for"] =
+    typeof forwardedFor === "string" && forwardedFor.length > 0
+      ? `${forwardedFor}, ${remoteAddress}`
+      : remoteAddress;
+  return headers;
+}
+
+/**
+ * Start a loopback HTTP bridge that rewrites the Host header before forwarding to `targetPort`.
+ * WebSocket upgrades pass through so dev-server HMR keeps working behind the tunnel.
+ */
+export async function startHostRewriteBridge(
+  targetPort: number,
+  hostHeader: string
+): Promise<HostRewriteBridge> {
+  const server = http.createServer();
+  const agent = new http.Agent({ keepAlive: true });
+
+  server.on("request", (req, res) => {
+    let cancelDial: (() => void) | undefined;
+    let finished = false;
+    const proxyReq = http.request({
+      agent,
+      hostname: "127.0.0.1",
+      port: targetPort,
+      createConnection: (_options, callback) => {
+        cancelDial = createLoopbackConnection(targetPort, (error, socket) => {
+          callback(error, socket!);
+        });
+        return undefined;
+      },
+      method: req.method,
+      path: req.url,
+      headers: buildBridgeHeaders(req, hostHeader, false),
+    });
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      cancelDial?.();
+      cancelDial = undefined;
+      res.removeListener("close", finish);
+      req.removeListener("error", finish);
+      req.unpipe();
+      req.resume();
+      if (!proxyReq.destroyed) proxyReq.destroy();
+    };
+
+    proxyReq.on("response", (proxyRes) => {
+      const resHeaders: http.OutgoingHttpHeaders = { ...proxyRes.headers };
+      stripBridgeHopByHop(resHeaders);
+      res.writeHead(proxyRes.statusCode || 502, resHeaders);
+      proxyRes.on("end", () => {
+        if (!req.complete) finish();
+      });
+      proxyRes.on("error", (err) => {
+        if (!res.headersSent) {
+          res.writeHead(502, { "Content-Type": "text/plain" });
+          res.end();
+        } else {
+          res.destroy(err);
+        }
+      });
+      proxyRes.pipe(res);
+    });
+
+    proxyReq.on("error", () => {
+      if (finished || res.destroyed) {
+        finish();
+        return;
+      }
+      finish();
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+        res.end("Bad Gateway\n");
+      } else if (!res.writableFinished && !res.destroyed) {
+        res.destroy();
+      }
+    });
+
+    res.on("close", finish);
+    req.on("error", finish);
+    req.pipe(proxyReq);
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    let cancelDial: (() => void) | undefined;
+    const proxyReq = http.request({
+      agent: false,
+      hostname: "127.0.0.1",
+      port: targetPort,
+      createConnection: (_options, callback) => {
+        cancelDial = createLoopbackConnection(targetPort, (error, socket) => {
+          callback(error, socket!);
+        });
+        return undefined;
+      },
+      method: req.method,
+      path: req.url,
+      headers: buildBridgeHeaders(req, hostHeader, true),
+    });
+
+    const abortUpstream = () => {
+      cancelDial?.();
+      proxyReq.destroy();
+    };
+    socket.once("close", abortUpstream);
+    socket.on("error", abortUpstream);
+
+    let handshakeRelayed = false;
+
+    proxyReq.on("upgrade", (proxyRes, proxySocket, proxyHead) => {
+      handshakeRelayed = true;
+      let response = "HTTP/1.1 101 Switching Protocols\r\n";
+      for (let i = 0; i < proxyRes.rawHeaders.length; i += 2) {
+        response += `${proxyRes.rawHeaders[i]}: ${proxyRes.rawHeaders[i + 1]}\r\n`;
+      }
+      response += "\r\n";
+      socket.write(response);
+      if (proxyHead.length > 0) socket.write(proxyHead);
+      if (head.length > 0) proxySocket.write(head);
+      proxySocket.pipe(socket);
+      socket.pipe(proxySocket);
+      const cleanup = () => {
+        proxySocket.destroy();
+        socket.destroy();
+      };
+      proxySocket.on("error", cleanup);
+      socket.on("error", cleanup);
+      proxySocket.on("close", cleanup);
+      socket.on("close", cleanup);
+      proxySocket.on("end", cleanup);
+      socket.on("end", cleanup);
+    });
+
+    proxyReq.on("response", (proxyRes) => {
+      handshakeRelayed = true;
+      if (socket.destroyed) return;
+      let response = `HTTP/1.1 ${proxyRes.statusCode ?? 502} ${proxyRes.statusMessage ?? ""}\r\n`;
+      for (let i = 0; i < proxyRes.rawHeaders.length; i += 2) {
+        response += `${proxyRes.rawHeaders[i]}: ${proxyRes.rawHeaders[i + 1]}\r\n`;
+      }
+      response += "\r\n";
+      socket.write(response);
+      proxyRes.pipe(socket);
+      proxyRes.on("end", () => socket.destroy());
+      proxyRes.on("error", () => socket.destroy());
+    });
+
+    proxyReq.on("error", () => {
+      if (socket.destroyed) return;
+      if (!handshakeRelayed && socket.writable) {
+        socket.end(
+          "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBad Gateway\n"
+        );
+      } else {
+        socket.destroy();
+      }
+    });
+
+    proxyReq.end();
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.removeListener("listening", onListening);
+      agent.destroy();
+      server.close();
+      reject(err);
+    };
+    const onListening = () => {
+      server.removeListener("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(0, "127.0.0.1");
+  });
+
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    agent.destroy();
+    server.close();
+    throw new Error("Failed to start the host rewrite bridge.");
+  }
+  let closed = false;
+  return {
+    port: address.port,
+    close: () => {
+      if (closed) return;
+      closed = true;
+      agent.destroy();
+      server.close();
+      server.closeAllConnections();
+    },
+  };
+}
+
+const tunnelBridges = new WeakMap<TunnelChildProcess, () => void>();
+
 export async function startTunnel(
   spec: ProcessTunnelSpec,
   localPort: number,
@@ -219,15 +490,25 @@ export async function startTunnel(
     options.spawner ?? ((args, extraEnv) => defaultSpawner(spec.binary, args, extraEnv));
   const timeoutMs = options.timeoutMs ?? START_TIMEOUT_MS;
   spec.prepare?.(options);
-  const args = spec.buildArgs(localPort, options);
+  let bridge: HostRewriteBridge | undefined;
+  let effectivePort = localPort;
+  if (spec.rewriteHostViaBridge && options.hostHeader) {
+    bridge = await startHostRewriteBridge(localPort, options.hostHeader);
+    effectivePort = bridge.port;
+  }
+  const args = spec.buildArgs(effectivePort, options);
   const env = spec.buildEnv?.(options);
 
   let child: TunnelChildProcess;
   try {
     child = spawner(args, env);
   } catch (err: unknown) {
+    bridge?.close();
     const error = err instanceof Error ? err : new Error(String(err));
     throw formatSpawnError(spec, error);
+  }
+  if (bridge) {
+    tunnelBridges.set(child, () => bridge?.close());
   }
 
   return new Promise((resolve, reject) => {
@@ -287,6 +568,7 @@ export async function startTunnel(
     };
 
     const timer = setTimeout(() => {
+      bridge?.close();
       settle(() => reject(new Error(spec.timeout)));
       stopTunnelProcess(child);
     }, timeoutMs);
@@ -298,14 +580,19 @@ export async function startTunnel(
     child.stderr?.on("data", (chunk: Buffer | string) => consume(stderrStream, chunk));
     child.stderr?.on("end", () => flushPending(stderrStream));
     child.on("error", (err) => {
+      bridge?.close();
       settle(() => reject(formatSpawnError(spec, err)));
     });
     child.on("exit", (code, signal) => {
       if (settled) {
-        if (started) options.onExit?.(code, signal);
+        if (started) {
+          bridge?.close();
+          options.onExit?.(code, signal);
+        }
         return;
       }
       settle(() => {
+        bridge?.close();
         const suffix = signal ? ` (signal ${signal})` : code !== null ? ` (exit ${code})` : "";
         const error = spec.formatOutputError(output);
         reject(new Error(`${error.message}${suffix}`));
@@ -316,6 +603,8 @@ export async function startTunnel(
 
 export function stopTunnelProcess(child: TunnelChildProcess | undefined): void {
   if (!child) return;
+  tunnelBridges.get(child)?.();
+  tunnelBridges.delete(child);
   try {
     child.kill("SIGTERM");
   } catch {
@@ -597,7 +886,7 @@ const netbird = defineProcessTunnel({
   install: "https://netbird.io/download",
   help: "Share the app via NetBird",
   extraFlags: [netbirdPasswordFlag, netbirdPinFlag, netbirdGroupsFlag],
-  preservesHostHeader: true,
+  rewriteHostViaBridge: true,
   versionArgs: ["status", "--json"],
   validateReady: (result) => {
     let status: string | undefined;
@@ -665,7 +954,7 @@ const localtunnel = defineProcessTunnel({
   install: "npm install -g localtunnel",
   help: "Share the app publicly via localtunnel",
   runHelp: "Share the app publicly via localtunnel (requires lt)",
-  preservesHostHeader: true,
+  rewriteHostViaBridge: true,
   versionArgs: ["--version"],
   buildArgs: (localPort) => ["--port", String(localPort)],
   buildEnv: () => Object.fromEntries(LOCALTUNNEL_BLOCKED_ENV_VARS.map((key) => [key, undefined])),

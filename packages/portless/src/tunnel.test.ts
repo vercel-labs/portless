@@ -1,8 +1,10 @@
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, type Duplex } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
   PROCESS_TUNNELS,
@@ -17,8 +19,10 @@ import {
   hasRecordedTunnelPid,
   normalizeRouteTunnels,
   resolveRequestedTunnels,
+  startHostRewriteBridge,
   startTunnel,
   stopTunnelProcess,
+  type HostRewriteBridge,
   type TunnelChildProcess,
   type TunnelCommandRunner,
   type TunnelSpawner,
@@ -58,6 +62,220 @@ function createSpawner(child: MockChild, spawned: SpawnedTunnel[] = []): TunnelS
   };
 }
 
+interface RecordedRequest {
+  url?: string;
+  host?: string;
+  forwardedHost?: string | string[];
+  forwardedProto?: string | string[];
+}
+
+function listenOnLoopback(server: http.Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        reject(new Error("Expected a TCP address"));
+        return;
+      }
+      resolve(address.port);
+    });
+  });
+}
+
+function closeLoopbackServer(server: http.Server): Promise<void> {
+  server.closeAllConnections();
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+function canConnect(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect(port, "127.0.0.1");
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => resolve(false));
+  });
+}
+
+async function waitFor(
+  condition: () => Promise<boolean> | boolean,
+  message: string
+): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    if (await condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(message);
+}
+
+function requestThroughBridge(
+  port: number,
+  path: string,
+  agent: http.Agent
+): Promise<{ body: string; socket: net.Socket }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, path, agent, headers: { host: "demo.loca.lt" } },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf-8");
+        res.on("data", (chunk: string) => (body += chunk));
+        res.on("end", () => resolve({ body, socket: res.socket as net.Socket }));
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+const UPSTREAM = "myapp.localhost";
+const PUBLIC_HOST = "demo.loca.lt";
+
+function recordRequest(req: http.IncomingMessage): RecordedRequest {
+  return {
+    url: req.url,
+    host: req.headers.host,
+    forwardedHost: req.headers["x-forwarded-host"],
+    forwardedProto: req.headers["x-forwarded-proto"],
+  };
+}
+
+const REWRITTEN_REQUEST: RecordedRequest = {
+  host: UPSTREAM,
+  forwardedHost: PUBLIC_HOST,
+  forwardedProto: "https",
+};
+
+describe("startHostRewriteBridge", () => {
+  it("rewrites the Host header on every request of a keep-alive connection", async () => {
+    const requests: RecordedRequest[] = [];
+    const upstream = http.createServer((req, res) => {
+      requests.push(recordRequest(req));
+      const body = JSON.stringify({ url: req.url });
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(body),
+      });
+      res.end(body);
+    });
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    let bridge: HostRewriteBridge | undefined;
+    try {
+      const upstreamPort = await listenOnLoopback(upstream);
+      bridge = await startHostRewriteBridge(upstreamPort, UPSTREAM);
+
+      const first = await requestThroughBridge(bridge.port, "/one", agent);
+      const second = await requestThroughBridge(bridge.port, "/two", agent);
+
+      expect(requests).toEqual([
+        { ...REWRITTEN_REQUEST, url: "/one" },
+        { ...REWRITTEN_REQUEST, url: "/two" },
+      ]);
+      expect(JSON.parse(first.body)).toEqual({ url: "/one" });
+      expect(JSON.parse(second.body)).toEqual({ url: "/two" });
+      expect(second.socket).toBe(first.socket);
+    } finally {
+      agent.destroy();
+      bridge?.close();
+      await closeLoopbackServer(upstream);
+    }
+  });
+
+  it("relays a WebSocket upgrade with the rewritten Host header", async () => {
+    const upgrades: RecordedRequest[] = [];
+    const upgradedSockets: Duplex[] = [];
+    const upstream = http.createServer((_req, res) => res.end());
+    upstream.on("upgrade", (req, socket) => {
+      upgradedSockets.push(socket);
+      upgrades.push(recordRequest(req));
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+      );
+      socket.on("data", (chunk) => socket.write(chunk));
+    });
+    let bridge: HostRewriteBridge | undefined;
+    let client: net.Socket | undefined;
+    try {
+      const upstreamPort = await listenOnLoopback(upstream);
+      bridge = await startHostRewriteBridge(upstreamPort, UPSTREAM);
+
+      client = net.connect(bridge.port, "127.0.0.1");
+      let received = "";
+      client.setEncoding("utf-8");
+      client.on("data", (chunk: string) => (received += chunk));
+      await new Promise<void>((resolve) => client?.once("connect", () => resolve()));
+
+      client.write(
+        `GET /ws HTTP/1.1\r\nHost: ${PUBLIC_HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`
+      );
+      await waitFor(
+        () => received.includes("101 Switching Protocols"),
+        "The bridge never relayed the upgrade response"
+      );
+
+      client.write("payload-through-the-bridge");
+      await waitFor(
+        () => received.includes("payload-through-the-bridge"),
+        "The bridge never relayed the upgraded socket data"
+      );
+
+      expect(upgrades).toEqual([{ ...REWRITTEN_REQUEST, url: "/ws" }]);
+    } finally {
+      client?.destroy();
+      for (const socket of upgradedSockets) socket.destroy();
+      bridge?.close();
+      await closeLoopbackServer(upstream);
+    }
+  });
+
+  it("spawns the backend against the bridge port and frees it with the child", async () => {
+    const requests: RecordedRequest[] = [];
+    const upstream = http.createServer((req, res) => {
+      requests.push(recordRequest(req));
+      res.end("through the bridge");
+    });
+    const child = new MockChild(24680);
+    const spawned: SpawnedTunnel[] = [];
+    let started: Awaited<ReturnType<typeof startTunnel>> | undefined;
+    const agent = new http.Agent();
+    let bridgePort = 0;
+    try {
+      const upstreamPort = await listenOnLoopback(upstream);
+      const promise = startTunnel(localtunnel, upstreamPort, {
+        hostHeader: UPSTREAM,
+        spawner: createSpawner(child, spawned),
+        timeoutMs: 1000,
+      });
+      child.stdout.write(`your url is: https://${PUBLIC_HOST}/\n`);
+      started = await promise;
+
+      expect(spawned[0].args[0]).toBe("--port");
+      bridgePort = Number(spawned[0].args[1]);
+      expect(Number.isInteger(bridgePort)).toBe(true);
+      expect(bridgePort).not.toBe(upstreamPort);
+
+      await waitFor(() => canConnect(bridgePort), `Bridge port ${bridgePort} never opened`);
+      const response = await requestThroughBridge(bridgePort, "/through-bridge", agent);
+      expect(response.body).toBe("through the bridge");
+      expect(requests).toEqual([{ ...REWRITTEN_REQUEST, url: "/through-bridge" }]);
+
+      stopTunnelProcess(started.child);
+      expect(child.killedWith).toBe("SIGTERM");
+      await waitFor(
+        async () => !(await canConnect(bridgePort)),
+        `Bridge port ${bridgePort} still accepts connections`
+      );
+    } finally {
+      agent.destroy();
+      stopTunnelProcess(started?.child);
+      await closeLoopbackServer(upstream);
+    }
+  });
+});
+
 describe("process tunnel registry", () => {
   it("registers every backend in one registry", () => {
     expect(PROCESS_TUNNELS.map((tunnel) => tunnel.id)).toEqual([
@@ -96,11 +314,11 @@ describe("process tunnel registry", () => {
     expect(formatProcessTunnelBinaries()).toBe("ngrok, cloudflared, netbird, and lt");
   });
 
-  it("marks backends that preserve the public Host header", () => {
-    expect(ngrok.preservesHostHeader).toBeFalsy();
-    expect(cloudflare.preservesHostHeader).toBeFalsy();
-    expect(netbird.preservesHostHeader).toBe(true);
-    expect(localtunnel.preservesHostHeader).toBe(true);
+  it("marks the backends that rewrite the public Host header through a loopback bridge", () => {
+    expect(ngrok.rewriteHostViaBridge).toBeFalsy();
+    expect(cloudflare.rewriteHostViaBridge).toBeFalsy();
+    expect(netbird.rewriteHostViaBridge).toBe(true);
+    expect(localtunnel.rewriteHostViaBridge).toBe(true);
   });
 });
 

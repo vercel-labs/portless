@@ -10,10 +10,8 @@ import {
   formatShellExports,
   formatViteAllowedHosts,
   peerUrlEnvName,
-  readInstalledViteVersion,
   resolveEnvVarNaming,
   resolveExtraCaCerts,
-  supportsMultipleViteAllowedHosts,
 } from "./child-env.js";
 
 describe("formatViteAllowedHosts", () => {
@@ -28,71 +26,6 @@ describe("formatViteAllowedHosts", () => {
     ["https://app.trycloudflare.com:8443/path", "app.trycloudflare.com"],
   ])("uses the hostname of %s", (url, hostname) => {
     expect(formatViteAllowedHosts(["localhost"], url)).toBe(hostname);
-  });
-
-  it("joins every share hostname and drops duplicates", () => {
-    expect(
-      formatViteAllowedHosts(
-        ["localhost"],
-        ["https://dev.ts.net:8443", "https://abc.loca.lt", "https://abc.loca.lt"]
-      )
-    ).toBe("dev.ts.net,abc.loca.lt");
-  });
-
-  it("keeps only the first share hostname when the Vite version takes one host", () => {
-    expect(
-      formatViteAllowedHosts(["localhost"], ["https://dev.ts.net:8443", "https://abc.loca.lt"], {
-        allowMultipleHosts: false,
-      })
-    ).toBe("dev.ts.net");
-  });
-
-  it("prepends custom TLDs to the share hostnames when asked", () => {
-    expect(
-      formatViteAllowedHosts(["localhost", "test"], "https://abc.loca.lt", {
-        includeTldsWithShares: true,
-      })
-    ).toBe(".test,abc.loca.lt");
-  });
-});
-
-describe("supportsMultipleViteAllowedHosts", () => {
-  it.each(["8.1.0", "8.1.0-beta.1", "9.0.0"])("allows several hosts on Vite %s", (version) => {
-    expect(supportsMultipleViteAllowedHosts(version)).toBe(true);
-  });
-
-  it.each(["7.3.1", "8.0.9"])("allows one host on Vite %s", (version) => {
-    expect(supportsMultipleViteAllowedHosts(version)).toBe(false);
-  });
-
-  it.each([undefined, "invalid"])("does not know for %s", (version) => {
-    expect(supportsMultipleViteAllowedHosts(version)).toBeUndefined();
-  });
-});
-
-describe("readInstalledViteVersion", () => {
-  let dir: string;
-
-  beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-vite-version-"));
-  });
-
-  afterEach(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("reads the version from a node_modules directory above the app", () => {
-    const viteDir = path.join(dir, "node_modules", "vite");
-    fs.mkdirSync(viteDir, { recursive: true });
-    fs.writeFileSync(path.join(viteDir, "package.json"), JSON.stringify({ version: "8.1.0" }));
-    const appDir = path.join(dir, "packages", "app");
-    fs.mkdirSync(appDir, { recursive: true });
-    expect(readInstalledViteVersion(appDir)).toBe("8.1.0");
-    expect(readInstalledViteVersion(dir)).toBe("8.1.0");
-  });
-
-  it("returns undefined when no installed Vite is found", () => {
-    expect(readInstalledViteVersion(dir)).toBeUndefined();
   });
 });
 
@@ -316,38 +249,6 @@ describe("childEnv", () => {
       __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: ".localhost,.test",
       ...shareEnv,
     });
-  });
-
-  it("allows every share host when the Vite version takes several hosts", () => {
-    const { env } = childEnv(
-      { tlds: ["localhost"] },
-      { shareUrls: ["https://dev.ts.net", "https://abc.loca.lt"], viteMultiHost: true }
-    );
-    expect(env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS).toBe("dev.ts.net,abc.loca.lt");
-  });
-
-  it("warns and keeps the first share host when the Vite version takes one host", () => {
-    const warn = vi.fn<(message: string) => void>();
-    const { env } = childEnv(
-      { tlds: ["localhost"] },
-      {
-        shareUrls: ["https://dev.ts.net", "https://abc.loca.lt"],
-        viteMultiHost: false,
-        onWarning: warn,
-      }
-    );
-    expect(env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS).toBe("dev.ts.net");
-    expect(warn).toHaveBeenCalledOnce();
-    expect(warn.mock.calls[0][0]).toContain("abc.loca.lt");
-    expect(warn.mock.calls[0][0]).toContain("8.1");
-  });
-
-  it("adds custom TLDs to the share hosts for a multi-host Vite", () => {
-    const { env } = childEnv(
-      { tlds: ["test"] },
-      { shareUrls: ["https://abc.loca.lt"], viteMultiHost: true }
-    );
-    expect(env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS).toBe(".test,abc.loca.lt");
   });
 
   it("merges peers, named URLs, CA, LAN, and prefix into the child environment", () => {

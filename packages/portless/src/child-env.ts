@@ -42,8 +42,6 @@ export interface ChildEnvOptions {
   peers?: readonly PeerApp[];
   naming?: EnvVarNaming;
   shareUrl?: string;
-  shareUrls?: readonly string[];
-  viteMultiHost?: boolean;
   caPath?: string;
   parentEnv?: NodeJS.ProcessEnv;
   onWarning?: (message: string) => void;
@@ -126,96 +124,16 @@ export function resolveEnvVarNaming(
   return { portVar, hostVar };
 }
 
-export interface ViteAllowedHostsOptions {
-  includeTldsWithShares?: boolean;
-  allowMultipleHosts?: boolean;
-}
-
-function readVitePackageVersion(packageJsonPath: string): string | undefined {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(packageJsonPath, "utf-8");
-  } catch {
-    return undefined;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-  if (parsed && typeof parsed === "object" && "version" in parsed) {
-    const version: unknown = (parsed as { version?: unknown }).version;
-    if (typeof version === "string") return version;
-  }
-  return undefined;
-}
-
-/** Read the installed Vite version, searching `node_modules/vite` upward from `cwd`. */
-export function readInstalledViteVersion(cwd: string): string | undefined {
-  let dir = path.resolve(cwd);
-  for (;;) {
-    const version = readVitePackageVersion(path.join(dir, "node_modules", "vite", "package.json"));
-    if (version !== undefined) return version;
-    const parent = path.dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
-  }
-}
-
-/** Whether Vite reads more than one allowed host from its env var, or undefined if unknown. */
-export function supportsMultipleViteAllowedHosts(version: string | undefined): boolean | undefined {
-  const match = /^(\d+)\.(\d+)/.exec(version?.trim() ?? "");
-  if (!match) return undefined;
-  const major = Number(match[1]);
-  const minor = Number(match[2]);
-  return major > 8 || (major === 8 && minor >= 1);
-}
-
-function shareHostnames(shares: readonly string[]): string[] {
-  const hosts: string[] = [];
-  for (const share of shares) {
-    let hostname: string;
+export function formatViteAllowedHosts(tlds: readonly string[], shareUrl?: string): string {
+  if (shareUrl) {
     try {
-      hostname = new URL(share).hostname;
+      const hostname = new URL(shareUrl).hostname;
+      if (hostname) return hostname;
     } catch {
-      continue;
-    }
-    if (!hostname) continue;
-    if (!hosts.includes(hostname)) hosts.push(hostname);
-  }
-  return hosts;
-}
-
-/**
- * Build the value for `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` from TLDs and share URLs,
- * keeping every share host when the installed Vite supports multiple hosts.
- */
-export function formatViteAllowedHosts(
-  tlds: readonly string[],
-  shareUrl?: string | readonly string[],
-  options: ViteAllowedHostsOptions = {}
-): string {
-  let shares: readonly string[] = [];
-  if (typeof shareUrl === "string") {
-    shares = [shareUrl];
-  } else if (shareUrl !== undefined) {
-    shares = shareUrl;
-  }
-  const shareHosts = shareHostnames(shares);
-  if (shareHosts.length === 0) return tlds.map((t) => `.${t}`).join(",");
-  if (options.allowMultipleHosts === false) return shareHosts[0];
-  const hosts: string[] = [];
-  if (options.includeTldsWithShares) {
-    for (const tld of tlds) {
-      const entry = `.${tld}`;
-      if (tld !== "localhost" && !hosts.includes(entry)) hosts.push(entry);
+      return tlds.map((t) => `.${t}`).join(",");
     }
   }
-  for (const host of shareHosts) {
-    if (!hosts.includes(host)) hosts.push(host);
-  }
-  return hosts.join(",");
+  return tlds.map((t) => `.${t}`).join(",");
 }
 
 export function peerUrlEnvName(baseName: string): string {
@@ -340,25 +258,8 @@ export function childEnv(entry: ChildEnvEntry, options: ChildEnvOptions = {}): C
   if (entry.host !== undefined) setEnv(env, naming.hostVar, entry.host);
   if (entry.url !== undefined) env.PORTLESS_URL = entry.url;
   if (entry.tlds && entry.tlds.length > 0) {
-    let rawShareUrls: readonly string[] = [];
-    if (options.shareUrls !== undefined) {
-      rawShareUrls = options.shareUrls;
-    } else if (options.shareUrl !== undefined) {
-      rawShareUrls = [options.shareUrl];
-    } else if (entry.shareEnv?.PORTLESS_TAILSCALE_URL) {
-      rawShareUrls = [entry.shareEnv.PORTLESS_TAILSCALE_URL];
-    }
-    const shareHosts = shareHostnames(rawShareUrls);
-    if (options.viteMultiHost === false && shareHosts.length > 1) {
-      const extraHosts = shareHosts.slice(1).join(", ");
-      options.onWarning?.(
-        `Vite < 8.1 reads only one host from __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS; ${extraHosts} may return 403 unless added to server.allowedHosts or Vite is upgraded to 8.1+.`
-      );
-    }
-    env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS = formatViteAllowedHosts(entry.tlds, rawShareUrls, {
-      allowMultipleHosts: options.viteMultiHost !== false,
-      includeTldsWithShares: options.viteMultiHost === true,
-    });
+    const shareUrl = options.shareUrl ?? entry.shareEnv?.PORTLESS_TAILSCALE_URL;
+    env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS = formatViteAllowedHosts(entry.tlds, shareUrl);
   }
   if (entry.lan) env.PORTLESS_LAN = "1";
   if (entry.shareEnv) Object.assign(env, entry.shareEnv);
