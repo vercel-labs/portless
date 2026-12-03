@@ -144,14 +144,13 @@ import {
   getProcessCommand,
   getDefaultPort,
   getDefaultTlds,
-  getProxyBindTargets,
+  inspectProxy,
+  toProxyStatus,
   canBindWithoutRoot,
   collectPortlessEnvArgs,
-  isUnprivilegedEnvEnabled,
   getRiskyTldReason,
   isHttpsEnvDisabled,
   isPortListening,
-  isWildcardEnvEnabled,
   isLanEnvEnabled,
   isProxyRunning,
   isWindows,
@@ -176,13 +175,26 @@ import {
   scriptUsesPortless,
 } from "./frameworks.js";
 import {
-  ProxyState,
+  DEFAULT_HTTP_REDIRECT_PORT,
   DEFAULT_TLD,
   PID_FILE,
+  ProxyState,
   START_FILE,
+  normalizeTlds,
   parseTldList,
-  readProxyStateFile,
+  type ProxySettings,
 } from "./proxy-state.js";
+import {
+  LOOPBACK_BIND_TARGETS,
+  getProxyBindTargets,
+  isMdnsAnnouncedHostname,
+  needsLoopbackPeerGuard,
+  parseProxyEnvRequest,
+  resolveProxyMode,
+  selectAppTlds,
+  type ProxyStartRequest,
+  type ResolvedProxyMode,
+} from "./proxy-mode.js";
 import { openTrustedStateDir, type TrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
 import {
   attemptCATrustRemovalForCleanup,
@@ -269,293 +281,235 @@ type CleanupStep = "ca" | "files" | "hosts";
 
 const CLEANUP_STEP_ORDER: readonly CleanupStep[] = ["ca", "files", "hosts"];
 
-type ProxyConfigExplicitness = {
+/** What a running proxy serves, read back from its state directory. */
+type ProxyModeSummary = {
   useHttps: boolean;
-  customCert: boolean;
-  lanMode: boolean;
-  lanIp: boolean;
-  tlds: boolean;
-  useWildcard: boolean;
-  unprivileged: boolean;
-};
-
-type ProxyConfig = {
-  useHttps: boolean;
-  customCertPath: string | null;
-  customKeyPath: string | null;
   lanMode: boolean;
   lanIp: string | null;
-  lanIpExplicit: boolean;
-  tld: string;
   tlds: string[];
-  useWildcard: boolean;
-  /** Bind the wildcard address, accept loopback peers only, never elevate. */
   unprivileged: boolean;
+  bindAll: boolean;
+  httpRedirectPort: number | null;
 };
-
-function normalizeTlds(tlds: readonly string[]): string[] {
-  return [...new Set(tlds.length > 0 ? tlds : [DEFAULT_TLD])];
-}
-
-function primaryTld(tlds: readonly string[]): string {
-  return tlds[0] ?? DEFAULT_TLD;
-}
 
 function formatTldList(tlds: readonly string[]): string {
   return tlds.map((tld) => `.${tld}`).join(", ");
 }
 
-function defaultProxyConfig(
-  tlds: readonly string[],
-  useHttps: boolean,
-  lanMode: boolean
-): ProxyConfig {
-  const effectiveTlds = lanMode ? ["local"] : normalizeTlds(tlds);
+/** Read the mode a proxy recorded in `dir`, without deciding anything. */
+function readCurrentProxyMode(dir: string): ProxyModeSummary {
+  const settings = new ProxyState(dir).read();
   return {
-    useHttps,
-    customCertPath: null,
-    customKeyPath: null,
-    lanMode,
-    lanIp: null,
-    lanIpExplicit: false,
-    tld: primaryTld(effectiveTlds),
-    tlds: effectiveTlds,
-    useWildcard: false,
-    unprivileged: false,
+    useHttps: settings.tls,
+    lanMode: settings.lanIp !== null,
+    lanIp: settings.lanIp,
+    tlds: settings.tlds,
+    unprivileged: settings.unprivileged,
+    bindAll: settings.bindAll,
+    httpRedirectPort: settings.httpRedirectPort,
   };
+}
+
+function tldsMismatch(
+  desired: readonly string[],
+  running: readonly string[],
+  allowSubset: boolean
+): boolean {
+  if (allowSubset) return desired.some((tld) => !running.includes(tld));
+  return desired.length !== running.length || desired.some((tld, index) => tld !== running[index]);
 }
 
 /**
- * Decide whether the proxy serves HTTPS from explicit overrides, unprivileged
- * mode rules, and any persisted TLS marker.
+ * Explain why the running proxy cannot serve `request`. Only settings the
+ * caller asked for explicitly are compared, so a bare start never conflicts.
  */
-function resolveProxyUseHttps(options: {
-  explicit: ProxyConfigExplicitness;
-  useHttps: boolean;
-  unprivileged: boolean;
-  persistedHttps: boolean;
-  recoverCrashedState: boolean;
-}): boolean {
-  if (options.explicit.customCert) return true;
-  if (options.explicit.useHttps) return options.useHttps;
-  if (options.unprivileged) {
-    return options.explicit.unprivileged ? false : options.persistedHttps;
-  }
-  return options.recoverCrashedState ? options.persistedHttps : options.useHttps;
-}
-
-function resolveProxyConfig(options: {
-  persistedLanMode: boolean;
-  persistedUnprivileged: boolean;
-  persistedHttps: boolean;
-  persistedTlds?: string[];
-  recoverCrashedState?: boolean;
-  explicit: ProxyConfigExplicitness;
-  defaultTlds: string[];
-  useHttps: boolean;
-  customCertPath: string | null;
-  customKeyPath: string | null;
-  lanMode: boolean;
-  lanIp: string | null;
-  tlds: string[];
-  useWildcard: boolean;
-  unprivileged: boolean;
-}): ProxyConfig {
-  const recoverCrashedState = options.recoverCrashedState ?? false;
-  const usePersistedTlds =
-    recoverCrashedState &&
-    options.persistedTlds !== undefined &&
-    !(options.explicit.lanMode && !options.lanMode && options.persistedLanMode);
-  const baseTlds = usePersistedTlds ? options.persistedTlds! : options.defaultTlds;
-
-  const config = defaultProxyConfig(
-    baseTlds,
-    options.useHttps,
-    options.explicit.lanMode ? options.lanMode : options.persistedLanMode
-  );
-
-  if (options.explicit.customCert) {
-    config.customCertPath = options.customCertPath;
-    config.customKeyPath = options.customKeyPath;
-  }
-
-  if (options.explicit.lanMode) {
-    config.lanMode = options.lanMode;
-    if (!options.lanMode) {
-      config.lanIp = null;
-      config.lanIpExplicit = false;
-      if (!options.explicit.tlds) {
-        config.tlds = normalizeTlds(baseTlds);
-        config.tld = primaryTld(config.tlds);
-      }
-    }
-  }
-
-  if (options.explicit.lanIp && options.lanIp) {
-    config.lanMode = true;
-    config.lanIp = options.lanIp;
-    config.lanIpExplicit = true;
-  }
-
-  if (options.explicit.tlds) {
-    config.tlds = normalizeTlds(options.tlds);
-    config.tld = primaryTld(config.tlds);
-  }
-
-  if (options.explicit.useWildcard) {
-    config.useWildcard = options.useWildcard;
-  }
-
-  config.unprivileged = options.explicit.unprivileged
-    ? options.unprivileged
-    : options.persistedUnprivileged;
-
-  config.useHttps = resolveProxyUseHttps({
-    explicit: options.explicit,
-    useHttps: options.useHttps,
-    unprivileged: config.unprivileged,
-    persistedHttps: options.persistedHttps,
-    recoverCrashedState,
-  });
-
-  if (!config.lanMode) {
-    config.lanIp = null;
-    config.lanIpExplicit = false;
-  }
-
-  if (config.lanMode) {
-    config.tlds = ["local"];
-    config.tld = "local";
-    if (!config.lanIpExplicit) {
-      config.lanIp = null;
-    }
-  }
-
-  if (!config.useHttps) {
-    config.customCertPath = null;
-    config.customKeyPath = null;
-  }
-
-  return config;
-}
-
-function readCurrentProxyConfig(dir: string): ProxyConfig {
-  const settings = new ProxyState(dir).read();
-
-  return {
-    useHttps: settings.tls,
-    customCertPath: null,
-    customKeyPath: null,
-    lanMode: settings.lanIp !== null,
-    lanIp: settings.lanIp,
-    lanIpExplicit: false,
-    tld: primaryTld(settings.tlds),
-    tlds: settings.tlds,
-    useWildcard: false,
-    unprivileged: settings.unprivileged,
-  };
-}
-
 function getProxyConfigMismatchMessages(
-  desiredConfig: ProxyConfig,
-  actualConfig: ProxyConfig,
-  explicit: ProxyConfigExplicitness
+  desiredMode: ResolvedProxyMode,
+  runningSettings: ProxyModeSummary,
+  request: ProxyStartRequest,
+  options: { allowSubsetTlds?: boolean } = {}
 ): string[] {
   const messages: string[] = [];
+  const runningLanMode = runningSettings.lanIp !== null;
 
-  if (explicit.lanMode && desiredConfig.lanMode !== actualConfig.lanMode) {
+  if (request.lanMode !== undefined && desiredMode.lanMode !== runningLanMode) {
     messages.push(
-      desiredConfig.lanMode
+      desiredMode.lanMode
         ? "requested LAN mode, but the running proxy is not using LAN mode"
         : "requested non-LAN mode, but the running proxy is using LAN mode"
     );
   }
 
-  if (explicit.lanIp && desiredConfig.lanIp !== actualConfig.lanIp) {
+  if (request.lanIp && desiredMode.lanIp !== runningSettings.lanIp) {
     messages.push(
-      `requested LAN IP ${desiredConfig.lanIp}, but the running proxy is using ${actualConfig.lanIp ?? "auto-detected LAN mode"}`
+      `requested LAN IP ${desiredMode.lanIp}, but the running proxy is using ${runningSettings.lanIp ?? "auto-detected LAN mode"}`
     );
   }
 
-  if (explicit.useHttps && desiredConfig.useHttps !== actualConfig.useHttps) {
+  const wantsTls = request.customCertPath !== undefined || request.customKeyPath !== undefined;
+  if ((request.tls !== undefined || wantsTls) && desiredMode.tls !== runningSettings.useHttps) {
     messages.push(
-      desiredConfig.useHttps
+      desiredMode.tls
         ? "requested HTTPS, but the running proxy is using HTTP"
         : "requested HTTP, but the running proxy is using HTTPS"
     );
   }
 
-  if (explicit.unprivileged && desiredConfig.unprivileged !== actualConfig.unprivileged) {
+  if (
+    request.unprivileged !== undefined &&
+    desiredMode.unprivileged !== runningSettings.unprivileged
+  ) {
     messages.push(
-      desiredConfig.unprivileged
+      desiredMode.unprivileged
         ? "requested unprivileged mode, but the running proxy was started with elevation"
         : "requested elevated mode, but the running proxy is unprivileged"
     );
   }
 
+  if (request.bindAll !== undefined && desiredMode.bindAll !== runningSettings.bindAll) {
+    messages.push(
+      desiredMode.bindAll
+        ? "requested bind-all mode, but the running proxy was not started with it"
+        : "requested loopback-only binding, but the running proxy was started with bind-all mode"
+    );
+  }
+
   if (
-    explicit.tlds &&
-    (desiredConfig.tlds.length !== actualConfig.tlds.length ||
-      desiredConfig.tlds.some((tld, index) => tld !== actualConfig.tlds[index]))
+    request.httpRedirect !== undefined &&
+    desiredMode.httpRedirectPort !== runningSettings.httpRedirectPort
+  ) {
+    if (desiredMode.httpRedirectPort === null) {
+      messages.push(
+        `requested HTTP redirect disabled, but the running proxy redirects on port ${runningSettings.httpRedirectPort}`
+      );
+    } else if (runningSettings.httpRedirectPort === null) {
+      messages.push(
+        `requested HTTP redirect on port ${desiredMode.httpRedirectPort}, but the running proxy has HTTP redirect disabled`
+      );
+    } else {
+      messages.push(
+        `requested HTTP redirect on port ${desiredMode.httpRedirectPort}, but the running proxy redirects on port ${runningSettings.httpRedirectPort}`
+      );
+    }
+  }
+
+  if (
+    request.tlds !== undefined &&
+    tldsMismatch(desiredMode.tlds, runningSettings.tlds, options.allowSubsetTlds === true)
   ) {
     messages.push(
-      `requested ${formatTldList(desiredConfig.tlds)}, but the running proxy is using ${formatTldList(actualConfig.tlds)}`
+      `requested ${formatTldList(desiredMode.tlds)}, but the running proxy is using ${formatTldList(runningSettings.tlds)}`
     );
   }
 
   return messages;
 }
 
-/**
- * Whether starting the proxy on `port` needs sudo. Ports below 1024 are only
- * elevated when a bind on the real listener targets fails with EACCES, so a
- * Linux `ip_unprivileged_port_start` sysctl or a wildcard bind on macOS skips
- * the prompt.
- */
-async function proxyPortNeedsElevation(port: number, lanMode: boolean): Promise<boolean> {
-  if (isWindows || port >= PRIVILEGED_PORT_THRESHOLD || (process.getuid?.() ?? -1) === 0) {
-    return false;
-  }
-  const lanBind = lanMode && isMdnsSupported().supported;
-  return !(await canBindProxyPort(port, getProxyBindTargets(lanBind)));
-}
-
-function formatProxyStartCommand(proxyPort: number, config: ProxyConfig): string {
-  const needsSudo = !isWindows && proxyPort < PRIVILEGED_PORT_THRESHOLD && !config.unprivileged;
-  const { args } = buildProxyStartConfig({
-    useHttps: config.useHttps,
-    customCertPath: config.customCertPath,
-    customKeyPath: config.customKeyPath,
-    lanMode: config.lanMode,
-    lanIp: config.lanIpExplicit ? config.lanIp : null,
-    lanIpExplicit: config.lanIpExplicit,
-    tld: config.tld,
-    tlds: config.tlds,
-    useWildcard: config.useWildcard,
-    unprivileged: config.unprivileged,
-    includePort: proxyPort !== getDefaultPort(config.useHttps),
-    proxyPort,
-  });
-  return `${needsSudo ? "sudo " : ""}portless proxy start${args.length > 0 ? ` ${args.join(" ")}` : ""}`;
-}
-
 function printProxyConfigMismatch(
-  proxyPort: number,
-  desiredConfig: ProxyConfig,
+  runningPort: number,
+  desiredMode: ResolvedProxyMode,
   messages: string[]
 ): never {
   const needsSudo =
-    !isWindows && proxyPort < PRIVILEGED_PORT_THRESHOLD && !desiredConfig.unprivileged;
-  const portFlag = proxyPort !== getDefaultPort(desiredConfig.useHttps) ? ` -p ${proxyPort}` : "";
+    desiredMode.elevation !== "never" && !isWindows && runningPort < PRIVILEGED_PORT_THRESHOLD;
+  const portFlag = runningPort !== getDefaultPort(desiredMode.tls) ? ` -p ${runningPort}` : "";
   console.error(
-    chalk.yellow(`Proxy is already running on port ${proxyPort} with a different config.`)
+    chalk.yellow(`Proxy is already running on port ${runningPort} with a different config.`)
   );
   for (const message of messages) {
     console.error(chalk.yellow(`- ${message}`));
   }
   console.error(chalk.blue("Stop it first, then restart with the desired settings:"));
   console.error(chalk.cyan(`  ${needsSudo ? "sudo " : ""}portless proxy stop${portFlag}`));
-  console.error(chalk.cyan(`  ${formatProxyStartCommand(proxyPort, desiredConfig)}`));
+  console.error(chalk.cyan(`  ${formatProxyStartCommand(desiredMode)}`));
+  process.exit(1);
+}
+
+/**
+ * Whether starting the proxy needs sudo. The probe binds the same addresses the
+ * proxy will bind, so a Linux `ip_unprivileged_port_start` sysctl or a wildcard
+ * bind on macOS skips the prompt.
+ */
+async function proxyPortNeedsElevation(
+  mode: Pick<ResolvedProxyMode, "port" | "bind" | "elevation">
+): Promise<boolean> {
+  if (
+    mode.elevation === "never" ||
+    isWindows ||
+    mode.port >= PRIVILEGED_PORT_THRESHOLD ||
+    (process.getuid?.() ?? -1) === 0
+  ) {
+    return false;
+  }
+  return !(await canBindProxyPort(mode.port, getProxyBindTargets(mode.bind)));
+}
+
+/** The command that starts the proxy exactly as `mode` decided, for copy and paste. */
+function formatProxyStartCommand(mode: ResolvedProxyMode): string {
+  const needsSudo =
+    mode.elevation !== "never" && !isWindows && mode.port < PRIVILEGED_PORT_THRESHOLD;
+  const { args } = buildProxyStartConfig({
+    useHttps: mode.tls,
+    customCertPath: mode.customCertPath,
+    customKeyPath: mode.customKeyPath,
+    lanMode: mode.lanMode,
+    lanIp: mode.lanIpExplicit ? mode.lanIp : null,
+    lanIpExplicit: mode.lanIpExplicit,
+    tld: mode.tld,
+    tlds: mode.tlds,
+    useWildcard: mode.useWildcard,
+    unprivileged: mode.unprivileged,
+    bindAll: mode.bindAll,
+    httpRedirectPort: mode.httpRedirectPort,
+    includePort: mode.port !== getDefaultPort(mode.tls),
+    proxyPort: mode.port,
+  });
+  return `${needsSudo ? "sudo " : ""}portless proxy start${args.length > 0 ? ` ${args.join(" ")}` : ""}`;
+}
+
+/** The TLDs PORTLESS_TLD asks for, or undefined when it is unset or invalid. */
+function requestedTldsFromEnv(): string[] | undefined {
+  const raw = process.env.PORTLESS_TLD?.trim();
+  if (!raw) return undefined;
+  try {
+    return parseTldList(raw, "PORTLESS_TLD");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Stop without touching anything when another program or another state
+ * directory's portless proxy owns the proxy port.
+ */
+function printPortOccupied(
+  port: number,
+  occupantPid: number | null,
+  occupantIsPortless: boolean
+): never {
+  if (occupantIsPortless) {
+    console.error(
+      colors.red(
+        `Error: Port ${port} is already in use by another portless proxy${occupantPid !== null ? ` (PID ${occupantPid})` : ""} from a different state directory.`
+      )
+    );
+    console.error(colors.blue("Stop that proxy, or start this one on another port:"));
+    console.error(colors.cyan(`  portless proxy start -p ${FALLBACK_PROXY_PORT}`));
+  } else {
+    console.error(
+      colors.red(
+        `Error: Port ${port} is already in use by another process${occupantPid !== null ? ` (PID ${occupantPid})` : ""}, not a portless proxy.`
+      )
+    );
+    console.error(colors.blue("Stop that process, or start portless on another port:"));
+    console.error(colors.cyan(`  portless proxy start -p ${FALLBACK_PROXY_PORT}`));
+  }
+  if (!occupantIsPortless || occupantPid === null) {
+    console.error(colors.blue("Check what is using the port:"));
+    console.error(
+      colors.cyan(isWindows ? `  netstat -ano | findstr :${port}` : `  lsof -ti tcp:${port}`)
+    );
+  }
   process.exit(1);
 }
 
@@ -656,15 +610,6 @@ function parseNetbirdGroups(flagOrEnv: string, raw: string, isFlag: boolean): st
     process.exit(1);
   }
   return groups;
-}
-
-/**
- * Whether the proxy should be accepted as already running. Shared with the
- * multi-app collision preflight so both agree on which TLDs are in effect.
- */
-async function isProxyUp(proxyPort: number, tls: boolean): Promise<boolean> {
-  if (await isProxyRunning(proxyPort, tls)) return true;
-  return !!process.env.PORTLESS_STATE_DIR && (await isPortListening(proxyPort));
 }
 
 function formatProcessExitSuffix(code: number | null, signal: NodeJS.Signals | null): string {
@@ -929,29 +874,29 @@ function reportHostsSyncHere(
 // Proxy server lifecycle
 // ---------------------------------------------------------------------------
 
-function startProxyServer(
-  store: RouteStore,
-  proxyPort: number,
-  tld: string,
-  tlds: string[],
-  tlsMode?: { cert: Buffer; key: Buffer } | "managed",
-  lanIp?: string | null,
-  strict?: boolean,
-  unprivileged = false
-): void {
+async function startProxyServer(options: {
+  store: RouteStore;
+  mode: ResolvedProxyMode;
+  tlsMode?: { cert: Buffer; key: Buffer } | "managed";
+  lanIp: string | null;
+  strict?: boolean;
+}): Promise<void> {
+  const { store, mode, tlsMode, lanIp, strict } = options;
   store.ensureDir();
   const state = new ProxyState(store.dir);
 
+  const proxyPort = mode.port;
+  const tld = mode.tld;
+  const tlds = mode.tlds;
   const isTls = !!tlsMode;
   const customCert = tlsMode !== undefined && tlsMode !== "managed";
   const mdnsSupport = isMdnsSupported();
-  let activeLanIp = lanIp && mdnsSupport.supported ? lanIp : null;
+  let activeLanIp = mode.lanMode && lanIp && mdnsSupport.supported ? lanIp : null;
   const lanModeActive = activeLanIp !== null;
-  const bindTargets = getProxyBindTargets(lanModeActive, unprivileged);
+
+  const loopbackGuard = needsLoopbackPeerGuard(mode);
+  const bindTargets = getProxyBindTargets(mode.bind);
   const primaryBindTarget = bindTargets[0]!;
-  // LAN mode wants remote peers; unprivileged mode binds the same addresses
-  // only to get the port, so it keeps the proxy loopback-only itself.
-  const loopbackOnly = unprivileged && !lanModeActive;
   const lanIpPinned = !!process.env.PORTLESS_LAN_IP;
   let lanMonitor: ReturnType<typeof startLanIpMonitor> | null = null;
   if (lanIp && !mdnsSupport.supported) {
@@ -977,12 +922,18 @@ function startProxyServer(
 
   // Writing the hosts file needs root, which unprivileged mode never has, so
   // it does not try; `proxy start` refuses an explicit PORTLESS_SYNC_HOSTS=1.
-  const autoSyncHosts = !unprivileged && shouldAutoSyncHosts(process.env.PORTLESS_SYNC_HOSTS);
+  const autoSyncHosts = !mode.unprivileged && shouldAutoSyncHosts(process.env.PORTLESS_SYNC_HOSTS);
   const hostsSyncToken = generateHostsSyncToken();
 
   const onMdnsError = (msg: string) => console.warn(chalk.yellow(msg));
 
-  const syncMdns = () => reconcileMdns(activeLanIp, cachedRoutes, proxyPort, onMdnsError);
+  const syncMdns = () =>
+    reconcileMdns(
+      activeLanIp,
+      cachedRoutes.filter((route) => isMdnsAnnouncedHostname(route.hostname, tlds)),
+      proxyPort,
+      onMdnsError
+    );
 
   const updateLanIp = (nextIp: string | null, previousIp = activeLanIp) => {
     if (nextIp === activeLanIp) return;
@@ -1090,7 +1041,7 @@ function startProxyServer(
       tld,
       tlds,
       strict,
-      loopbackOnly,
+      loopbackOnly: loopbackGuard,
       onError: (msg) => console.error(colors.red(msg)),
       onHostsSyncRequest,
       hostsSyncToken,
@@ -1134,7 +1085,16 @@ function startProxyServer(
 
   const proto = isTls ? "HTTPS/2" : "HTTP";
   const tldLabel = tlds.length > 1 || tld !== DEFAULT_TLD ? ` (TLDs: ${formatTldList(tlds)})` : "";
-  const modeLabel = `${strict === false ? " (wildcard)" : ""}${loopbackOnly ? " (unprivileged, loopback peers only)" : ""}`;
+  const accessLabel = mode.unprivileged
+    ? loopbackGuard
+      ? " (unprivileged, wildcard bind, loopback peers only)"
+      : mode.peers === "any"
+        ? " (unprivileged, all interfaces)"
+        : " (unprivileged)"
+    : mode.bindAll && !lanModeActive
+      ? " (all interfaces)"
+      : "";
+  const modeLabel = `${strict === false ? " (wildcard)" : ""}${accessLabel}`;
 
   for (const bindTarget of bindTargets.slice(1)) {
     const additionalServer = createServer();
@@ -1158,20 +1118,57 @@ function startProxyServer(
     });
   }
 
-  // When TLS is enabled, start a plain HTTP server on port 80 that redirects
-  // to HTTPS. Best-effort: if port 80 is unavailable, skip silently (the main
-  // proxy on 443 still works; users just won't get automatic redirects).
-  if (isTls && proxyPort !== 80) {
-    for (const bindTarget of bindTargets) {
-      const redirectServer = createHttpRedirectServer(proxyPort, loopbackOnly);
+  let statePublished = false;
+  let pendingRedirectListeners = 0;
+  let activeRedirectListeners = 0;
+
+  if (isTls && mode.httpRedirectPort !== null) {
+    const redirectPort = mode.httpRedirectPort;
+    let redirectBindTargets = bindTargets;
+    let redirectLoopbackGuard = loopbackGuard;
+    if (
+      mode.unprivileged &&
+      mode.peers === "loopback" &&
+      redirectPort < PRIVILEGED_PORT_THRESHOLD
+    ) {
+      const redirectCanLoopback = await canBindProxyPort(redirectPort, LOOPBACK_BIND_TARGETS);
+      redirectBindTargets = getProxyBindTargets(redirectCanLoopback ? "loopback" : "wildcard");
+      redirectLoopbackGuard = !redirectCanLoopback;
+    }
+    pendingRedirectListeners = redirectBindTargets.length;
+    for (const bindTarget of redirectBindTargets) {
+      const redirectServer = createHttpRedirectServer(proxyPort, redirectLoopbackGuard);
       redirectServers.add(redirectServer);
-      redirectServer.on("error", () => {
+      let settled = false;
+      const settle = (): boolean => {
+        if (settled) return false;
+        settled = true;
+        pendingRedirectListeners -= 1;
+        return true;
+      };
+      redirectServer.on("error", (err: NodeJS.ErrnoException) => {
         redirectServers.delete(redirectServer);
+        settle();
+        if (pendingRedirectListeners === 0 && activeRedirectListeners === 0 && statePublished) {
+          state.setHttpRedirectPort(true, null);
+        }
+        if (
+          redirectPort !== DEFAULT_HTTP_REDIRECT_PORT &&
+          !isUnavailableIpv6Bind(err, bindTarget.host)
+        ) {
+          console.warn(
+            colors.yellow(
+              `Could not listen for HTTP-to-HTTPS redirect on ${formatBindEndpoint(bindTarget.host, redirectPort)}: ${err.message}`
+            )
+          );
+        }
       });
-      listenOnProxyInterface(redirectServer, 80, bindTarget, () => {
+      listenOnProxyInterface(redirectServer, redirectPort, bindTarget, () => {
+        if (settle()) activeRedirectListeners += 1;
+        if (statePublished) state.setHttpRedirectPort(true, redirectPort);
         console.log(
           colors.green(
-            `HTTP-to-HTTPS redirect listening on ${formatBindEndpoint(bindTarget.host, 80)}`
+            `HTTP-to-HTTPS redirect listening on ${formatBindEndpoint(bindTarget.host, redirectPort)}`
           )
         );
       });
@@ -1184,7 +1181,22 @@ function startProxyServer(
     }
     // Save PID and port once the server is actually listening
     state.publishListener(process.pid, proxyPort, getProcessStartTime(process.pid));
-    state.publish({ tls: isTls, customCert, unprivileged, lanIp: activeLanIp, tlds });
+    const redirectUnavailable =
+      isTls &&
+      mode.httpRedirectPort !== null &&
+      pendingRedirectListeners === 0 &&
+      activeRedirectListeners === 0;
+    statePublished = true;
+    state.publish({
+      tls: isTls,
+      customCert,
+      unprivileged: mode.unprivileged,
+      bindAll: mode.bindAll,
+      bind: mode.bind,
+      lanIp: activeLanIp,
+      tlds,
+      httpRedirectPort: redirectUnavailable ? null : mode.httpRedirectPort,
+    });
     console.log(
       colors.green(
         `${proto} proxy listening on ${formatBindEndpoint(primaryBindTarget.host, proxyPort)}${tldLabel}${modeLabel}`
@@ -1220,16 +1232,7 @@ function startProxyServer(
     if (lanMonitor) lanMonitor.stop();
     const stopMdns = reconcileMdns(null, [], proxyPort);
     closeAuxiliaryServers();
-    try {
-      fs.unlinkSync(store.pidPath);
-    } catch {
-      // PID file may already be removed; non-fatal
-    }
-    try {
-      fs.unlinkSync(store.portFilePath);
-    } catch {
-      // Port file may already be removed; non-fatal
-    }
+    state.clearListener();
     state.reset();
     removeHostsSyncToken(store.dir);
     if (autoSyncHosts) {
@@ -1267,24 +1270,6 @@ function sudoStopOrHint(port: number): boolean {
   console.error(colors.blue("Stop it with:"));
   console.error(colors.cyan("  Run portless proxy stop as Administrator"));
   return false;
-}
-
-/** Read a state file, returning null only when it does not exist. */
-function readStateFile(file: string): string | null {
-  return readProxyStateFile(file);
-}
-
-/** Remove a state file only while its contents still match the expected value. */
-function removeStateFileIfMatches(file: string, expected: string): boolean {
-  const current = readStateFile(file);
-  if (current === null) return true;
-  if (current !== expected) return false;
-  try {
-    fs.unlinkSync(file);
-  } catch (err: unknown) {
-    if (!isErrnoException(err) || err.code !== "ENOENT") throw err;
-  }
-  return true;
 }
 
 /** The kernel's state letters for a live PID, or null when they cannot be read. */
@@ -1346,17 +1331,16 @@ async function identifyRecordedProxy(
 
 /** Clear the port file and runtime markers once the proxy process is gone. */
 async function clearProxyStateAfterStop(store: RouteStore, proxyPort: number): Promise<boolean> {
-  if (!removeStateFileIfMatches(store.portFilePath, String(proxyPort))) {
-    console.error(
-      colors.red(`Port file changed to ${readStateFile(store.portFilePath)}; leaving it in place.`)
-    );
+  const state = new ProxyState(store.dir);
+  if (!state.removePortIfMatches(proxyPort)) {
+    console.error(colors.red(`Port file changed to ${state.readRawPort()}; leaving it in place.`));
     return false;
   }
   if (await isProxyRunning(proxyPort)) {
     console.error(colors.red(`Proxy restarted on port ${proxyPort}; leaving its state in place.`));
     return false;
   }
-  new ProxyState(store.dir).reset();
+  state.reset();
   return true;
 }
 
@@ -1469,19 +1453,18 @@ async function forgetProxy(
   proxyPort: number,
   pid: number | null
 ): Promise<boolean> {
-  const unchanged =
-    pid === null
-      ? !fs.existsSync(store.pidPath)
-      : removeStateFileIfMatches(store.pidPath, String(pid));
+  const state = new ProxyState(store.dir);
+  const unchanged = pid === null ? !state.hasPidFile() : state.removePidIfMatches(pid);
   if (unchanged) return clearProxyStateAfterStop(store, proxyPort);
   console.error(
-    colors.red(`Proxy PID file changed to ${readStateFile(store.pidPath)}; leaving it in place.`)
+    colors.red(`Proxy PID file changed to ${state.readRawPid()}; leaving it in place.`)
   );
   return false;
 }
 
 async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): Promise<boolean> {
   try {
+    const state = new ProxyState(store.dir);
     const proxy = await readRecordedProxy(store, proxyPort);
     switch (proxy.state) {
       case "stopped":
@@ -1498,7 +1481,7 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
       case "mismatched":
         console.error(
           colors.red(
-            `PID ${proxy.pid} in ${store.pidPath} is not the proxy answering on port ${proxyPort}.`
+            `PID ${proxy.pid} in ${state.pidPath} is not the proxy answering on port ${proxyPort}.`
           )
         );
         console.error(colors.blue("It was not signaled, and the proxy state is kept."));
@@ -1512,14 +1495,14 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
         return false;
       case "corrupt":
         console.error(colors.red("Corrupted PID file. Removing it."));
-        fs.unlinkSync(store.pidPath);
-        new ProxyState(store.dir).reset();
+        state.clearPid();
+        state.reset();
         return true;
       case "dead":
         console.log(colors.yellow("Proxy process is no longer running. Cleaning up stale files."));
-        fs.unlinkSync(store.pidPath);
-        fs.rmSync(store.portFilePath, { force: true });
-        new ProxyState(store.dir).reset();
+        state.clearPid();
+        state.clearPort();
+        state.reset();
         return true;
       case "unrecorded": {
         console.log(colors.yellow(`PID file is missing but port ${proxyPort} is still in use.`));
@@ -1695,108 +1678,50 @@ type EnsureProxyResult =
   | { started: false };
 
 interface ProxyDesiredState {
-  explicit: ProxyConfigExplicitness;
-  desiredConfig: ReturnType<typeof resolveProxyConfig>;
-  envTld: string;
-  envTlds: string[];
+  request: ProxyStartRequest;
+  mode: ResolvedProxyMode;
 }
 
-function readEnvProxyOptions(envTlds: string[]) {
-  return {
-    explicit: {
-      useHttps: process.env.PORTLESS_HTTPS !== undefined,
-      customCert: false,
-      lanMode: process.env.PORTLESS_LAN !== undefined,
-      lanIp: process.env.PORTLESS_LAN_IP !== undefined,
-      tlds: process.env.PORTLESS_TLD !== undefined,
-      useWildcard: process.env.PORTLESS_WILDCARD !== undefined,
-      unprivileged: process.env.PORTLESS_UNPRIVILEGED !== undefined,
-    } satisfies ProxyConfigExplicitness,
-    defaultTlds: envTlds,
-    useHttps: !isHttpsEnvDisabled(),
-    customCertPath: null,
-    customKeyPath: null,
-    lanMode: isLanEnvEnabled(),
-    lanIp: process.env.PORTLESS_LAN_IP || null,
-    tlds: envTlds,
-    useWildcard: isWildcardEnvEnabled(),
-    unprivileged: isUnprivilegedEnvEnabled(),
-  };
-}
-
-function resolveProxyDesiredState(lanMode: boolean): ProxyDesiredState {
-  const envTlds = getDefaultTlds();
-  const envTld = primaryTld(envTlds);
-  const envOptions = readEnvProxyOptions(envTlds);
-  const persistedState = new ProxyState(resolveStateDir());
-  const desiredConfig = resolveProxyConfig({
-    ...envOptions,
-    persistedLanMode: lanMode,
-    persistedUnprivileged: persistedState.readUnprivileged(),
-    persistedHttps: persistedState.readTls(),
-  });
-  return { explicit: envOptions.explicit, desiredConfig, envTld, envTlds };
+/** Resolve what the PORTLESS_* variables ask for against a state directory's settings. */
+function resolveProxyDesiredState(persisted: ProxySettings): ProxyDesiredState {
+  const request = parseProxyEnvRequest();
+  return { request, mode: resolveProxyMode(request, persisted) };
 }
 
 /**
- * Resolve the config and port a stopped proxy starts with, applying persisted
- * overrides unless the environment is explicit. Shared by the starter and the
- * multi-app collision preflight so both read the same effective TLDs.
+ * Decide the mode a stopped proxy starts with, keeping the port it recorded
+ * when it crashed. Shared by the starter and the multi-app collision preflight
+ * so both read the same effective TLDs.
  */
-function resolveProxyStart(desired: ProxyDesiredState): {
-  startConfig: ReturnType<typeof resolveProxyConfig>;
-  startPort: number | undefined;
-} {
-  const persistedState = new ProxyState(resolveStateDir());
-  const persistedPort = persistedState.readPort();
-  if (persistedPort === null) {
-    return { startConfig: { ...desired.desiredConfig }, startPort: undefined };
-  }
-
-  const envOptions = readEnvProxyOptions(desired.envTlds);
-  const persistedTls = persistedState.readTls();
-  const startConfig = resolveProxyConfig({
-    ...envOptions,
-    persistedLanMode: persistedState.readLanIp() !== null,
-    persistedUnprivileged: persistedState.readUnprivileged(),
-    persistedHttps: persistedTls,
-    persistedTlds: envOptions.explicit.tlds ? undefined : persistedState.readTlds(),
-    recoverCrashedState: true,
-  });
-
-  const configuredEnvPort = process.env.PORTLESS_PORT?.trim();
-  const envPort = getDefaultPort(startConfig.useHttps);
-  const persistedDefaultPort = getDefaultPort(persistedTls);
-  const startPort =
-    !configuredEnvPort && persistedPort !== envPort && persistedPort !== persistedDefaultPort
-      ? persistedPort
-      : undefined;
-
-  return { startConfig, startPort };
+function resolveProxyStart(request: ProxyStartRequest, stateDir: string): ResolvedProxyMode {
+  const persisted = new ProxyState(stateDir).read();
+  return resolveProxyMode(request, persisted, { recoverCrashedState: persisted.port !== null });
 }
 
 /**
- * Check if the proxy is running and auto-start it if needed.
- * Returns the discovered state after start, or `{ started: false }` when
- * the proxy was already up.
+ * Start the proxy when nothing is running. Fails at once when another program
+ * owns the port, or when the child exits with an error of its own.
  */
-async function ensureProxyRunning(
-  proxyPort: number,
-  tls: boolean,
-  desired: ProxyDesiredState
-): Promise<EnsureProxyResult> {
-  if (await isProxyUp(proxyPort, tls)) {
-    return { started: false };
+async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsureProxyResult> {
+  const inspection = await inspectProxy();
+  if (inspection.running) return { started: false };
+
+  const startMode = resolveProxyStart(desired.request, inspection.stateDir ?? resolveStateDir());
+  const targetCheck =
+    startMode.port === inspection.intendedPort
+      ? inspection
+      : await inspectProxy({ port: startMode.port, request: desired.request });
+  if (targetCheck.running) return { started: true, state: await discoverState() };
+  if (targetCheck.occupantIsPortless !== null) {
+    printPortOccupied(startMode.port, targetCheck.occupantPid, targetCheck.occupantIsPortless);
   }
 
-  const { startConfig, startPort } = resolveProxyStart(desired);
-
-  const effectivePort = startPort ?? getDefaultPort(startConfig.useHttps);
-  const needsSudo =
-    !startConfig.unprivileged &&
-    (await proxyPortNeedsElevation(effectivePort, startConfig.lanMode));
-  const manualStartCommand = formatProxyStartCommand(effectivePort, startConfig);
-  const fallbackStartCommand = formatProxyStartCommand(FALLBACK_PROXY_PORT, startConfig);
+  const needsSudo = await proxyPortNeedsElevation(startMode);
+  const manualStartCommand = formatProxyStartCommand(startMode);
+  const fallbackStartCommand = formatProxyStartCommand({
+    ...startMode,
+    port: FALLBACK_PROXY_PORT,
+  });
 
   const isInteractive = !!process.stdin.isTTY && !process.env.CI;
 
@@ -1815,18 +1740,20 @@ async function ensureProxyRunning(
 
   console.error(colors.gray("Starting proxy..."));
   const proxyStartConfig = buildProxyStartConfig({
-    useHttps: startConfig.useHttps,
-    customCertPath: startConfig.customCertPath,
-    customKeyPath: startConfig.customKeyPath,
-    lanMode: startConfig.lanMode,
-    lanIp: startConfig.lanIpExplicit ? startConfig.lanIp : null,
-    lanIpExplicit: startConfig.lanIpExplicit,
-    tld: startConfig.tld,
-    tlds: startConfig.tlds,
-    useWildcard: startConfig.useWildcard,
-    unprivileged: startConfig.unprivileged,
-    includePort: startPort !== undefined,
-    proxyPort: startPort,
+    useHttps: startMode.tls,
+    customCertPath: startMode.customCertPath,
+    customKeyPath: startMode.customKeyPath,
+    lanMode: startMode.lanMode,
+    lanIp: startMode.lanIpExplicit ? startMode.lanIp : null,
+    lanIpExplicit: startMode.lanIpExplicit,
+    tld: startMode.tld,
+    tlds: startMode.tlds,
+    useWildcard: startMode.useWildcard,
+    unprivileged: startMode.unprivileged,
+    bindAll: startMode.bindAll,
+    httpRedirectPort: startMode.httpRedirectPort,
+    includePort: startMode.port !== getDefaultPort(startMode.tls),
+    proxyPort: startMode.port,
   });
   const startArgs = [getEntryScript(), "proxy", "start", ...proxyStartConfig.args];
 
@@ -1835,13 +1762,18 @@ async function ensureProxyRunning(
     timeout: SUDO_SPAWN_TIMEOUT_MS,
   });
 
+  const childFailed =
+    result.error !== undefined ||
+    result.signal !== null ||
+    (result.status !== null && result.status !== 0);
+
   let discovered: Awaited<ReturnType<typeof discoverState>> | null = null;
-  if (!result.signal) {
+  if (!childFailed) {
     for (let i = 0; i < WAIT_FOR_PROXY_MAX_ATTEMPTS; i++) {
       await new Promise((r) => setTimeout(r, WAIT_FOR_PROXY_INTERVAL_MS));
-      const state = await discoverState();
-      if (await isProxyRunning(state.port)) {
-        discovered = state;
+      const info = await inspectProxy({ port: startMode.port });
+      if (info.running) {
+        discovered = await discoverState();
         break;
       }
     }
@@ -1857,7 +1789,7 @@ async function ensureProxyRunning(
       console.error(colors.gray(`Logs: ${logPath}`));
     }
     process.exit(1);
-    return { started: false }; // unreachable; helps TypeScript narrow `discovered`
+    return { started: false };
   }
 
   return { started: true, state: discovered };
@@ -1865,14 +1797,12 @@ async function ensureProxyRunning(
 
 /** Effective TLDs for hostname preflight before the proxy starts or while it is running. */
 async function resolvePreflightTlds(
-  port: number,
-  tls: boolean,
   tlds: readonly string[],
   desired: ProxyDesiredState
 ): Promise<readonly string[]> {
-  if (await isProxyUp(port, tls)) return tlds;
-  const { startConfig } = resolveProxyStart(desired);
-  return startConfig.lanMode ? ["local"] : startConfig.tlds;
+  const inspection = await inspectProxy();
+  if (inspection.running) return tlds;
+  return resolveProxyStart(desired.request, inspection.stateDir ?? resolveStateDir()).tlds;
 }
 
 /** Formats stderr progress output for app runs, hiding informational status when quiet. */
@@ -2100,7 +2030,7 @@ async function runApp(
 
   let desired: ProxyDesiredState;
   try {
-    desired = resolveProxyDesiredState(lanMode);
+    desired = resolveProxyDesiredState(new ProxyState(stateDir).read());
   } catch (err) {
     console.error(colors.red(`Error: ${(err as Error).message}`));
     process.exit(1);
@@ -2108,10 +2038,10 @@ async function runApp(
 
   // Validate the hostname before we try to auto-start the proxy.
   const nameInputs = name.baseNames.map((baseName) => ({ baseName, naming: name.naming }));
-  const preflightTlds = await resolvePreflightTlds(proxyPort, tls, tlds, desired);
+  const preflightTlds = await resolvePreflightTlds(tlds, desired);
   buildAppHostnames(nameInputs, preflightTlds, name.baseNames);
 
-  const ensureResult = await ensureProxyRunning(proxyPort, tls, desired);
+  const ensureResult = await ensureProxyRunning(desired);
 
   if (ensureResult.started) {
     proxyPort = ensureResult.state.port;
@@ -2126,34 +2056,32 @@ async function runApp(
     store.recoverCorruptRoutesFile();
     await trustProxyCaIfAllowed(stateDir, tls);
   } else {
-    const runningConfig = readCurrentProxyConfig(stateDir);
+    const runningMode = readCurrentProxyMode(stateDir);
 
     const mismatchMessages = getProxyConfigMismatchMessages(
-      desired.desiredConfig,
-      runningConfig,
-      desired.explicit
+      desired.mode,
+      runningMode,
+      desired.request,
+      { allowSubsetTlds: true }
     );
     if (mismatchMessages.length > 0) {
-      printProxyConfigMismatch(proxyPort, desired.desiredConfig, mismatchMessages);
+      printProxyConfigMismatch(proxyPort, desired.mode, mismatchMessages);
     }
-    lanMode = runningConfig.lanMode;
-    lanIp = runningConfig.lanIp;
-    tlds = runningConfig.tlds;
+    lanMode = runningMode.lanMode;
+    lanIp = runningMode.lanIp;
+    tlds = runningMode.tlds;
     reporter.status(chalk.gray("  Proxy is running"));
   }
 
   // Compute hostnames after auto-start so TLDs reflect the running proxy.
-  const hostnames = buildAppHostnames(nameInputs, tlds, name.baseNames);
+  const appTlds = desired.request.tlds ? selectAppTlds(tlds, desired.request.tlds) : tlds;
+  const hostnames = buildAppHostnames(nameInputs, appTlds, name.baseNames);
   const hostname = hostnames[0]!;
 
-  if (
-    desired.explicit.tlds &&
-    (desired.envTlds.some((envConfiguredTld, index) => envConfiguredTld !== tlds[index]) ||
-      desired.envTlds.length !== tlds.length)
-  ) {
+  if (desired.request.tlds && desired.request.tlds.some((tld) => !tlds.includes(tld))) {
     console.warn(
       chalk.yellow(
-        `Warning: PORTLESS_TLD=${desired.envTlds.join(",")} but the running proxy uses ${formatTldList(tlds)}.`
+        `Warning: PORTLESS_TLD=${desired.request.tlds.join(",")} but the running proxy uses ${formatTldList(tlds)}.`
       )
     );
   }
@@ -2221,7 +2149,9 @@ async function runApp(
   const allUrls = formatUrls(hostnames, proxyPort, tls);
   reporter.urls(allUrls);
   if (lanIp) {
-    reporter.status(chalk.green(`  LAN -> ${finalUrl}`));
+    const lanHostname =
+      hostnames.find((candidate) => isMdnsAnnouncedHostname(candidate, tlds)) ?? hostname;
+    reporter.status(chalk.green(`  LAN -> ${formatUrl(lanHostname, proxyPort, tls)}`));
     reporter.status(chalk.gray("  (accessible from other devices on the same WiFi network)\n"));
   }
 
@@ -2638,12 +2568,18 @@ const PROXY_STOP_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
   "--port": "value",
   "-p": "value",
 };
+const PROXY_STATUS_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
+  "--json": "boolean",
+};
 const PROXY_START_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
   "--foreground": "boolean",
   "--skip-trust": "boolean",
   "--unprivileged": "boolean",
+  "--bind-all": "boolean",
   "--https": "boolean",
   "--no-tls": "boolean",
+  "--no-http-redirect": "boolean",
+  "--redirect-port": "value",
   "--wildcard": "boolean",
   "--cert": "value",
   "--key": "value",
@@ -2676,10 +2612,11 @@ function buildCompletionSpec(): CompletionSpec {
       alias: { flags: Object.keys(ALIAS_FLAG_SPEC) },
       compose: { subcommands: ["up", "down"], subcommandFlags: { up: ["-d"] } },
       proxy: {
-        subcommands: ["start", "stop"],
+        subcommands: ["start", "stop", "status"],
         subcommandFlags: {
           start: Object.keys(PROXY_START_FLAG_SPEC),
           stop: Object.keys(PROXY_STOP_FLAG_SPEC),
+          status: Object.keys(PROXY_STATUS_FLAG_SPEC),
         },
       },
       service: {
@@ -2967,6 +2904,7 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless run <cmd>")}               Run a command through the proxy
   ${colors.cyan("portless <name> <cmd>")}            Run with an explicit app name
   ${colors.cyan("portless proxy start")}             Start the proxy
+  ${colors.cyan("portless proxy status [--json]")}   Show whether the proxy is running and its settings
   ${colors.cyan("portless proxy stop")}              Stop the proxy
   ${colors.cyan("portless mcp [--tools <profiles>]")} Start the stdio MCP server (2026-07-28 and legacy)
   ${colors.cyan("portless service install")}         Start proxy automatically when the OS starts
@@ -3895,7 +3833,8 @@ async function handleGet(args: string[]): Promise<void> {
       override: skipWorktree ? null : undefined,
     });
     const { dir, port, tls, tlds } = await discoverState();
-    hostname = buildHostnames({ baseName: name, naming: worktree }, tlds)[0]!;
+    const appTlds = selectAppTlds(tlds, requestedTldsFromEnv());
+    hostname = buildHostnames({ baseName: name, naming: worktree }, appTlds)[0]!;
     url = formatUrl(hostname, port, tls);
     if (requireRunning) {
       activeRoute = new RouteStore(dir).findActiveRoute(hostname);
@@ -4004,6 +3943,7 @@ async function handleEnv(args: string[]): Promise<void> {
   }
 
   const { dir, port, tls, tlds, lanMode } = await discoverState();
+  const appTlds = selectAppTlds(tlds, requestedTldsFromEnv());
   const hasTargets = name !== undefined || mappings.length > 0;
   const appConfig = hasTargets && !skipWorktree ? loadAppConfig() : null;
   const worktree = hasTargets
@@ -4013,7 +3953,7 @@ async function handleEnv(args: string[]): Promise<void> {
       })
     : null;
   const urlFor = (service: string): string => {
-    const hostname = buildHostnames({ baseName: service, naming: worktree }, tlds)[0]!;
+    const hostname = buildHostnames({ baseName: service, naming: worktree }, appTlds)[0]!;
     return formatUrl(hostname, port, tls);
   };
 
@@ -4443,21 +4383,25 @@ async function handleDoctor(args: string[]): Promise<void> {
   }
 
   const store = new RouteStore(state.dir, { onWarning: (msg) => add("warn", msg) });
-  const hasPortFile = fs.existsSync(store.portFilePath);
+  const proxyState = new ProxyState(state.dir);
+  const inspection = await inspectProxy();
+  const foreignPortlessOccupant = !inspection.running && inspection.occupantIsPortless === true;
+  const hasPortFile = proxyState.hasPortFile();
   const configuredTls = hasPortFile ? state.tls : !isHttpsEnvDisabled();
   const configuredPort = hasPortFile ? state.port : getDefaultPort(configuredTls);
   const initialProxyRunning = await isProxyRunning(state.port, state.tls);
   const probePort = initialProxyRunning || hasPortFile ? state.port : configuredPort;
   const probeTls = initialProxyRunning || hasPortFile ? state.tls : configuredTls;
-  const proxyRunning =
+  const responding =
     initialProxyRunning && probePort === state.port
       ? true
       : await isProxyRunning(probePort, probeTls);
+  const proxyRunning = responding && !foreignPortlessOccupant;
   const portListening = proxyRunning ? true : await isPortListening(probePort);
   const proxyPort = proxyRunning || portListening || hasPortFile ? probePort : configuredPort;
   const proxyTls = proxyRunning || portListening || hasPortFile ? probeTls : configuredTls;
   const currentProxyStateIsHttp = (proxyRunning || portListening || hasPortFile) && !proxyTls;
-  const proxyUsesCustomCert = proxyTls && new ProxyState(state.dir).readCustomCert();
+  const proxyUsesCustomCert = proxyTls && proxyState.readCustomCert();
   const stateExists = fs.existsSync(state.dir);
 
   const version = __VERSION__;
@@ -4527,7 +4471,13 @@ async function handleDoctor(args: string[]): Promise<void> {
     }
   }
 
-  if (proxyRunning) {
+  if (foreignPortlessOccupant) {
+    add(
+      "fail",
+      `Port ${proxyPort} is in use by another portless proxy from a different state directory.`,
+      "Stop that proxy, or start this one on another port."
+    );
+  } else if (proxyRunning) {
     add("ok", `Proxy is responding on port ${proxyPort}.`);
   } else if (portListening) {
     const pid = findPidOnPort(proxyPort);
@@ -4544,12 +4494,12 @@ async function handleDoctor(args: string[]): Promise<void> {
     );
   }
 
-  if (fs.existsSync(store.pidPath)) {
+  if (proxyState.hasPidFile()) {
     try {
-      const rawPid = readStateFile(store.pidPath) ?? "";
+      const rawPid = proxyState.readRawPid() ?? "";
       const pid = parseInt(rawPid, 10);
       if (isNaN(pid) || pid <= 0) {
-        add("fail", `Proxy PID file is invalid: ${store.pidPath}`);
+        add("fail", `Proxy PID file is invalid: ${proxyState.pidPath}`);
       } else if (!isProcessAliveForDoctor(pid)) {
         add("warn", `Proxy PID file is stale: ${pid}`, "Run: portless proxy stop");
       } else if (!proxyRunning) {
@@ -4575,7 +4525,7 @@ async function handleDoctor(args: string[]): Promise<void> {
       add("fail", `Could not read proxy PID file: ${message}`);
     }
   } else if (proxyRunning) {
-    add("warn", `Proxy is running but the PID file is missing: ${store.pidPath}`);
+    add("warn", `Proxy is running but the PID file is missing: ${proxyState.pidPath}`);
   }
 
   if (proxyUsesCustomCert) {
@@ -4781,11 +4731,14 @@ ${colors.bold("portless proxy")} - Manage the portless proxy server.
 ${colors.bold("Usage:")}
   ${colors.cyan("portless proxy start")}                Start the HTTPS proxy on port 443 (daemon)
   ${colors.cyan("portless proxy start --no-tls")}       Start without HTTPS (port 80)
-  ${colors.cyan("portless proxy start --lan")}          Enable LAN mode (mDNS, .local TLD)
+  ${colors.cyan("portless proxy start --lan")}          Enable LAN mode (mDNS, adds .local)
+  ${colors.cyan("portless proxy start --bind-all")}     Listen on all interfaces and keep the TLD
   ${colors.cyan("portless proxy start --foreground")}   Start in foreground (for debugging)
   ${colors.cyan("portless proxy start -p 1355")}        Start on a custom port (also --port)
-  ${colors.cyan("portless proxy start --unprivileged")}  Port 80 without sudo (443 with --https); plain HTTP unless --https
+  ${colors.cyan("portless proxy start --unprivileged")}  Take the port without sudo
   ${colors.cyan("portless proxy start --https")}        Serve HTTPS, even with --unprivileged or PORTLESS_HTTPS=0 (not with --no-tls)
+  ${colors.cyan("portless proxy start --no-http-redirect")}  Do not answer HTTP with a redirect to HTTPS
+  ${colors.cyan("portless proxy start --redirect-port <port>")}  Redirect HTTP to HTTPS on this port (80 by default)
   ${colors.cyan("portless proxy start --cert <path> --key <path>")}  Use a custom certificate and key
   ${colors.cyan("portless proxy start --lan --ip <address>")}  Pin the LAN IP
   ${colors.cyan("portless proxy start --skip-trust")}   Do not add the CA to the system trust store
@@ -4793,7 +4746,27 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless proxy start --tld localhost --tld test")}  Serve both TLDs
   ${colors.cyan("portless proxy start --tld dev.example.com")}  Use a multi-segment TLD (production parity)
   ${colors.cyan("portless proxy start --wildcard")}     Allow unregistered subdomains to fall back to parent (local only)
+  ${colors.cyan("portless proxy status")}               Show whether the proxy is running and its settings
+  ${colors.cyan("portless proxy status --json")}        The same as one line of JSON, for scripts
   ${colors.cyan("portless proxy stop")}                 Stop the proxy
+
+${colors.bold("Status (--json):")}
+  running            true when a portless proxy answers on its port
+  pid                Proxy process id, or null when unreadable
+  port               Proxy port while running, the intended port while stopped
+  intendedPort       The port a start would take with the current settings
+  tls                true when the proxy serves HTTPS
+  tlds               TLDs the proxy serves, e.g. ["localhost"]
+  lan                true in LAN mode
+  unprivileged       true when the proxy takes its port without sudo
+  bindAll            true when the proxy listens on all interfaces
+  httpRedirectPort   Port that redirects HTTP to HTTPS, or null when off
+  stateDir           State directory (holds ca.pem when HTTPS is on)
+  occupantPid        Process holding the port when it is not a portless proxy
+  occupantIsPortless true, false, or null when the port is free
+
+  Every field is always present. While the proxy is not running, the settings
+  are null and port reports the intended port.
 
 ${colors.bold("Stop:")}
   Signals the recorded proxy only when nothing shows it is a different
@@ -4817,23 +4790,122 @@ ${colors.bold("LAN mode (--lan):")}
   via mDNS (.local domains). Useful for testing on real mobile devices.
   Auto-detects your LAN IP and follows changes automatically, or use
   --ip to pin one.
+  With --tld, .local names are announced over mDNS and the other TLDs
+  resolve on this machine only.
   mDNS does not resolve wildcard subdomains, so --wildcard applies only to
   local clients; other devices reach explicitly registered routes.
 
+${colors.bold("Bind-all mode (--bind-all):")}
+  Listens on 0.0.0.0 and :: and accepts peers that are not this machine,
+  such as Docker containers reaching the host through host-gateway.
+  Keeps the configured TLD and does not publish mDNS records.
+  Every route becomes reachable by any machine that can reach this host,
+  so use it on trusted networks only.
+  Stopped proxies keep the mode; use PORTLESS_BIND_ALL=0 to switch back.
+
 ${colors.bold("Unprivileged mode (--unprivileged):")}
-  Binds without sudo, installs nothing, and never writes the hosts file.
+  Takes the port without sudo, installs nothing, and never writes the hosts
+  file. It binds 127.0.0.1 and ::1 when it can, and falls back to the
+  wildcard address only when the loopback bind is refused, in which case it
+  still serves loopback peers alone.
   Stopped proxies keep unprivileged mode and its HTTPS choice for auto-start
   and bare proxy start. Pass --unprivileged without --https, or pass --no-tls,
   to return to plain HTTP; use PORTLESS_UNPRIVILEGED=0 to switch back.
+
+${colors.bold("HTTP redirect (--redirect-port, --no-http-redirect):")}
+  With HTTPS, the proxy answers plain HTTP on port 80 by redirecting to
+  HTTPS. --redirect-port moves that listener and --no-http-redirect turns it
+  off. A stopped proxy forgets both, so the next start redirects on port 80.
 `);
 }
 
-async function handleProxy(args: string[]): Promise<void> {
-  if (args[1] && args[1] !== "start" && args[1] !== "stop") {
-    throw new UsageError(`Unknown proxy subcommand "${args[1]}".`, ["See: portless proxy --help"]);
+function printProxyStatusHelp(): void {
+  console.log(`
+${colors.bold("portless proxy status")} - Report the proxy without changing anything.
+
+${colors.bold("Usage:")}
+  ${colors.cyan("portless proxy status")}         Show whether the proxy is running and its settings
+  ${colors.cyan("portless proxy status --json")}  Print the same report as one line of JSON
+
+${colors.bold("Options:")}
+  --json                 Print one line of JSON with every field present
+  --help, -h             Show this help
+
+Exits 0 whether the proxy is running or stopped, so scripts can read the
+report without handling a missing proxy as an error.
+`);
+}
+
+/** `portless proxy status [--json]`: report the proxy without changing anything. */
+async function handleProxyStatus(args: string[]): Promise<void> {
+  const rest = args.slice(2);
+  if (rest.includes("--help") || rest.includes("-h")) {
+    printProxyStatusHelp();
+    return;
   }
-  if (!args[1]) {
+  const parsed = parseCommandArgs("proxy status", rest, PROXY_STATUS_FLAG_SPEC, 0);
+  const status = toProxyStatus(await inspectProxy());
+
+  if (parsed.has("--json")) {
+    console.log(JSON.stringify(status));
+    return;
+  }
+
+  console.log(colors.bold("portless proxy"));
+  console.log(`  Running: ${status.running ? "yes" : "no"}`);
+  if (status.running) {
+    console.log(`  PID: ${status.pid ?? "unknown"}`);
+    console.log(`  Port: ${status.port}`);
+  } else {
+    console.log(`  Intended port: ${status.intendedPort}`);
+    if (status.occupantIsPortless === false) {
+      console.log(
+        `  Port occupant: ${
+          status.occupantPid === null
+            ? "another process (not a portless proxy)"
+            : `PID ${status.occupantPid} (not a portless proxy)`
+        }`
+      );
+    } else if (status.occupantIsPortless === true) {
+      console.log(
+        `  Port occupant: ${
+          status.occupantPid === null
+            ? "another portless proxy (different state directory)"
+            : `PID ${status.occupantPid} (another portless proxy)`
+        }`
+      );
+    }
+  }
+  if (status.running) {
+    console.log(`  HTTPS: ${status.tls ? "yes" : "no"}`);
+    console.log(`  TLDs: ${formatTldList(status.tlds ?? [])}`);
+    console.log(`  LAN mode: ${status.lan ? "yes" : "no"}`);
+    console.log(`  Unprivileged: ${status.unprivileged ? "yes" : "no"}`);
+    console.log(`  Bind all interfaces: ${status.bindAll ? "yes" : "no"}`);
+    console.log(`  Bind: ${status.bind ?? "unknown"}`);
+    if (status.tls) {
+      console.log(
+        `  HTTP redirect port: ${status.httpRedirectPort === null ? "disabled" : status.httpRedirectPort}`
+      );
+    }
+  }
+  console.log(`  State directory: ${status.stateDir ?? "unknown"}`);
+}
+
+async function handleProxy(args: string[]): Promise<void> {
+  const subcommand = args[1];
+  if (subcommand && subcommand !== "start" && subcommand !== "stop" && subcommand !== "status") {
+    throw new UsageError(`Unknown proxy subcommand "${subcommand}".`, [
+      "See: portless proxy --help",
+    ]);
+  }
+  if (!subcommand) {
     printProxyHelp();
+    return;
+  }
+
+  if (subcommand === "status") {
+    await handleProxyStatus(args);
     return;
   }
 
@@ -4870,7 +4942,6 @@ async function handleProxy(args: string[]): Promise<void> {
   applyLanFlags(startFlags);
   const isForeground = startFlags.has("--foreground");
   const skipTrust = startFlags.has("--skip-trust");
-  const hasUnprivilegedFlag = startFlags.has("--unprivileged");
 
   // HTTPS is on by default. Disable with --no-tls or PORTLESS_HTTPS=0.
   const hasHttpsFlag = startFlags.has("--https");
@@ -4880,21 +4951,14 @@ async function handleProxy(args: string[]): Promise<void> {
     ]);
   }
   const hasNoTls = startFlags.has("--no-tls") || (!hasHttpsFlag && isHttpsEnvDisabled());
-  const wantHttps = !hasNoTls;
 
-  let customCertPath = startFlags.value("--cert") ?? null;
-  let customKeyPath = startFlags.value("--key") ?? null;
+  const customCertPath = startFlags.value("--cert") ?? null;
+  const customKeyPath = startFlags.value("--key") ?? null;
   if (!customCertPath !== !customKeyPath) {
     throw new UsageError("--cert and --key must be used together.");
   }
 
-  // Custom cert/key implies HTTPS
-  let useHttps = wantHttps || !!(customCertPath && customKeyPath);
-
-  // Parse --port / -p flag. When not set, default to the protocol-standard
-  // port (443 for HTTPS, 80 for HTTP) so URLs are clean.
-  let hasExplicitPort = false;
-  let proxyPort = getDefaultPort(useHttps);
+  let explicitPort: number | undefined;
   const portValue = startFlags.value("--port") ?? startFlags.value("-p");
   if (portValue !== undefined) {
     const parsed = parsePort(portValue);
@@ -4903,94 +4967,76 @@ async function handleProxy(args: string[]): Promise<void> {
         "Port must be between 1 and 65535.",
       ]);
     }
-    proxyPort = parsed;
-    hasExplicitPort = true;
+    explicitPort = parsed;
   }
+  const hasExplicitPort = explicitPort !== undefined;
 
-  // Parse --tld flags
-  let tlds: string[];
-  try {
-    tlds = getDefaultTlds();
-  } catch (err) {
-    console.error(colors.red(`Error: ${(err as Error).message}`));
-    process.exit(1);
-  }
   const tldFlagValues = startFlags.values("--tld");
+  let flagTlds: string[] | undefined;
   if (tldFlagValues.length > 0) {
     try {
-      tlds = normalizeTlds(tldFlagValues.flatMap((value) => parseTldList(value)));
+      flagTlds = normalizeTlds(tldFlagValues.flatMap((value) => parseTldList(value)));
     } catch (err) {
       throw new UsageError((err as Error).message, ["See: portless proxy start --help"]);
     }
   }
-  let tld = primaryTld(tlds);
-  // Parse --wildcard flag (disables the default strict subdomain matching)
-  const useWildcard = startFlags.has("--wildcard") || isWildcardEnvEnabled();
 
-  const explicit: ProxyConfigExplicitness = {
-    useHttps:
-      hasHttpsFlag ||
-      hasNoTls ||
-      customCertPath !== null ||
-      customKeyPath !== null ||
-      process.env.PORTLESS_HTTPS !== undefined,
-    customCert: customCertPath !== null || customKeyPath !== null,
-    lanMode: process.env.PORTLESS_LAN !== undefined,
-    lanIp: process.env.PORTLESS_LAN_IP !== undefined,
-    tlds: tldFlagValues.length > 0 || process.env.PORTLESS_TLD !== undefined,
-    useWildcard: startFlags.has("--wildcard") || process.env.PORTLESS_WILDCARD !== undefined,
-    unprivileged: hasUnprivilegedFlag || process.env.PORTLESS_UNPRIVILEGED !== undefined,
-  };
-
-  // Resolve state directory based on the port
-  let stateDir = resolveStateDir();
-  let persistedLanMode = new ProxyState(stateDir).readLanIp() !== null;
-  let runningPort: number | null = null;
-  if (!hasExplicitPort) {
-    const currentState = await discoverState();
-    persistedLanMode = currentState.lanMode;
-    if (
-      (await isProxyRunning(currentState.port)) ||
-      (!!process.env.PORTLESS_STATE_DIR && (await isPortListening(currentState.port)))
-    ) {
-      runningPort = currentState.port;
-      proxyPort = currentState.port;
-      stateDir = currentState.dir;
+  const noHttpRedirect = startFlags.has("--no-http-redirect");
+  const redirectPortValue = startFlags.value("--redirect-port");
+  if (noHttpRedirect && redirectPortValue !== undefined) {
+    throw new UsageError("--no-http-redirect and --redirect-port cannot be used together.", [
+      "See: portless proxy start --help",
+    ]);
+  }
+  let cliHttpRedirect: null | number | undefined;
+  if (noHttpRedirect) {
+    cliHttpRedirect = null;
+  } else if (redirectPortValue !== undefined) {
+    const redirectPort = parsePort(redirectPortValue);
+    if (redirectPort === null) {
+      throw new UsageError(`Invalid port number: ${redirectPortValue}`, [
+        "Port must be between 1 and 65535.",
+      ]);
     }
+    cliHttpRedirect = redirectPort;
   }
-  const persistedState = new ProxyState(stateDir);
-  const desiredConfig = resolveProxyConfig({
-    persistedLanMode,
-    persistedUnprivileged: persistedState.readUnprivileged(),
-    persistedHttps: persistedState.readTls(),
-    explicit,
-    defaultTlds: getDefaultTlds(),
-    useHttps: wantHttps || !!(customCertPath && customKeyPath),
-    customCertPath,
-    customKeyPath,
-    lanMode: isLanEnvEnabled(),
-    lanIp: process.env.PORTLESS_LAN_IP || null,
-    tlds,
-    useWildcard,
-    unprivileged: hasUnprivilegedFlag || isUnprivilegedEnvEnabled(),
+
+  let request: ProxyStartRequest;
+  try {
+    request = {
+      ...parseProxyEnvRequest(),
+      ...(hasHttpsFlag ? { tls: true } : hasNoTls ? { tls: false } : {}),
+      ...(customCertPath && customKeyPath ? { customCertPath, customKeyPath } : {}),
+      ...(flagTlds ? { tlds: flagTlds } : {}),
+      ...(explicitPort !== undefined ? { port: explicitPort } : {}),
+      ...(startFlags.has("--unprivileged") ? { unprivileged: true } : {}),
+      ...(startFlags.has("--bind-all") ? { bindAll: true } : {}),
+      ...(startFlags.has("--wildcard") ? { useWildcard: true } : {}),
+      ...(cliHttpRedirect !== undefined ? { httpRedirect: cliHttpRedirect } : {}),
+    };
+  } catch (err) {
+    console.error(colors.red(`Error: ${(err as Error).message}`));
+    process.exit(1);
+  }
+  const inspection = await inspectProxy({
+    port: hasExplicitPort ? explicitPort : undefined,
+    request,
   });
-  const lanMode = desiredConfig.lanMode;
-  useHttps = desiredConfig.useHttps;
-  customCertPath = desiredConfig.customCertPath;
-  customKeyPath = desiredConfig.customKeyPath;
-  tld = desiredConfig.tld;
-  tlds = desiredConfig.tlds;
-  const desiredWildcard = desiredConfig.useWildcard;
-  const desiredUnprivileged = desiredConfig.unprivileged;
-  let lanIp: string | null = desiredConfig.lanIpExplicit ? desiredConfig.lanIp : null;
+  const stateDir = inspection.stateDir ?? resolveStateDir();
+  const persisted = new ProxyState(stateDir).read();
+  const effectiveRequest =
+    !hasExplicitPort && inspection.running ? { ...request, port: inspection.port } : request;
+  const desiredMode = resolveProxyMode(effectiveRequest, persisted, {
+    recoverCrashedState: !hasExplicitPort && !inspection.running && persisted.port !== null,
+  });
+  let lanIp: string | null = desiredMode.lanIpExplicit ? desiredMode.lanIp : null;
 
-  if (!hasExplicitPort && runningPort === null) {
-    proxyPort = getDefaultPort(useHttps);
-    stateDir = resolveStateDir();
-  }
-
-  const savedPort = new ProxyState(stateDir).readPort();
-  if (savedPort !== null && savedPort !== proxyPort && (await isProxyRunning(savedPort))) {
+  const savedPort = persisted.port;
+  if (
+    savedPort !== null &&
+    savedPort !== desiredMode.port &&
+    (await inspectProxy({ port: savedPort })).running
+  ) {
     console.error(
       colors.red(`Error: A proxy is already running on port ${savedPort} for this state directory.`)
     );
@@ -4998,27 +5044,25 @@ async function handleProxy(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  if (lanMode && tldFlagValues.length > 0) {
-    const userTlds = tldFlagValues.join(", ");
-    if (userTlds !== "local") {
-      console.warn(
-        chalk.yellow(
-          `Warning: --lan forces .local TLD (mDNS requirement). Ignoring --tld ${userTlds}.`
-        )
-      );
-    }
+  if (desiredMode.lanMode && desiredMode.tlds.some((tld) => tld !== "local")) {
+    const localOnly = desiredMode.tlds.filter((tld) => tld !== "local");
+    console.log(
+      colors.gray(
+        `LAN mode announces .local names over mDNS. ${formatTldList(localOnly)} names resolve on this machine only.`
+      )
+    );
   }
 
-  for (const configuredTld of tlds) {
+  for (const configuredTld of desiredMode.tlds) {
     const riskyReason = getRiskyTldReason(configuredTld);
-    if (riskyReason && !lanMode) {
+    if (riskyReason && (!desiredMode.lanMode || configuredTld !== "local")) {
       console.warn(colors.yellow(`Warning: .${configuredTld}: ${riskyReason}`));
     }
   }
 
   const syncExplicitlyOn =
     process.env.PORTLESS_SYNC_HOSTS === "1" || process.env.PORTLESS_SYNC_HOSTS === "true";
-  if (desiredUnprivileged && syncExplicitlyOn) {
+  if (desiredMode.unprivileged && syncExplicitlyOn) {
     console.error(
       colors.red("Error: PORTLESS_SYNC_HOSTS=1 cannot be combined with unprivileged mode.")
     );
@@ -5035,11 +5079,14 @@ async function handleProxy(args: string[]): Promise<void> {
   }
 
   const syncDisabled =
-    desiredUnprivileged ||
+    desiredMode.unprivileged ||
     process.env.PORTLESS_SYNC_HOSTS === "0" ||
     process.env.PORTLESS_SYNC_HOSTS === "false";
-  const nonDefaultTlds = tlds.filter((configuredTld) => configuredTld !== DEFAULT_TLD);
-  if (nonDefaultTlds.length > 0 && !lanMode && syncDisabled) {
+  const nonDefaultTlds = desiredMode.tlds.filter(
+    (configuredTld) =>
+      configuredTld !== DEFAULT_TLD && !(desiredMode.lanMode && configuredTld === "local")
+  );
+  if (nonDefaultTlds.length > 0 && syncDisabled) {
     console.warn(
       colors.yellow(
         `Warning: ${formatTldList(nonDefaultTlds)} domains require ${HOSTS_DISPLAY} entries to resolve to 127.0.0.1.`
@@ -5054,27 +5101,38 @@ async function handleProxy(args: string[]): Promise<void> {
   });
   store.recoverCorruptRoutesFile();
 
-  // Check if already running. Plain HTTP check detects both TLS and non-TLS
-  // proxies because the TLS-enabled proxy accepts plain HTTP via byte-peeking.
-  const proxyRunning = runningPort !== null || (await isProxyRunning(proxyPort));
-  if (proxyRunning) {
-    const runningConfig = readCurrentProxyConfig(stateDir);
-    const mismatchMessages = getProxyConfigMismatchMessages(desiredConfig, runningConfig, explicit);
+  const targetInspect =
+    inspection.running && (!hasExplicitPort || inspection.port === desiredMode.port)
+      ? inspection
+      : desiredMode.port === inspection.intendedPort && !inspection.running
+        ? inspection
+        : await inspectProxy({ port: desiredMode.port, request });
+  if (targetInspect.running) {
+    const runningPort = targetInspect.port;
+    const runningMode = readCurrentProxyMode(stateDir);
+    const mismatchMessages = getProxyConfigMismatchMessages(desiredMode, runningMode, request);
     if (mismatchMessages.length > 0) {
-      printProxyConfigMismatch(proxyPort, desiredConfig, mismatchMessages);
+      printProxyConfigMismatch(runningPort, desiredMode, mismatchMessages);
     }
     if (isForeground) {
       return;
     }
-    const portFlag = proxyPort !== getDefaultPort(useHttps) ? ` -p ${proxyPort}` : "";
-    console.log(colors.yellow(`Proxy is already running on port ${proxyPort}.`));
+    const portFlag = runningPort !== getDefaultPort(desiredMode.tls) ? ` -p ${runningPort}` : "";
+    console.log(colors.yellow(`Proxy is already running on port ${runningPort}.`));
     console.log(
       colors.blue(`To restart: portless proxy stop${portFlag} && portless proxy start${portFlag}`)
     );
     return;
   }
+  if (targetInspect.occupantIsPortless !== null) {
+    printPortOccupied(
+      desiredMode.port,
+      targetInspect.occupantPid,
+      targetInspect.occupantIsPortless
+    );
+  }
 
-  if (lanMode) {
+  if (desiredMode.lanMode) {
     const mdnsSupport = isMdnsSupported();
     if (!mdnsSupport.supported) {
       console.error(
@@ -5108,78 +5166,74 @@ async function handleProxy(args: string[]): Promise<void> {
     delete process.env[INTERNAL_LAN_IP_ENV];
   }
 
-  const resolvedConfig: ProxyConfig = {
-    ...desiredConfig,
-    useHttps,
-    customCertPath,
-    customKeyPath,
-    lanMode,
-    lanIp: desiredConfig.lanIpExplicit ? lanIp : null,
-    lanIpExplicit: desiredConfig.lanIpExplicit,
-    tld,
-    tlds,
-    useWildcard: desiredWildcard,
-    unprivileged: desiredUnprivileged,
-  };
-
   const isRoot = (process.getuid?.() ?? -1) === 0;
 
   // Unprivileged mode never elevates and never falls back to another port:
   // either the platform lets this process bind the port, or we say exactly
   // what to change and stop (scripted runs must not get a different URL).
-  if (desiredUnprivileged && !isWindows && !isRoot) {
-    const check = canBindWithoutRoot(proxyPort);
+  if (desiredMode.elevation === "never" && !isWindows && !isRoot) {
+    const check = canBindWithoutRoot(desiredMode.port);
     if (!check.ok) {
       console.error(colors.red(`Error: ${check.reason}`));
       if (process.platform === "linux") {
         console.error(colors.blue("Allow it once per machine:"));
         console.error(
-          colors.cyan(`  sudo sysctl -w net.ipv4.ip_unprivileged_port_start=${proxyPort}`)
+          colors.cyan(`  sudo sysctl -w net.ipv4.ip_unprivileged_port_start=${desiredMode.port}`)
         );
       }
       console.error(colors.blue("Or start without --unprivileged to elevate with sudo."));
       process.exit(1);
     }
-  }
-
-  // Privileged ports require root on Unix unless the platform grants the bind.
-  // Auto-elevate with sudo only when a probe bind fails with EACCES.
-  if (!desiredUnprivileged && (await proxyPortNeedsElevation(proxyPort, lanMode))) {
-    const startArgs = [
+  } else if (await proxyPortNeedsElevation(desiredMode)) {
+    const elevatedArgs = [
       process.execPath,
       getEntryScript(),
       "proxy",
       "start",
       ...buildProxyStartConfig({
-        useHttps,
-        customCertPath,
-        customKeyPath,
-        lanMode,
-        lanIp: desiredConfig.lanIpExplicit ? lanIp : null,
-        lanIpExplicit: desiredConfig.lanIpExplicit,
-        tld,
-        tlds,
-        useWildcard: desiredWildcard,
+        useHttps: desiredMode.tls,
+        customCertPath: desiredMode.customCertPath,
+        customKeyPath: desiredMode.customKeyPath,
+        lanMode: desiredMode.lanMode,
+        lanIp: desiredMode.lanIpExplicit ? lanIp : null,
+        lanIpExplicit: desiredMode.lanIpExplicit,
+        tld: desiredMode.tld,
+        tlds: desiredMode.tlds,
+        useWildcard: desiredMode.useWildcard,
+        unprivileged: desiredMode.unprivileged,
+        bindAll: desiredMode.bindAll,
+        httpRedirectPort: desiredMode.httpRedirectPort,
         foreground: isForeground,
         includePort: true,
-        proxyPort,
+        proxyPort: desiredMode.port,
       }).args,
     ];
-    const recoveryCommand = formatProxyStartCommand(proxyPort, resolvedConfig);
+    const recoveryCommand = formatProxyStartCommand(desiredMode);
 
     console.log(
-      colors.yellow(`Port ${proxyPort} requires elevated privileges. Requesting sudo...`)
+      colors.yellow(`Port ${desiredMode.port} requires elevated privileges. Requesting sudo...`)
     );
     if (fs.existsSync(store.dir)) store.ensureDir();
-    const result = spawnSync("sudo", ["env", ...collectPortlessEnvArgs(), ...startArgs], {
-      stdio: "inherit",
-      timeout: SUDO_SPAWN_TIMEOUT_MS,
-    });
+    const result = spawnSync(
+      "sudo",
+      [
+        "env",
+        ...collectPortlessEnvArgs(
+          process.env,
+          new Set(["PORTLESS_HTTP_REDIRECT", "PORTLESS_REDIRECT_PORT"])
+        ),
+        ...elevatedArgs,
+      ],
+      {
+        stdio: "inherit",
+        timeout: SUDO_SPAWN_TIMEOUT_MS,
+      }
+    );
 
     if (result.status === 0) {
       if (!isForeground) {
-        if (await waitForProxy(proxyPort)) {
-          console.log(colors.green(`Proxy started on port ${proxyPort}.`));
+        if (await waitForProxy(desiredMode.port)) {
+          console.log(colors.green(`Proxy started on port ${desiredMode.port}.`));
         } else {
           console.error(colors.red("Proxy process started but is not responding."));
           const logPath = path.join(resolveStateDir(), "proxy.log");
@@ -5200,7 +5254,7 @@ async function handleProxy(args: string[]): Promise<void> {
         : `exited with status ${result.status}`;
     console.error(
       colors.red(
-        `Error: Port ${proxyPort} requires elevated privileges, but sudo elevation failed: ${failure}.`
+        `Error: Port ${desiredMode.port} requires elevated privileges, but sudo elevation failed: ${failure}.`
       )
     );
     console.error(colors.blue("Resolve the sudo error, then rerun the requested startup:"));
@@ -5210,7 +5264,7 @@ async function handleProxy(args: string[]): Promise<void> {
 
   // Prepare TLS options if HTTPS is requested
   let tlsMode: { cert: Buffer; key: Buffer } | "managed" | undefined;
-  if (useHttps) {
+  if (desiredMode.tls) {
     store.ensureDir();
     if (customCertPath && customKeyPath) {
       try {
@@ -5241,13 +5295,13 @@ async function handleProxy(args: string[]): Promise<void> {
       }
     } else {
       console.error(colors.gray("Ensuring TLS certificates..."));
-      const certs = ensureCerts(stateDir, { tlds });
+      const certs = ensureCerts(stateDir, { tlds: desiredMode.tlds });
       if (certs.caGenerated) {
         console.error(colors.green("Generated local CA certificate."));
       }
 
       if (!skipTrust) {
-        if (desiredUnprivileged) {
+        if (desiredMode.unprivileged) {
           const trust = inspectTrust(stateDir);
           if (trust.state !== "trusted") {
             if (trust.stores.system !== "trusted") {
@@ -5313,16 +5367,22 @@ async function handleProxy(args: string[]): Promise<void> {
   // Foreground mode: run the proxy directly in this process
   if (isForeground) {
     console.log(chalk.blue.bold("\nportless proxy\n"));
-    startProxyServer(
+    const canBindLoopback =
+      desiredMode.unprivileged && desiredMode.peers === "loopback"
+        ? await canBindProxyPort(desiredMode.port, LOOPBACK_BIND_TARGETS)
+        : true;
+    const runtimeMode = resolveProxyMode(effectiveRequest, persisted, {
+      recoverCrashedState: !hasExplicitPort && !inspection.running && persisted.port !== null,
+      canBindLoopback,
+      mdnsSupported: isMdnsSupported().supported,
+    });
+    await startProxyServer({
       store,
-      proxyPort,
-      tld,
-      tlds,
+      mode: runtimeMode,
       tlsMode,
       lanIp,
-      desiredWildcard ? false : undefined,
-      desiredUnprivileged
-    );
+      strict: desiredMode.useWildcard ? false : undefined,
+    });
     return;
   }
 
@@ -5337,27 +5397,32 @@ async function handleProxy(args: string[]): Promise<void> {
       "proxy",
       "start",
       ...buildProxyStartConfig({
-        useHttps,
-        customCertPath,
-        customKeyPath,
-        lanMode,
-        lanIp: desiredConfig.lanIpExplicit ? lanIp : null,
-        lanIpExplicit: desiredConfig.lanIpExplicit,
-        tld,
-        tlds,
-        useWildcard: desiredWildcard,
-        unprivileged: desiredUnprivileged,
+        useHttps: desiredMode.tls,
+        customCertPath: desiredMode.customCertPath,
+        customKeyPath: desiredMode.customKeyPath,
+        lanMode: desiredMode.lanMode,
+        lanIp: desiredMode.lanIpExplicit ? lanIp : null,
+        lanIpExplicit: desiredMode.lanIpExplicit,
+        tld: desiredMode.tld,
+        tlds: desiredMode.tlds,
+        useWildcard: desiredMode.useWildcard,
+        unprivileged: desiredMode.unprivileged,
+        bindAll: desiredMode.bindAll,
+        httpRedirectPort: desiredMode.httpRedirectPort,
         foreground: true,
         includePort: true,
-        proxyPort,
+        proxyPort: desiredMode.port,
         skipTrust: true,
       }).args,
     ];
 
+    const daemonEnv = { ...process.env };
+    delete daemonEnv.PORTLESS_HTTP_REDIRECT;
+    delete daemonEnv.PORTLESS_REDIRECT_PORT;
     const child = spawn(process.execPath, daemonArgs, {
       detached: true,
       stdio: ["ignore", logFd, logFd],
-      env: process.env,
+      env: daemonEnv,
       windowsHide: true,
     });
     child.unref();
@@ -5366,7 +5431,7 @@ async function handleProxy(args: string[]): Promise<void> {
   }
 
   // Wait for proxy to be ready
-  if (!(await waitForProxy(proxyPort, undefined, undefined, useHttps))) {
+  if (!(await waitForProxy(desiredMode.port, undefined, undefined, desiredMode.tls))) {
     console.error(colors.red("Proxy failed to start (timed out waiting for it to listen)."));
     console.error(colors.blue("Try starting the proxy in the foreground to see the error:"));
     console.error(colors.cyan("  portless proxy start --foreground"));
@@ -5376,18 +5441,29 @@ async function handleProxy(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const proto = useHttps ? "HTTPS/2" : "HTTP";
-  console.log(chalk.green(`${proto} proxy started on port ${proxyPort}`));
+  const proto = desiredMode.tls ? "HTTPS/2" : "HTTP";
+  console.log(chalk.green(`${proto} proxy started on port ${desiredMode.port}`));
   // The daemon syncs the routes that were already persisted; its own output only
   // reaches proxy.log, so report here where the user is.
   const persistedHostnames = store.loadRoutes().map((route) => route.hostname);
-  await reportHostsSyncHere(persistedHostnames, proxyPort, useHttps, lanMode);
-  if (lanMode && lanIp) {
+  await reportHostsSyncHere(
+    persistedHostnames,
+    desiredMode.port,
+    desiredMode.tls,
+    desiredMode.lanMode
+  );
+  if (desiredMode.lanMode && lanIp) {
     console.log(chalk.green(`LAN mode active. IP: ${lanIp}`));
     console.log(describeMdnsDiscovery());
-    if (useHttps && !(customCertPath && customKeyPath)) {
+    if (desiredMode.tls && !(desiredMode.customCertPath && desiredMode.customKeyPath)) {
       console.log(chalk.gray("For HTTPS on devices, run: portless trust --device"));
     }
+  } else if (desiredMode.bindAll) {
+    console.log(
+      chalk.yellow(
+        "Listening on all interfaces: every route is reachable by any machine that can reach this host."
+      )
+    );
   }
 }
 
@@ -6088,7 +6164,7 @@ async function handleDefaultMulti(
   if (proxiedApps.length > 0) {
     let multiDesired: ProxyDesiredState;
     try {
-      multiDesired = resolveProxyDesiredState(false);
+      multiDesired = resolveProxyDesiredState(new ProxyState(dir).read());
     } catch (err) {
       console.error(colors.red(`Error: ${(err as Error).message}`));
       process.exit(1);
@@ -6113,12 +6189,10 @@ async function handleDefaultMulti(
         }
       }
     };
-    // A running proxy keeps its own TLDs; a stopped one starts with the same
-    // persisted/env merge ensureProxyRunning uses, with LAN normalized to .local.
-    const preflightTlds = await resolvePreflightTlds(port, tls, tlds, multiDesired);
+    const preflightTlds = await resolvePreflightTlds(tlds, multiDesired);
     checkHostnameCollisions(preflightTlds);
 
-    const ensureResult = await ensureProxyRunning(port, tls, multiDesired);
+    const ensureResult = await ensureProxyRunning(multiDesired);
     if (ensureResult.started) {
       dir = ensureResult.state.dir;
       port = ensureResult.state.port;
@@ -6138,13 +6212,15 @@ async function handleDefaultMulti(
     await trustProxyCaIfAllowed(dir, tls);
   }
 
+  const appTlds = selectAppTlds(tlds, requestedTldsFromEnv());
+
   if (turboStarter) {
     await runWithTurbo(
       wsRoot,
       dir,
       port,
       tls,
-      tlds,
+      appTlds,
       lanMode,
       scriptName,
       turboStarter,
@@ -6155,7 +6231,7 @@ async function handleDefaultMulti(
       noStdin
     );
   } else {
-    await runWithDirectSpawn(dir, port, tls, tlds, lanMode, proxiedApps, taskApps, reporter);
+    await runWithDirectSpawn(dir, port, tls, appTlds, lanMode, proxiedApps, taskApps, reporter);
   }
 }
 
@@ -7024,18 +7100,17 @@ async function allocateComposePorts(
 async function composeUp(source: ComposeModel, globals: string[], rest: string[]): Promise<never> {
   let state = await discoverState();
   const ensured = await ensureProxyRunning(
-    state.port,
-    state.tls,
-    resolveProxyDesiredState(state.lanMode)
+    resolveProxyDesiredState(new ProxyState(state.dir).read())
   );
   if (ensured.started) {
     state = ensured.state;
     await trustProxyCaIfAllowed(state.dir, state.tls);
   } else {
-    const running = readCurrentProxyConfig(state.dir);
+    const running = readCurrentProxyMode(state.dir);
     state = { ...state, tlds: running.tlds, lanMode: running.lanMode, lanIp: running.lanIp };
   }
   const { dir, port: proxyPort, tls, tlds, lanMode } = state;
+  const appTlds = selectAppTlds(tlds, requestedTldsFromEnv());
   const store = new RouteStore(dir);
 
   const project = source.name;
@@ -7044,9 +7119,9 @@ async function composeUp(source: ComposeModel, globals: string[], rest: string[]
   assertUniqueProjectLabel(dir, project);
 
   const planOpts = {
-    hostnamesFor: (name: string) => buildHostnames(name, tlds),
+    hostnamesFor: (name: string) => buildHostnames(name, appTlds),
     urlFor: (hostname: string) => formatUrl(hostname, proxyPort, tls),
-    viteAllowedHosts: formatViteAllowedHosts(tlds),
+    viteAllowedHosts: formatViteAllowedHosts(appTlds),
   };
   // Plan once to learn the routed ports, then again with their fixed host ports.
   const keyOf = (service: string, target: number): string => `${service}:${target}`;

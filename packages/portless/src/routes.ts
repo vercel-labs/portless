@@ -3,7 +3,6 @@ import * as net from "node:net";
 import * as path from "node:path";
 import colors from "./colors.js";
 import { DEFAULT_APP_PORT_RANGE, type AppPortStrategy } from "./config.js";
-import { PID_FILE, PORT_FILE, START_FILE } from "./proxy-state.js";
 import {
   tailscaleShareFromRoute,
   tailscaleShareKey,
@@ -369,17 +368,11 @@ export class RouteStore {
   /** The state directory path. */
   readonly dir: string;
   private readonly routesPath: string;
-  readonly pidPath: string;
-  readonly portFilePath: string;
-  readonly startTimePath: string;
   private readonly onWarning: (message: string) => void;
 
   constructor(dir: string, options?: { onWarning?: (message: string) => void }) {
     this.dir = dir;
     this.routesPath = path.join(dir, ROUTES_FILE);
-    this.pidPath = path.join(dir, PID_FILE);
-    this.portFilePath = path.join(dir, PORT_FILE);
-    this.startTimePath = path.join(dir, START_FILE);
     this.onWarning = options?.onWarning ?? ((message) => console.warn(colors.yellow(message)));
   }
 

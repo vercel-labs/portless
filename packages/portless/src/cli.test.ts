@@ -21,6 +21,7 @@ import {
   writeHostsSyncToken,
 } from "./hosts-sync-auth.js";
 import { COMMAND_NAMES } from "./commands.js";
+import { DEFAULT_HTTP_REDIRECT_PORT } from "./proxy-state.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "../dist/cli.js");
@@ -4743,7 +4744,7 @@ describe("CLI", { timeout: 15_000 }, () => {
     // A sysctl such as ip_unprivileged_port_start=0 (the Docker default)
     // grants the bind, so portless correctly never reaches sudo.
     async function privilegedPortIsGranted(): Promise<boolean> {
-      return canBindProxyPort(443, getProxyBindTargets(false));
+      return canBindProxyPort(443, getProxyBindTargets("loopback"));
     }
 
     function cleanupRecordedProxy(stateDir: string): void {
@@ -5097,13 +5098,13 @@ describe("CLI", { timeout: 15_000 }, () => {
       }
     );
 
-    it.skipIf(process.platform === "win32")("warns when --lan and --tld are both provided", () => {
+    it.skipIf(process.platform === "win32")("serves .local beside --tld in LAN mode", () => {
       // Use an empty PATH so the mDNS check fails early, causing the
       // process to exit without needing a running proxy server (spawnSync
       // blocks the parent event loop, preventing a fake server from responding).
       const emptyPath = fs.mkdtempSync(path.join(os.tmpdir(), "portless-empty-path-"));
       try {
-        const { status, stderr } = run(
+        const { status, stdout } = run(
           ["proxy", "start", "--lan", "--tld", "test", "--ip", "192.168.1.42"],
           {
             env: {
@@ -5114,8 +5115,9 @@ describe("CLI", { timeout: 15_000 }, () => {
           }
         );
         expect(status).toBe(1);
-        expect(stderr).toContain("--lan forces .local TLD");
-        expect(stderr).toContain("Ignoring --tld test");
+        expect(stdout).toContain(
+          "LAN mode announces .local names over mDNS. .test names resolve on this machine only."
+        );
       } finally {
         fs.rmSync(emptyPath, { recursive: true, force: true });
       }
@@ -6435,15 +6437,16 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(stop.stdout).toContain("Proxy stopped");
     });
 
-    it("binds the wildcard address and remembers the mode with --unprivileged", async () => {
+    it("binds loopback and remembers the mode with --unprivileged", async () => {
       const start = run(["proxy", "start", "--unprivileged"], { env: proxyEnv() });
       expect(start.status).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
 
       expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(true);
       const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
-      expect(log).toContain(`listening on 0.0.0.0:${testPort}`);
-      expect(log).toContain("(unprivileged, loopback peers only)");
+      expect(log).toContain(`listening on 127.0.0.1:${testPort}`);
+      expect(log).toContain("(unprivileged)");
+      expect(log).not.toContain("loopback peers only");
 
       const stop = run(["proxy", "stop"], { env: proxyEnv() });
       expect(stop.status).toBe(0);
@@ -6647,7 +6650,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       await waitForHttpHeader(testPort, "X-Portless", "1");
       expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
       expect(fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8")).toContain(
-        `HTTP proxy listening on 0.0.0.0:${testPort}`
+        `HTTP proxy listening on 127.0.0.1:${testPort}`
       );
     });
 
@@ -6809,6 +6812,533 @@ describe("CLI", { timeout: 15_000 }, () => {
       });
       expect(stop.status).toBe(0);
       expect(stop.stdout).toContain("Proxy stopped");
+    });
+  });
+
+  describe("proxy status", () => {
+    let tmpDir: string;
+    let testPort: number;
+
+    const statusEnv = () => ({
+      PORTLESS_PORT: String(testPort),
+      PORTLESS_HTTPS: "0",
+      PORTLESS_STATE_DIR: tmpDir,
+    });
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-status-"));
+      testPort = await getFreePort();
+    });
+
+    afterEach(() => {
+      run(["proxy", "stop"], { env: statusEnv() });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("reports a stopped proxy and exits 0", () => {
+      const { status, stdout } = run(["proxy", "status"], { env: statusEnv() });
+      expect(status).toBe(0);
+      expect(stdout).toContain("Running: no");
+      expect(stdout).toContain(`Intended port: ${testPort}`);
+      expect(stdout).toContain(`State directory: ${tmpDir}`);
+    });
+
+    it("reports a stopped proxy as one JSON line with every field", () => {
+      const { status, stdout } = run(["proxy", "status", "--json"], { env: statusEnv() });
+      expect(status).toBe(0);
+      expect(stdout.trim().split("\n")).toHaveLength(1);
+      expect(JSON.parse(stdout)).toMatchObject({
+        running: false,
+        pid: null,
+        port: testPort,
+        intendedPort: testPort,
+        tls: null,
+        tlds: null,
+        lan: null,
+        unprivileged: null,
+        bindAll: null,
+        bind: null,
+        httpRedirectPort: null,
+        stateDir: tmpDir,
+        occupantPid: null,
+        occupantIsPortless: null,
+      });
+    });
+
+    it("reports a running proxy", async () => {
+      expect(run(["proxy", "start"], { env: statusEnv() }).status).toBe(0);
+      await waitForHttpHeader(testPort, "X-Portless", "1");
+      const { status, stdout } = run(["proxy", "status"], { env: statusEnv() });
+      expect(status).toBe(0);
+      expect(stdout).toContain("Running: yes");
+      expect(stdout).toContain(`Port: ${testPort}`);
+      expect(stdout).toContain("HTTPS: no");
+      expect(stdout).toContain("Bind all interfaces: no");
+      const json = JSON.parse(run(["proxy", "status", "--json"], { env: statusEnv() }).stdout);
+      expect(json.running).toBe(true);
+      expect(json.unprivileged).toBe(false);
+      expect(json.bind).toBe("loopback");
+    });
+
+    it("names the process holding the port when it is not a proxy", async () => {
+      const foreign = http.createServer((_req, res) => res.end("not portless"));
+      await new Promise<void>((resolve) => foreign.listen(testPort, "127.0.0.1", resolve));
+      try {
+        const { status, stdout } = run(["proxy", "status"], { env: statusEnv() });
+        expect(status).toBe(0);
+        expect(stdout).toContain("Running: no");
+        expect(stdout).toContain("(not a portless proxy)");
+        const json = JSON.parse(run(["proxy", "status", "--json"], { env: statusEnv() }).stdout);
+        expect(json.occupantIsPortless).toBe(false);
+      } finally {
+        foreign.close();
+      }
+    });
+
+    it("rejects an unknown flag with exit code 2", () => {
+      const { status, stderr } = run(["proxy", "status", "--nope"], { env: statusEnv() });
+      expect(status).toBe(2);
+      expect(stderr).toContain("Unknown flag");
+    });
+  });
+
+  describe("a port held by another state directory's proxy", () => {
+    let tmpDir: string;
+    let otherDir: string;
+    let otherProxy: Awaited<ReturnType<typeof startMockProxy>>;
+    let testPort: number;
+
+    const otherEnv = () => ({
+      PORTLESS_PORT: String(testPort),
+      PORTLESS_HTTPS: "0",
+      PORTLESS_STATE_DIR: tmpDir,
+    });
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-other-state-"));
+      otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-other-owner-"));
+      otherProxy = await startMockProxy(otherDir);
+      testPort = otherProxy.port;
+    });
+
+    afterEach(async () => {
+      await stopChild(otherProxy.child);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(otherDir, { recursive: true, force: true });
+    });
+
+    it("reports the occupant instead of a running proxy", () => {
+      const json = JSON.parse(run(["proxy", "status", "--json"], { env: otherEnv() }).stdout);
+      expect(json).toMatchObject({
+        running: false,
+        pid: null,
+        tls: null,
+        bind: null,
+        occupantIsPortless: true,
+      });
+
+      const { stdout } = run(["proxy", "status"], { env: otherEnv() });
+      expect(stdout).toContain("Running: no");
+      expect(stdout).toContain("another portless proxy");
+    });
+
+    it("refuses proxy start without claiming the other proxy is this one", () => {
+      const { status, stdout, stderr } = run(["proxy", "start", "-p", String(testPort)], {
+        env: otherEnv(),
+      });
+
+      expect(status).toBe(1);
+      expect(stderr).toContain("another portless proxy");
+      expect(stderr).toContain("different state directory");
+      expect(stdout + stderr).not.toContain("Proxy is already running");
+    });
+
+    it("refuses to run an app against the other state directory's proxy", () => {
+      const { status, stderr } = run(["run", "--name", "otherapp", "echo", "hi"], {
+        env: otherEnv(),
+        cwd: tmpDir,
+      });
+
+      expect(status).toBe(1);
+      expect(stderr).toContain("another portless proxy");
+      expect(stderr).toContain("different state directory");
+    });
+
+    it("fails the doctor port check", () => {
+      const { status, stdout } = run(["doctor", "--json"], { env: otherEnv() });
+
+      expect(status).toBe(1);
+      const report = JSON.parse(stdout);
+      const failures = report.findings.filter((f: { status: string }) => f.status === "fail");
+      expect(
+        failures.some((finding: { message: string }) =>
+          finding.message.includes("another portless proxy from a different state directory")
+        )
+      ).toBe(true);
+    });
+  });
+
+  describe("proxy start bind and redirect options", () => {
+    let tmpDir: string;
+    let homeDir: string;
+    let testPort: number;
+
+    const proxyEnv = () => ({
+      PORTLESS_PORT: String(testPort),
+      PORTLESS_HTTPS: "0",
+      PORTLESS_STATE_DIR: tmpDir,
+    });
+    const tlsEnv = () => ({
+      ...proxyEnv(),
+      PORTLESS_HTTPS: undefined,
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+    });
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-proxy-options-"));
+      homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-home-"));
+      testPort = await getFreePort();
+    });
+
+    afterEach(() => {
+      run(["proxy", "stop"], { env: proxyEnv() });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    });
+
+    it("listens on all interfaces with --bind-all and records the mode", async () => {
+      const start = run(["proxy", "start", "--bind-all"], { env: proxyEnv() });
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+      await waitForHttpHeader(testPort, "X-Portless", "1");
+      const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
+      expect(log).toContain(`listening on 0.0.0.0:${testPort}`);
+      expect(log).toContain("(all interfaces)");
+      expect(fs.existsSync(path.join(tmpDir, "proxy.bind-all"))).toBe(true);
+      expect(start.stdout).toContain("Listening on all interfaces");
+      const json = JSON.parse(run(["proxy", "status", "--json"], { env: proxyEnv() }).stdout);
+      expect(json.bindAll).toBe(true);
+      expect(json.bind).toBe("wildcard");
+      expect(run(["proxy", "status"], { env: proxyEnv() }).stdout).toContain("Bind: wildcard");
+    });
+
+    it("records a loopback bind for an unprivileged proxy", async () => {
+      const start = run(["proxy", "start", "--unprivileged", "--no-tls", "-p", String(testPort)], {
+        env: proxyEnv(),
+      });
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+      await waitForHttpHeader(testPort, "X-Portless", "1");
+
+      const json = JSON.parse(run(["proxy", "status", "--json"], { env: proxyEnv() }).stdout);
+      expect(json.unprivileged).toBe(true);
+      expect(json.bind).toBe("loopback");
+      expect(run(["proxy", "status"], { env: proxyEnv() }).stdout).toContain("Bind: loopback");
+    });
+
+    it("rejects bind-all against a running loopback proxy", () => {
+      const start = run(["proxy", "start"], { env: proxyEnv() });
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+      const { status, stderr } = run(["proxy", "start", "--bind-all"], { env: proxyEnv() });
+      expect(status).toBe(1);
+      expect(stderr).toContain("requested bind-all mode");
+    });
+
+    it("rejects loopback-only binding against a running bind-all proxy", () => {
+      const start = run(["proxy", "start", "--bind-all"], { env: proxyEnv() });
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+      const { status, stderr } = run(["proxy", "start"], {
+        env: { ...proxyEnv(), PORTLESS_BIND_ALL: "0" },
+      });
+      expect(status).toBe(1);
+      expect(stderr).toContain("requested loopback-only binding");
+    });
+
+    it("rejects --no-http-redirect together with --redirect-port", () => {
+      const { status, stderr } = run(
+        ["proxy", "start", "--no-http-redirect", "--redirect-port", "8080"],
+        { env: proxyEnv() }
+      );
+      expect(status).toBe(2);
+      expect(stderr).toContain("cannot be used together");
+    });
+
+    it("redirects HTTP to HTTPS on a custom redirect port and reports it", async () => {
+      const redirectPort = await getFreePort();
+      const env = tlsEnv();
+      try {
+        const start = run(
+          ["proxy", "start", "--https", "--skip-trust", "--redirect-port", String(redirectPort)],
+          { env }
+        );
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        let redirected: { status: number | undefined; location: string } | null = null;
+        for (let attempt = 0; attempt < 40 && redirected === null; attempt++) {
+          try {
+            redirected = await new Promise<{ status: number | undefined; location: string }>(
+              (resolve, reject) => {
+                const req = http.get({ hostname: "127.0.0.1", port: redirectPort }, (res) => {
+                  res.resume();
+                  resolve({ status: res.statusCode, location: String(res.headers.location) });
+                });
+                req.on("error", reject);
+              }
+            );
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+        }
+
+        expect(redirected?.status).toBe(302);
+        expect(redirected?.location).toContain(`:${testPort}`);
+        const json = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+        expect(json.httpRedirectPort).toBe(redirectPort);
+      } finally {
+        run(["proxy", "stop"], { env: proxyEnv() });
+      }
+    }, 30_000);
+
+    it("records HTTP redirect as disabled with --no-http-redirect", async () => {
+      const env = tlsEnv();
+      try {
+        const start = run(["proxy", "start", "--https", "--skip-trust", "--no-http-redirect"], {
+          env,
+        });
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+        expect(fs.readFileSync(path.join(tmpDir, "proxy.redirect-port"), "utf-8")).toBe("0");
+        const json = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+        expect(json.httpRedirectPort).toBeNull();
+      } finally {
+        run(["proxy", "stop"], { env: proxyEnv() });
+      }
+    }, 30_000);
+
+    it("records the redirect as disabled when every redirect listener fails", async () => {
+      const redirectPort = await getFreePort();
+      const occupied: http.Server[] = [];
+      const occupy = (host: string): Promise<http.Server | null> =>
+        new Promise<http.Server | null>((resolve) => {
+          const server = http.createServer((_req, res) => res.end("occupied"));
+          server.once("error", () => resolve(null));
+          server.listen(redirectPort, host, () => resolve(server));
+        });
+      const ipv4 = await occupy("127.0.0.1");
+      const ipv6 = await occupy("::1");
+      if (ipv4) occupied.push(ipv4);
+      if (ipv6) occupied.push(ipv6);
+      const env = tlsEnv();
+      try {
+        const start = run(
+          ["proxy", "start", "--https", "--skip-trust", "--redirect-port", String(redirectPort)],
+          { env }
+        );
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        let reported: number | null | undefined;
+        for (let attempt = 0; attempt < 40; attempt++) {
+          reported = JSON.parse(
+            run(["proxy", "status", "--json"], { env }).stdout
+          ).httpRedirectPort;
+          if (reported === null) break;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        expect(reported).toBeNull();
+      } finally {
+        run(["proxy", "stop"], { env: proxyEnv() });
+        for (const server of occupied) {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+      }
+    }, 30_000);
+
+    it("ignores an inherited redirect port when the flag asks for the default", async () => {
+      const envRedirectPort = await getFreePort();
+      const env = { ...tlsEnv(), PORTLESS_REDIRECT_PORT: String(envRedirectPort) };
+      try {
+        const start = run(
+          [
+            "proxy",
+            "start",
+            "--https",
+            "--skip-trust",
+            "--redirect-port",
+            String(DEFAULT_HTTP_REDIRECT_PORT),
+          ],
+          { env }
+        );
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        const json = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+        expect([null, DEFAULT_HTTP_REDIRECT_PORT]).toContain(json.httpRedirectPort);
+        const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
+        expect(log).not.toContain(`:${envRedirectPort}`);
+      } finally {
+        run(["proxy", "stop"], { env: proxyEnv() });
+      }
+    }, 30_000);
+  });
+
+  describe("proxy crash recovery", () => {
+    let tmpDir: string;
+
+    beforeEach(() => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-proxy-recovery-"));
+    });
+
+    afterEach(() => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("starts a bare proxy on the crashed port that status reports", async () => {
+      const savedPort = await getFreePort();
+      const env = { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" };
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(savedPort));
+      try {
+        const before = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+        expect(before).toMatchObject({ running: false, intendedPort: savedPort });
+
+        const start = run(["proxy", "start"], { env });
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(savedPort, "X-Portless", "1");
+
+        const after = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+        expect(after).toMatchObject({ running: true, port: savedPort, intendedPort: savedPort });
+      } finally {
+        run(["proxy", "stop", "-p", String(savedPort)], { env });
+      }
+    }, 30_000);
+  });
+
+  describe("app TLD selection", () => {
+    let tmpDir: string;
+    let testPort: number;
+
+    const env = () => ({
+      PORTLESS_PORT: String(testPort),
+      PORTLESS_HTTPS: "0",
+      PORTLESS_STATE_DIR: tmpDir,
+    });
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-app-tld-"));
+      testPort = await getFreePort();
+    });
+
+    afterEach(() => {
+      run(["proxy", "stop"], { env: env() });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("leads with the PORTLESS_TLD the proxy serves for get and env", () => {
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(testPort));
+      fs.writeFileSync(path.join(tmpDir, "proxy.tlds"), "com\nlocal\n");
+
+      expect(run(["get", "demo"], { env: env() }).stdout.trim()).toBe(
+        `http://demo.com:${testPort}`
+      );
+      expect(run(["get", "demo"], { env: { ...env(), PORTLESS_TLD: "local" } }).stdout.trim()).toBe(
+        `http://demo.local:${testPort}`
+      );
+      expect(run(["env", "demo"], { env: { ...env(), PORTLESS_TLD: "local" } }).stdout).toContain(
+        `PORTLESS_URL='http://demo.local:${testPort}'`
+      );
+    });
+
+    it("runs an app under the served TLD that PORTLESS_TLD asks for", async () => {
+      const start = run(["proxy", "start", "--tld", "com", "--tld", "local"], { env: env() });
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+      await waitForHttpHeader(testPort, "X-Portless", "1");
+      const result = run(["run", "echo", "ok"], {
+        env: { ...env(), PORTLESS_TLD: "local" },
+        cwd: tmpDir,
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout + result.stderr).toContain(`.local:${testPort}`);
+      expect(result.stderr).not.toContain("but the running proxy uses");
+    });
+
+    it("exports PORTLESS_URL and peer URLs under the served PORTLESS_TLD in workspace multi-app mode", async () => {
+      const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-ws-tld-"));
+      try {
+        fs.writeFileSync(
+          path.join(wsDir, "package.json"),
+          JSON.stringify({ name: "ws-root", private: true, workspaces: ["packages/*"] })
+        );
+        const dumpEnvScript =
+          'node -e "console.log(JSON.stringify({url:process.env.PORTLESS_URL,web:process.env.PORTLESS_URL_WEB_WS_ROOT,api:process.env.PORTLESS_URL_API_WS_ROOT}))"';
+        for (const pkg of ["web", "api"]) {
+          const pkgDir = path.join(wsDir, "packages", pkg);
+          fs.mkdirSync(pkgDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(pkgDir, "package.json"),
+            JSON.stringify({ name: pkg, scripts: { dev: dumpEnvScript } })
+          );
+        }
+
+        const start = run(["proxy", "start", "--tld", "com", "--tld", "local"], { env: env() });
+        expect(start.status, start.stdout + start.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        const result = run(["--no-worktree"], {
+          cwd: wsDir,
+          env: { ...env(), PORTLESS_TLD: "local" },
+        });
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(`"url":"http://web.ws-root.local:${testPort}"`);
+        expect(result.stdout).toContain(`"api":"http://api.ws-root.local:${testPort}"`);
+        expect(result.stdout).toContain(`"url":"http://api.ws-root.local:${testPort}"`);
+        expect(result.stdout).toContain(`"web":"http://web.ws-root.local:${testPort}"`);
+      } finally {
+        fs.rmSync(wsDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("foreign port occupant (#436)", () => {
+    let tmpDir: string;
+    let testPort: number;
+    let foreign: http.Server;
+
+    const env = () => ({
+      PORTLESS_PORT: String(testPort),
+      PORTLESS_HTTPS: "0",
+      PORTLESS_STATE_DIR: tmpDir,
+    });
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-foreign-port-"));
+      testPort = await getFreePort();
+      foreign = http.createServer((_req, res) => res.end("not portless"));
+      await new Promise<void>((resolve) => foreign.listen(testPort, "127.0.0.1", resolve));
+    });
+
+    afterEach(() => {
+      foreign.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("fails proxy start at once instead of waiting for a daemon that cannot bind", () => {
+      const startedAt = Date.now();
+      const { status, stderr } = run(["proxy", "start"], { env: env() });
+      expect(status).toBe(1);
+      expect(Date.now() - startedAt).toBeLessThan(5000);
+      expect(stderr).toContain(`Port ${testPort} is already in use by another process`);
+      expect(stderr).toContain("not a portless proxy");
+      expect(stderr).toContain("portless proxy start -p 1355");
+      expect(stderr).not.toContain("Proxy is already running");
+    });
+
+    it("fails an app run at once instead of attaching to the foreign server", () => {
+      const startedAt = Date.now();
+      const { status, stderr } = run(["run", "echo", "ok"], { env: env(), cwd: tmpDir });
+      expect(status).toBe(1);
+      expect(Date.now() - startedAt).toBeLessThan(5000);
+      expect(stderr).toContain("not a portless proxy");
+      expect(stderr).not.toContain("Proxy is already running");
     });
   });
 
@@ -7693,6 +8223,7 @@ describe("CLI", { timeout: 15_000 }, () => {
     ])("does not enable sharing when explicitly disabled: %s", async (sharingEnv) => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-share-disabled-"));
       const proxy = await startMockProxy(tmpDir);
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(proxy.port));
       try {
         const result = run(["myapp", process.execPath, "-e", "console.log('ran')"], {
           env: {
@@ -7723,6 +8254,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       async () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-dotted-service-"));
         const proxy = await startMockProxy(tmpDir);
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(proxy.port));
         const log = path.join(tmpDir, "tailscale.log");
         try {
           const status = JSON.stringify({
@@ -7759,6 +8291,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       async () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-nested-ngrok-"));
         const proxy = await startMockProxy(tmpDir);
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(proxy.port));
         const log = path.join(tmpDir, "ngrok.log");
         const childScript = path.join(tmpDir, "child.mjs");
         try {

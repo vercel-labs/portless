@@ -126,9 +126,14 @@ describe("buildArgv", () => {
       { port: 1355, noTls: true, tld: ["test", "localhost"] },
       ["proxy", "start", "-p", "1355", "--no-tls", "--tld", "test", "--tld", "localhost"],
     ],
+    ["proxy_start", { bindAll: true }, ["proxy", "start", "--bind-all"]],
+    ["proxy_start", { noHttpRedirect: true }, ["proxy", "start", "--no-http-redirect"]],
+    ["proxy_start", { redirectPort: 8080 }, ["proxy", "start", "--redirect-port", "8080"]],
     ["version", {}, ["--version"]],
     ["list", { extraArgs: ["--x"], cwd: "/tmp", timeoutMs: 5 }, ["list", "--x"]],
     ["proxy_stop", { port: 1356 }, ["proxy", "stop", "-p", "1356"]],
+    ["proxy_status", {}, ["proxy", "status"]],
+    ["proxy_status", { json: true }, ["proxy", "status", "--json"]],
     ["prune", { force: true }, ["prune", "--force"]],
   ] as const)(
     "builds %s argv without cwd or timeoutMs and appends extraArgs last",
@@ -178,6 +183,12 @@ describe("buildArgv", () => {
       expect.objectContaining({ code: -32602 })
     );
   });
+
+  it("rejects noHttpRedirect with redirectPort with -32602", () => {
+    expect(() => buildArgv("proxy_start", { noHttpRedirect: true, redirectPort: 8080 })).toThrow(
+      expect.objectContaining({ code: -32602 })
+    );
+  });
 });
 
 describe("profiles", () => {
@@ -187,6 +198,16 @@ describe("profiles", () => {
     expect(parseToolsFlag("default")).toEqual(["core"]);
     expect(() => parseToolsFlag("nope")).toThrow(/core/);
     expect(() => parseToolsFlag(" , ")).toThrow();
+  });
+
+  it("exposes the read-only proxy_status tool in the proxy profile", () => {
+    expect(TOOLS.map((t) => t.name)).toContain("proxy_status");
+    expect(PROFILES.proxy.tools).toEqual(["proxy_start", "proxy_stop", "proxy_status"]);
+    expect(TOOLS.find((t) => t.name === "proxy_status")?.annotations).toMatchObject({
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false,
+    });
   });
 
   it("lists only enabled tools: default excludes proxy, core,proxy includes it", async () => {
@@ -550,6 +571,18 @@ function commandOf(tool: ToolDef): string[] {
   return commandWords(buildArgv(tool.name, sampleArgs(tool, true)));
 }
 
+/** Tokens from setting each typed option on its own, so exclusive options never combine. */
+function emittedTokens(owner: ToolDef): string[] {
+  const required = sampleArgs(owner, true);
+  const full = sampleArgs(owner, false);
+  const tokens: string[] = [];
+  for (const key of Object.keys(owner.inputSchema.properties)) {
+    if (["cwd", "extraArgs", "timeoutMs"].includes(key)) continue;
+    tokens.push(...buildArgv(owner.name, { ...required, [key]: full[key] }));
+  }
+  return tokens;
+}
+
 function cliHelp(...args: string[]): string[] {
   const env: Record<string, string | undefined> = { ...process.env, NO_COLOR: "1" };
   delete env.PNPM_SCRIPT_SRC_DIR;
@@ -593,7 +626,7 @@ describe("CLI coverage", () => {
               .filter((t) => commandOf(t).every((word, i) => words[i] === word))
               .sort((a, b) => commandOf(b).length - commandOf(a).length)[0];
         if (!owner) continue;
-        const emitted = buildArgv(owner.name, sampleArgs(owner, false));
+        const emitted = emittedTokens(owner);
         for (const flag of line.match(/(?<=^|\s)(-p|--[a-z][a-z-]*)\b/g) ?? []) {
           const portAlias = flag === "-p" ? "--port" : flag === "--port" ? "-p" : undefined;
           if (
