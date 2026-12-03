@@ -205,7 +205,7 @@ describe("removePortlessStateFiles", () => {
     fs.writeFileSync(path.join(tmpDir, "routes.json"), "[]");
     fs.mkdirSync(path.join(tmpDir, "routes.lock"));
     fs.mkdirSync(path.join(tmpDir, "ca.lock"));
-    fs.writeFileSync(path.join(tmpDir, "ca.lock", "owner"), "1234\n");
+    fs.writeFileSync(path.join(tmpDir, "ca.lock", "leftover"), "stale lock data");
     fs.writeFileSync(path.join(tmpDir, "ca.pem"), "pem");
     fs.writeFileSync(path.join(tmpDir, "ca.trusted"), "fingerprint");
     fs.writeFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "1");
@@ -222,7 +222,7 @@ describe("removePortlessStateFiles", () => {
 
     fs.writeFileSync(path.join(tmpDir, "user-notes.txt"), "keep me");
 
-    removePortlessStateFiles(tmpDir);
+    expect(removePortlessStateFiles(tmpDir)).toEqual([]);
 
     expect(fs.existsSync(path.join(tmpDir, "routes.json"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, "routes.lock"))).toBe(false);
