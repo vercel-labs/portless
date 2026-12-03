@@ -539,6 +539,8 @@ portless completion fish > ~/.config/fish/completions/portless.fish
 
 `portless mcp [--tools <profiles>]` starts a stdio MCP server supporting MCP `2026-07-28` (`server/discover` and per-request `_meta`) as well as legacy `initialize` revisions `2025-11-25` through `2024-11-05` (including `2025-03-26` JSON-RPC batches). It defaults to `core`, which provides route listing, URL lookup, sibling environment exports, static alias management, and profile discovery. Add comma-separated `proxy`, `diagnostics`, or `all` profiles as needed. The `proxy` profile provides `proxy_start`, `proxy_stop`, and `proxy_status`. `proxy_start` accepts `bindAll` for bind-all mode and `noHttpRedirect` or `redirectPort` for the HTTP-to-HTTPS listener, and `proxy_status` returns the same report as `portless proxy status`, as one line of JSON when `json` is `true`. `default` aliases `core`, and `full` aliases `all`. The `tools_profiles` tool lists available profiles. Shared tool arguments are `cwd`, `extraArgs`, and `timeoutMs`; bad arguments (unknown or wrong type) and calls to a tool that is not enabled return a tool result with `isError: true` that explains the fix, so the model can correct its call; unknown arguments list the tool's own arguments. MCP does not run dev servers; start them with `portless run <cmd>` in a shell.
 
+The `--tools` setting does not filter skills. Use `skills/list` to discover `portless` and `oauth`, then `resources/read` on the returned URI to load the instructions. Clients without Skills over MCP can use `resources/list` instead.
+
 ```json
 { "mcpServers": { "portless": { "command": "portless", "args": ["mcp"] } } }
 ```

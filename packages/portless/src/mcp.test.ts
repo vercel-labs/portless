@@ -1,10 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse as parseYaml } from "yaml";
 import {
   TOOLS,
   PROFILES,
@@ -17,6 +19,13 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "../dist/cli.js");
+const SKILLS_DIR = path.resolve(__dirname, "../../../skills");
+
+type SkillEntry = {
+  uri: string;
+  frontmatter: { name: string; description: string; [key: string]: unknown };
+  resources: { uri: string; digest: string; size: number }[];
+};
 
 async function call(profiles: string[], method: string, params?: unknown) {
   const server = createServer(profiles);
@@ -37,6 +46,11 @@ async function call(profiles: string[], method: string, params?: unknown) {
       ttlMs: number;
       cacheScope: string;
       _meta: Record<string, unknown>;
+      skills: SkillEntry[];
+      skill: SkillEntry;
+      resources: { uri: string; name?: string; mimeType?: string; size?: number }[];
+      resourceTemplates: { uriTemplate: string }[];
+      contents: { uri: string; mimeType: string; text: string }[];
     };
     error?: { code: number; message: string; data?: unknown };
   };
@@ -289,7 +303,11 @@ describe("initialize and tools/list", () => {
     const res = await call(["core"], "initialize", { protocolVersion: "1999-01-01" });
     expect(res.result.protocolVersion).toBe("2025-11-25");
     expect(res.result.serverInfo.name).toBe("portless");
-    expect(res.result.capabilities).toEqual({ tools: {} });
+    expect(res.result.capabilities).toEqual({
+      tools: {},
+      resources: {},
+      extensions: { "io.modelcontextprotocol/skills": { directoryRead: true } },
+    });
   });
 
   it("rejects a bad cursor with -32602", async () => {
@@ -314,7 +332,11 @@ describe("modern protocol", () => {
     expect(discovered.result).toMatchObject({
       resultType: "complete",
       supportedVersions: ["2026-07-28"],
-      capabilities: { tools: {} },
+      capabilities: {
+        tools: {},
+        resources: {},
+        extensions: { "io.modelcontextprotocol/skills": { directoryRead: true } },
+      },
       cacheScope: "public",
       _meta: { [serverInfo]: server },
     });
@@ -469,6 +491,88 @@ describe("modern protocol", () => {
       _meta: { [serverInfo]: server },
     });
     expect(instance.shutdown).toBe(true);
+  });
+});
+
+describe("skills over MCP", () => {
+  const SKILL_NAMES = ["oauth", "portless"] as const;
+  const skillsExtension = { "io.modelcontextprotocol/skills": { directoryRead: true } };
+  const modern = {
+    _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {},
+    },
+  };
+  const skillUri = (name: string) => `skill://${name}/SKILL.md`;
+  function checkout(name: string) {
+    const text = fs.readFileSync(path.join(SKILLS_DIR, name, "SKILL.md"), "utf8");
+    const frontmatter = parseYaml(text.slice(4, text.indexOf("\n---", 4))) as {
+      name: string;
+      description: string;
+    };
+    return { text, frontmatter, uri: skillUri(name) };
+  }
+  it("advertises skills on modern discovery and 2025-11-25 initialize only", async () => {
+    const capabilities = { tools: {}, resources: {}, extensions: skillsExtension };
+    expect((await call(["core"], "server/discover", modern)).result.capabilities).toEqual(
+      capabilities
+    );
+    expect(
+      (await call(["core"], "initialize", { protocolVersion: "2025-11-25" })).result.capabilities
+    ).toEqual(capabilities);
+    expect(
+      (await call(["core"], "initialize", { protocolVersion: "2025-06-18" })).result.capabilities
+    ).toEqual({ tools: {}, resources: {} });
+    expect((await call(["core"], "skills/list")).result).toMatchObject({
+      resultType: "complete",
+      cacheScope: "public",
+      ttlMs: expect.any(Number),
+    });
+  });
+  it("round-trips manifests and exact checkout bytes", async () => {
+    const listed = await call(["core"], "skills/list", modern);
+    expect(listed.result.skills.map((skill) => skill.uri).sort()).toEqual(
+      SKILL_NAMES.map(skillUri).sort()
+    );
+    for (const name of SKILL_NAMES) {
+      const { text, frontmatter, uri } = checkout(name);
+      const digest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
+      const resources = [{ uri, digest, size: Buffer.byteLength(text) }];
+      const entry = { uri, frontmatter, resources };
+      expect(listed.result.skills.find((skill) => skill.uri === uri)).toEqual(entry);
+      expect((await call(["core"], "skills/get", { ...modern, uri })).result.skill).toEqual(entry);
+      expect((await call(["core"], "resources/read", { ...modern, uri })).result.contents).toEqual([
+        { uri, mimeType: "text/markdown", text },
+      ]);
+    }
+    const resources = await call(["diagnostics"], "resources/list");
+    const resourceUris = resources.result.resources.map(({ uri }) => uri).sort();
+    expect(resourceUris).toEqual(SKILL_NAMES.map(skillUri));
+    const legacyRead = await call(["core"], "resources/read", { uri: skillUri("oauth") });
+    expect(legacyRead.result).not.toHaveProperty("resultType");
+  });
+  it("reads skill directories and returns no resource templates", async () => {
+    expect(
+      (await call(["core"], "resources/directory/read", { ...modern, uri: "skill://oauth" })).result
+    ).toMatchObject({
+      resultType: "complete",
+      resources: [{ uri: skillUri("oauth"), name: "SKILL.md", mimeType: "text/markdown" }],
+    });
+    expect((await call(["core"], "resources/templates/list", modern)).result).toMatchObject({
+      resultType: "complete",
+      resourceTemplates: [],
+    });
+  });
+  it.each([
+    ["skills/get", { uri: "skill://missing/SKILL.md" }],
+    ["skills/get", { uri: "skill://oauth/../portless/SKILL.md" }],
+    ["resources/read", { uri: "skill://missing/SKILL.md" }],
+    ["resources/directory/read", { uri: skillUri("oauth") }],
+    ["resources/directory/read", { uri: "skill://missing" }],
+    ["skills/list", { cursor: "abc" }],
+    ["skills/list", { cursor: 3 }],
+  ])("rejects invalid %s input %j", async (method, params) => {
+    expect((await call(["core"], method, { ...modern, ...params })).error?.code).toBe(-32602);
   });
 });
 
