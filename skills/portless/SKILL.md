@@ -189,9 +189,9 @@ period.
 2. `portless <name> <cmd>` assigns a random free port (4000-4999) via the `PORT` env var and registers the app with the proxy
 3. The browser hits `https://<name>.localhost`; the proxy forwards to the app's assigned port
 
-Outside LAN mode, the proxy and its HTTP redirect listener bind only to the IPv4 and IPv6 loopback addresses, `127.0.0.1` and `::1`. They do not accept connections through LAN, VPN, or other network interfaces.
+Outside LAN mode, the proxy and its HTTP redirect listener bind only to the IPv4 and IPv6 loopback addresses, `127.0.0.1` and `::1`. They do not accept connections through LAN, VPN, or other network interfaces. `--bind-all` (`PORTLESS_BIND_ALL=1`) binds `0.0.0.0` and `::` and accepts peers that are not this machine, such as Docker containers reaching the host through `host-gateway`, without LAN mode, mDNS, or a TLD change. Every route becomes reachable by any machine that can reach the host, so use it on trusted networks. The mode is remembered in `proxy.bind-all` across restarts; `PORTLESS_BIND_ALL=0` switches back.
 
-With `--unprivileged` (or `PORTLESS_UNPRIVILEGED=1`) the proxy takes a port below 1024 without `sudo`: it binds the wildcard addresses, which macOS allows for non-root processes, and refuses every non-loopback peer itself. Explicit `--unprivileged` serves plain HTTP on port 80 unless `--https` is also given, because installing the CA would require a prompt. After a stop, auto-start and a bare `proxy start` remember both unprivileged mode and its HTTPS choice. Specifying `--unprivileged` again without `--https` returns to plain HTTP. With `--https` the CA is generated but not installed, so run `portless trust` once yourself. It never writes the hosts file: automatic hosts sync is off, `PORTLESS_SYNC_HOSTS=1` together with it is refused, and Safari or a custom TLD need `portless hosts sync` run once by you. Linux needs `net.ipv4.ip_unprivileged_port_start` to cover the port; portless checks and prints the sysctl command instead of falling back to another port. The mode never triggers a sudo prompt, so it suits scripts, agents and managed machines.
+With `--unprivileged` (or `PORTLESS_UNPRIVILEGED=1`) the proxy takes a port below 1024 without `sudo`. It binds `127.0.0.1` and `::1` whenever this process can bind loopback without root: on Linux when `net.ipv4.ip_unprivileged_port_start` covers the port, on Windows, and on any platform for a port of 1024 or above. When the loopback bind needs root, as on macOS below 1024, it binds the wildcard addresses and refuses every non-loopback peer itself, at accept time and again per request and per upgrade. Explicit `--unprivileged` serves plain HTTP on port 80 unless `--https` is also given, because installing the CA would require a prompt. After a stop, auto-start and a bare `proxy start` remember both unprivileged mode and its HTTPS choice. Specifying `--unprivileged` again without `--https` returns to plain HTTP. With `--https` the CA is generated but not installed, so run `portless trust` once yourself. It never writes the hosts file: automatic hosts sync is off, `PORTLESS_SYNC_HOSTS=1` together with it is refused, and Safari or a custom TLD need `portless hosts sync` run once by you. On Linux below the sysctl boundary, portless stops with the sysctl command instead of falling back to another port. The mode never triggers a sudo prompt, so it suits scripts, agents and managed machines.
 
 When portless itself returns an error, it sets `X-Portless: 1` and `Vary: Accept`. It returns 404 (`not_found`) for an unknown host, 408 (`request_timeout`) when a client stops sending a request body for more than 15 seconds, 421 (`misdirected_request`) for a misdirected request, 502 (`bad_gateway`) when the app is unreachable, 503 (`service_unavailable`) when a request waits more than 30 seconds in the per-backend queue or the queue is full at 512 waiting requests, 504 (`gateway_timeout`) when the backend takes more than 120 seconds to send response headers after the request upload finishes, and 508 (`loop_detected`) for a request loop. The body depends on the `Accept` header. Browsers (`text/html`) get an HTML page. curl, `fetch`, and other clients get JSON such as `{"error":"bad_gateway","upstream":"myapp.localhost","message":"..."}`. To distinguish a proxy-generated 408, 503, or 504 from an app response, check for `Vary: Accept` and a JSON body with `upstream` and an `error` of `request_timeout`, `service_unavailable`, or `gateway_timeout`, or a portless HTML error page. Responses from the app itself are forwarded unchanged. Hostnames outside the portless TLDs, for example a site a DNS blocklist points at 127.0.0.1, never get the app list. Over HTTPS with portless's generated certificates, portless refuses to present a certificate for them, so the TLS handshake fails. With a custom `--cert` and `--key`, on a plain HTTP proxy, or over HTTPS when only the `Host` header names such a host, the request gets 421 Misdirected Request.
 
@@ -235,6 +235,8 @@ If a wrapped command self-daemonizes (exits while its server keeps listening on 
 
 Portless stores its state (routes, PID file, port file) in `~/.portless`. When the proxy runs under sudo, this remains the invoking user's home directory so unprivileged apps and the proxy share route registrations. Override with the `PORTLESS_STATE_DIR` environment variable.
 
+With `PORTLESS_STATE_DIR` set, commands see only the proxy that directory started. A portless proxy from a different state directory still answers on the port, so `portless proxy status` reports `running: false` with `occupantIsPortless: true` and `occupantPid` naming that proxy, and `proxy start` or `portless run` exits at once with `Port <port> is already in use by another portless proxy (PID <pid>) from a different state directory.` instead of attaching to it.
+
 ### Environment variables
 
 | Variable                     | Description                                                                            |
@@ -250,7 +252,10 @@ Portless stores its state (routes, PID file, port file) in `~/.portless`. When t
 | `PORTLESS_LAN_IP`            | Pin a specific LAN IP for LAN mode                                                     |
 | `PORTLESS_TLD`               | Use one or more TLDs, single or multi-segment (e.g. localhost,dev.example.com)         |
 | `PORTLESS_WILDCARD`          | Set to `1` to allow unregistered subdomains to fall back to parent                     |
-| `PORTLESS_UNPRIVILEGED`      | Set to `1` to take a port below 1024 without sudo (same as `--unprivileged`)           |
+| `PORTLESS_UNPRIVILEGED`      | Set to `1` for a port below 1024 without sudo; binds loopback when it can              |
+| `PORTLESS_BIND_ALL`          | Set to `1` to bind `0.0.0.0` and `::` for non-loopback peers; `0` switches back        |
+| `PORTLESS_HTTP_REDIRECT`     | Set to `0` to disable the HTTP-to-HTTPS redirect listener; `1` restores it             |
+| `PORTLESS_REDIRECT_PORT`     | Port for the HTTP-to-HTTPS redirect instead of 80 (same as `--redirect-port`)          |
 | `PORTLESS_SYNC_HOSTS`        | Set to `0` to disable auto-sync of /etc/hosts (on by default)                          |
 | `PORTLESS_TAILSCALE`         | Set to `1` to share apps on your Tailscale network (same as `--tailscale`)             |
 | `PORTLESS_TAILSCALE_PORT`    | Pin a Serve port (1 to 65535) or Funnel port (443, 8443, 10000); implies `--tailscale` |
@@ -304,6 +309,8 @@ portless proxy start --lan --ip 192.168.1.42
 ```
 
 `--lan` explicitly binds the proxy to the IPv4 and IPv6 unspecified addresses, `0.0.0.0` and `::`, and advertises `<name>.local` hostnames over mDNS so devices on the same Wi-Fi can reach your apps. Portless auto-detects your LAN IP and follows network changes automatically, but you can pin a specific address with `--ip <address>` or the `PORTLESS_LAN_IP` environment variable. Set `PORTLESS_LAN=1` to default to LAN mode every time the proxy starts. Portless publishes `.local` hostnames over mDNS on macOS and Linux; on Windows, use `--tailscale`, `--ngrok`, or `--cloudflare` instead.
+
+`--lan` keeps any `--tld` or `PORTLESS_TLD` values in order and appends `.local` when it is missing, so `portless proxy start --lan --tld com` serves `myapp.com` and `myapp.local` with `.com` leading `PORTLESS_URL`. mDNS announces only the `.local` names; the other TLDs resolve on this machine through the hosts file. A bare `--lan` serves `.local` alone. An app's `PORTLESS_TLD` may name any TLD the running proxy serves to choose which one leads its `PORTLESS_URL`.
 
 Portless saves LAN mode in `proxy.lan` while the proxy runs, but only an unexpected proxy exit leaves it for auto-start. A normal `portless proxy stop` clears the saved port, TLS, TLD, and LAN settings, except an unprivileged proxy keeps unprivileged mode and its HTTPS choice for auto-start and a bare `proxy start`. Use `PORTLESS_LAN=0` for one start to switch back to `.localhost` mode. If a proxy is already running with different explicit LAN/TLS/TLD settings, portless warns and asks you to stop it first.
 
@@ -410,9 +417,9 @@ portless service status
 portless service uninstall
 ```
 
-The service uses portless defaults unless install options or `PORTLESS_*` environment variables are provided: HTTPS on port 443 with `.localhost` names. `service install` accepts proxy options including `--port`, `--no-tls`, `--lan`, `--ip`, `--tld`, `--wildcard`, `--cert`, and `--key`. Use `--state-dir <path>` or `PORTLESS_STATE_DIR=<path>` to choose where service state and logs are written.
+The service uses portless defaults unless install options or `PORTLESS_*` environment variables are provided: HTTPS on port 443 with `.localhost` names. `service install` accepts proxy options including `--port`, `--no-tls`, `--lan`, `--ip`, `--tld`, `--wildcard`, `--unprivileged`, `--bind-all`, `--no-http-redirect`, `--redirect-port`, `--cert`, and `--key`. Use `--state-dir <path>` or `PORTLESS_STATE_DIR=<path>` to choose where service state and logs are written.
 
-The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. `portless service status` reports the installed port, HTTPS mode, TLDs, LAN mode, wildcard mode, and state directory. macOS installs a root-owned service so port 443 can bind at boot. Windows installs a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
+The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. `portless service status` reports the installed port, HTTPS mode, TLDs, LAN mode, wildcard mode, bind-all mode, HTTP redirect port, and state directory. macOS installs a root-owned service so port 443 can bind at boot. Windows installs a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
 
 On Linux with Node under your home directory (nvm, fnm, volta, or mise), `portless service install` writes a systemd user service at `~/.config/systemd/user/portless.service` (or `$XDG_CONFIG_HOME/systemd/user/portless.service` when set), avoiding SELinux denials on home-directory executables. It runs as you, finds `node` at startup with `/usr/bin/env node` from your captured `PATH` (install-time Node directory as fallback), and starts at login; run `loginctl enable-linger <username>` to start at boot. Port 443 needs unprivileged port access (`net.ipv4.ip_unprivileged_port_start`) or `--port` 1024 or higher, and units retry at most 5 starts per 60 seconds.
 
@@ -459,10 +466,16 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 | `portless proxy start --tld dev.example.com`      | Use a multi-segment TLD for production-parity URLs                                  |
 | `portless proxy start --foreground`               | Start the proxy in foreground (for debugging)                                       |
 | `portless proxy start --wildcard`                 | Allow unregistered subdomains to fall back to parent route (local only in LAN mode) |
+| `portless proxy start --bind-all`                 | Bind all interfaces and accept non-loopback peers without LAN mode or mDNS          |
+| `portless proxy start --no-http-redirect`         | Do not answer HTTP with a redirect to HTTPS                                         |
+| `portless proxy start --redirect-port <number>`   | Redirect HTTP to HTTPS on a port other than 80                                      |
+| `portless proxy status`                           | Report whether the proxy is running and its settings, read-only                     |
+| `portless proxy status --json`                    | Print the same report as one line of JSON                                           |
 | `portless proxy stop`                             | Stop the proxy                                                                      |
 | `portless service install`                        | Start the HTTPS proxy when the OS starts                                            |
 | `portless service install --lan`                  | Start the service in LAN mode                                                       |
 | `portless service install --wildcard`             | Persist wildcard routing in the startup service                                     |
+| `portless service install --bind-all`             | Persist bind-all mode in the startup service                                        |
 | `portless service status`                         | Show service and proxy status                                                       |
 | `portless service uninstall`                      | Remove the startup service                                                          |
 | `portless alias <name> <port>`                    | Register a static route (e.g. for Docker containers)                                |
@@ -497,6 +510,8 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 
 `--port-var` and `--host-var` also work in zero-arg and multi-app mode. They win over `PORTLESS_PORT_VAR`, `PORTLESS_HOST_VAR`, and the config fields `portVar` and `hostVar`.
 
+`portless proxy status --json` always prints every field. `bind` is `loopback` or `wildcard` and names where the running listener binds: `127.0.0.1` and `::1` for loopback, or `0.0.0.0` and `::` for wildcard, which LAN mode, `--bind-all`, and unprivileged mode on macOS use. It is `null` while the proxy is stopped, and while a running proxy matches no state directory record. The human-readable report prints the same value as `Bind: loopback` or `Bind: wildcard`.
+
 `portless prune` keeps a process group's route and shares while any member is still running, even after the group closes its port, and records the member that survived so you can retry with `portless prune --force`. It keeps a port holder it cannot prove part of the recorded group, reporting it instead of killing it, and never signals a group it cannot verify. Prune and clean stop recorded ngrok, cloudflared, NetBird, and localtunnel tunnels only when their executable names match, including on Windows. Windows process groups are not signaled.
 
 App ports referenced by stale Tailscale Serve or Funnel records stay reserved, even after the dev server stops. Automatic assignment skips them, and fixed-port registration refuses them even with `--force`. Run `portless prune` to clean up stale shares before reusing their ports.
@@ -517,7 +532,7 @@ portless completion fish > ~/.config/fish/completions/portless.fish
 
 ## MCP server
 
-`portless mcp [--tools <profiles>]` starts a stdio MCP server supporting MCP `2026-07-28` (`server/discover` and per-request `_meta`) as well as legacy `initialize` revisions `2025-11-25` through `2024-11-05` (including `2025-03-26` JSON-RPC batches). It defaults to `core`, which provides route listing, URL lookup, sibling environment exports, static alias management, and profile discovery. Add comma-separated `proxy`, `diagnostics`, or `all` profiles as needed. `default` aliases `core`, and `full` aliases `all`. The `tools_profiles` tool lists available profiles. Shared tool arguments are `cwd`, `extraArgs`, and `timeoutMs`; bad arguments (unknown or wrong type) and calls to a tool that is not enabled return a tool result with `isError: true` that explains the fix, so the model can correct its call; unknown arguments list the tool's own arguments. MCP does not run dev servers; start them with `portless run <cmd>` in a shell.
+`portless mcp [--tools <profiles>]` starts a stdio MCP server supporting MCP `2026-07-28` (`server/discover` and per-request `_meta`) as well as legacy `initialize` revisions `2025-11-25` through `2024-11-05` (including `2025-03-26` JSON-RPC batches). It defaults to `core`, which provides route listing, URL lookup, sibling environment exports, static alias management, and profile discovery. Add comma-separated `proxy`, `diagnostics`, or `all` profiles as needed. The `proxy` profile provides `proxy_start`, `proxy_stop`, and `proxy_status`. `proxy_start` accepts `bindAll` for bind-all mode and `noHttpRedirect` or `redirectPort` for the HTTP-to-HTTPS listener, and `proxy_status` returns the same report as `portless proxy status`, as one line of JSON when `json` is `true`. `default` aliases `core`, and `full` aliases `all`. The `tools_profiles` tool lists available profiles. Shared tool arguments are `cwd`, `extraArgs`, and `timeoutMs`; bad arguments (unknown or wrong type) and calls to a tool that is not enabled return a tool result with `isError: true` that explains the fix, so the model can correct its call; unknown arguments list the tool's own arguments. MCP does not run dev servers; start them with `portless run <cmd>` in a shell.
 
 ```json
 { "mcpServers": { "portless": { "command": "portless", "args": ["mcp"] } } }
@@ -579,7 +594,7 @@ portless proxy start
 
 ### Port already in use
 
-Another process is bound to the proxy port. Either stop it first, or use a different port:
+Another process is bound to the proxy port. When the holder is not a portless proxy, portless reports the port and its PID and stops at once instead of waiting for a timeout. Either stop it first, or use a different port:
 
 ```bash
 portless proxy start -p 8080

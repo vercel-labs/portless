@@ -9,14 +9,31 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { execFileSync, execSync, spawn, type StdioOptions } from "node:child_process";
 import { HOSTS_SYNC_PATH, PORTLESS_HEADER } from "./proxy.js";
-import { DEFAULT_TLD, ProxyState, parseTldList } from "./proxy-state.js";
+import {
+  DEFAULT_HTTP_REDIRECT_PORT,
+  DEFAULT_TLD,
+  ProxyState,
+  normalizeTlds,
+  parseTldList,
+  primaryTld,
+  type ProxyBindMode,
+  type ProxySettings,
+} from "./proxy-state.js";
+import {
+  DEFAULT_HTTP_PORT,
+  DEFAULT_HTTPS_PORT,
+  parseProxyEnvRequest,
+  resolveProxyMode,
+  type ProxyBindTarget,
+  type ProxyStartRequest,
+} from "./proxy-mode.js";
 import {
   checkHostResolution,
   getManagedHostnames,
   syncHostsFile,
   type HostsResult,
 } from "./hosts.js";
-import { createLoopbackConnection, parsePort, resolveUserHome } from "./utils.js";
+import { createLoopbackConnection, isProcessAlive, parsePort, resolveUserHome } from "./utils.js";
 import {
   HOSTS_SYNC_AUTH_CHALLENGE_HEADER,
   HOSTS_SYNC_AUTH_HEADER,
@@ -26,6 +43,32 @@ import {
   isValidHostsSyncToken,
   readHostsSyncToken,
 } from "./hosts-sync-auth.js";
+
+export {
+  DEFAULT_HTTP_PORT,
+  DEFAULT_HTTPS_PORT,
+  IPV4_LOOPBACK_PROXY_HOST,
+  IPV6_LOOPBACK_PROXY_HOST,
+  IPV4_LAN_PROXY_HOST,
+  IPV6_LAN_PROXY_HOST,
+  LOOPBACK_BIND_TARGETS,
+  WILDCARD_BIND_TARGETS,
+  getProxyBindTargets,
+  parseProxyEnvRequest,
+  resolveProxyMode,
+  needsLoopbackPeerGuard,
+  isMdnsAnnouncedHostname,
+  selectAppTlds,
+} from "./proxy-mode.js";
+export type {
+  ProxyBindTarget,
+  ProxyBindMode,
+  ProxyPeerPolicy,
+  ProxyElevationPolicy,
+  ProxyStartRequest,
+  ResolveProxyModeOptions,
+  ResolvedProxyMode,
+} from "./proxy-mode.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -51,23 +94,6 @@ export const INTERNAL_LAN_IP_ENV = "PORTLESS_INTERNAL_LAN_IP";
 
 /** Internal-only flag used to pass an auto-detected LAN IP through re-exec. */
 export const INTERNAL_LAN_IP_FLAG = "--lan-ip-auto";
-
-/** Listener address used when the proxy is only accessible from this machine. */
-export const IPV4_LOOPBACK_PROXY_HOST = "127.0.0.1";
-
-/** IPv6 listener address used when the proxy is only accessible from this machine. */
-export const IPV6_LOOPBACK_PROXY_HOST = "::1";
-
-/** IPv4 listener address used when LAN mode explicitly exposes the proxy. */
-export const IPV4_LAN_PROXY_HOST = "0.0.0.0";
-
-/** IPv6 listener address used when LAN mode explicitly exposes the proxy. */
-export const IPV6_LAN_PROXY_HOST = "::";
-
-export type ProxyBindTarget = {
-  host: string;
-  ipv6Only?: boolean;
-};
 
 /**
  * @deprecated No longer used. All state now lives in USER_STATE_DIR.
@@ -196,19 +222,6 @@ function signalTrackedProcesses(
       // Already dead
     }
   }
-}
-
-/**
- * Return explicit IPv4 and IPv6 listener targets for the effective proxy mode.
- * LAN mode binds the unspecified addresses so other devices can reach the
- * proxy. Unprivileged mode binds them too, because macOS lets a non-root
- * process take a port below 1024 only on the wildcard address; the proxy
- * then refuses every peer that is not loopback itself.
- */
-export function getProxyBindTargets(lanMode: boolean, unprivileged = false): ProxyBindTarget[] {
-  return lanMode || unprivileged
-    ? [{ host: IPV4_LAN_PROXY_HOST }, { host: IPV6_LAN_PROXY_HOST, ipv6Only: true }]
-    : [{ host: IPV4_LOOPBACK_PROXY_HOST }, { host: IPV6_LOOPBACK_PROXY_HOST, ipv6Only: true }];
 }
 
 /**
@@ -455,7 +468,7 @@ export function killTree(
  * HTTPS -> 443, HTTP -> 80.
  */
 export function getProtocolPort(tls: boolean): number {
-  return tls ? 443 : 80;
+  return tls ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT;
 }
 
 /**
@@ -588,6 +601,15 @@ export function isUnprivilegedEnvEnabled(): boolean {
   return val === "1" || val === "true";
 }
 
+/**
+ * Return whether the proxy should listen on every interface without LAN mode
+ * via the PORTLESS_BIND_ALL env var.
+ */
+export function isBindAllEnvEnabled(): boolean {
+  const val = process.env.PORTLESS_BIND_ALL;
+  return val === "1" || val === "true";
+}
+
 export function buildProxyStartConfig(options: {
   useHttps: boolean;
   customCertPath?: string | null;
@@ -599,14 +621,25 @@ export function buildProxyStartConfig(options: {
   tlds?: readonly string[];
   useWildcard?: boolean;
   unprivileged?: boolean;
+  bindAll?: boolean;
+  httpRedirectPort?: number | null;
   foreground?: boolean;
   includePort?: boolean;
   proxyPort?: number;
   skipTrust?: boolean;
 }): { effectiveTld: string; effectiveTlds: string[]; args: string[] } {
-  const requestedTlds = options.tlds && options.tlds.length > 0 ? [...options.tlds] : [options.tld];
-  const effectiveTlds = options.lanMode ? ["local"] : [...new Set(requestedTlds)];
-  const effectiveTld = effectiveTlds[0] ?? DEFAULT_TLD;
+  const requestedTlds =
+    options.tlds && options.tlds.length > 0
+      ? normalizeTlds(options.tlds)
+      : normalizeTlds([options.tld]);
+  const effectiveTlds = options.lanMode
+    ? requestedTlds.includes("local")
+      ? requestedTlds
+      : requestedTlds.length === 1 && requestedTlds[0] === DEFAULT_TLD
+        ? ["local"]
+        : normalizeTlds([...requestedTlds, "local"])
+    : requestedTlds;
+  const effectiveTld = primaryTld(effectiveTlds);
   const args: string[] = [];
 
   if (options.foreground) {
@@ -636,6 +669,11 @@ export function buildProxyStartConfig(options: {
         args.push(INTERNAL_LAN_IP_FLAG, options.lanIp);
       }
     }
+    if (effectiveTlds.length > 1 || effectiveTlds[0] !== "local") {
+      for (const tld of effectiveTlds) {
+        args.push("--tld", tld);
+      }
+    }
   } else if (effectiveTlds.length > 1 || effectiveTld !== DEFAULT_TLD) {
     for (const tld of effectiveTlds) {
       args.push("--tld", tld);
@@ -650,6 +688,25 @@ export function buildProxyStartConfig(options: {
     args.push("--unprivileged");
   }
 
+  if (options.bindAll) {
+    args.push("--bind-all");
+  }
+
+  if (options.useHttps && options.httpRedirectPort !== undefined) {
+    const effectivePort = options.proxyPort ?? getProtocolPort(true);
+    const defaultRedirect =
+      effectivePort === DEFAULT_HTTP_REDIRECT_PORT ? null : DEFAULT_HTTP_REDIRECT_PORT;
+    if (options.httpRedirectPort === null && defaultRedirect !== null) {
+      args.push("--no-http-redirect");
+    } else if (
+      typeof options.httpRedirectPort === "number" &&
+      options.httpRedirectPort !== defaultRedirect &&
+      options.httpRedirectPort !== effectivePort
+    ) {
+      args.push("--redirect-port", String(options.httpRedirectPort));
+    }
+  }
+
   if (options.skipTrust) {
     args.push("--skip-trust");
   }
@@ -657,11 +714,344 @@ export function buildProxyStartConfig(options: {
   return { effectiveTld, effectiveTlds, args };
 }
 
+/** Read-only snapshot of the proxy that every status and doctor path shares. */
+export interface ProxyInspection {
+  running: boolean;
+  pid: number | null;
+  port: number;
+  settings: ProxySettings;
+  stateDir: string | null;
+  intendedPort: number;
+  occupantPid: number | null;
+  occupantIsPortless: boolean | null;
+}
+
+/** Proxy status with every key present, whether the proxy runs or not. */
+export interface ProxyStatus {
+  running: boolean;
+  pid: number | null;
+  port: number;
+  intendedPort: number;
+  tls: boolean | null;
+  tlds: string[] | null;
+  lan: boolean | null;
+  unprivileged: boolean | null;
+  bindAll: boolean | null;
+  bind: ProxyBindMode | null;
+  httpRedirectPort: number | null;
+  stateDir: string | null;
+  occupantPid: number | null;
+  occupantIsPortless: boolean | null;
+}
+
+function parseEnvRequestForInspect(env: NodeJS.ProcessEnv): ProxyStartRequest {
+  const safe: NodeJS.ProcessEnv = { ...env };
+  const port = safe.PORTLESS_PORT?.trim();
+  if (port && parsePort(port) === null) delete safe.PORTLESS_PORT;
+  const redirectPort = safe.PORTLESS_REDIRECT_PORT?.trim();
+  if (redirectPort && parsePort(redirectPort) === null) delete safe.PORTLESS_REDIRECT_PORT;
+  const httpRedirect = safe.PORTLESS_HTTP_REDIRECT?.trim();
+  if (httpRedirect === "0" || httpRedirect === "false") delete safe.PORTLESS_REDIRECT_PORT;
+  const tld = safe.PORTLESS_TLD?.trim();
+  if (tld) {
+    try {
+      parseTldList(tld, "PORTLESS_TLD");
+    } catch {
+      delete safe.PORTLESS_TLD;
+    }
+  }
+  try {
+    return parseProxyEnvRequest(safe);
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Report what the proxy is doing without writing or deleting anything. The CLI,
+ * the MCP server, and doctor all read this so they agree on one answer.
+ */
+async function inspectProxyInternal(
+  options:
+    | {
+        port?: number;
+        env?: NodeJS.ProcessEnv;
+        request?: ProxyStartRequest;
+      }
+    | undefined,
+  includeOccupant: boolean
+): Promise<ProxyInspection> {
+  const env = options?.env ?? process.env;
+  const baseRequest = options?.request ?? parseEnvRequestForInspect(env);
+  const request =
+    options?.port !== undefined ? { ...baseRequest, port: options.port } : baseRequest;
+  const defaultDir = env.PORTLESS_STATE_DIR || USER_STATE_DIR;
+  const defaultSettings = new ProxyState(defaultDir).read();
+  const intendedMode = resolveProxyMode(request, defaultSettings, {
+    recoverCrashedState: defaultSettings.port !== null,
+  });
+  const intendedPort = options?.port ?? intendedMode.port;
+  const verifyRecordedPid = (settings: ProxySettings): number | null => {
+    if (settings.pid === null || !isProcessAlive(settings.pid)) return null;
+    const liveStart = settings.startTime !== null ? getProcessStartTime(settings.pid) : null;
+    const startMatches =
+      settings.startTime === null || liveStart === null || liveStart === settings.startTime;
+    return startMatches ? settings.pid : null;
+  };
+  const isOwnedByStateDir = (
+    settings: ProxySettings,
+    port: number,
+    verifiedPid: number | null
+  ): boolean => {
+    if (settings.port !== port) return false;
+    if (settings.pid !== null && verifiedPid === null) return false;
+    return true;
+  };
+  const resolveRunningPids = (
+    settings: ProxySettings,
+    port: number,
+    existingHolders?: number[]
+  ): { pid: number | null; occupantPid: number | null } => {
+    const pid = verifyRecordedPid(settings);
+    if (!includeOccupant) return { pid, occupantPid: pid };
+    const holders = existingHolders ?? findPidsOnPort(port);
+    return { pid, occupantPid: holders[0] ?? pid };
+  };
+  const stoppedResult = async (
+    port: number,
+    stateDir: string,
+    targetIntendedPort: number
+  ): Promise<ProxyInspection> => {
+    const stopped = (occupantPid: number | null, occupantIsPortless: boolean | null) => ({
+      running: false,
+      pid: null,
+      port,
+      settings: defaultSettings,
+      stateDir,
+      intendedPort: targetIntendedPort,
+      occupantPid,
+      occupantIsPortless,
+    });
+    if (!includeOccupant) return stopped(null, null);
+    if (await isProxyRunning(port)) return stopped(findPidOnPort(port), true);
+    if (await isPortListening(port)) return stopped(findPidOnPort(port), false);
+    return stopped(null, null);
+  };
+
+  if (env.PORTLESS_STATE_DIR) {
+    const stateDir = env.PORTLESS_STATE_DIR;
+    const recordedPort = defaultSettings.port;
+    if (
+      !includeOccupant &&
+      options?.port === undefined &&
+      defaultSettings.lanIp === null &&
+      (recordedPort === null || recordedPort === intendedPort)
+    ) {
+      return {
+        running: false,
+        pid: null,
+        port: intendedPort,
+        settings: defaultSettings,
+        stateDir,
+        intendedPort,
+        occupantPid: null,
+        occupantIsPortless: null,
+      };
+    }
+    if (
+      recordedPort !== null &&
+      (options?.port === undefined || options.port === recordedPort) &&
+      (await isProxyRunning(recordedPort))
+    ) {
+      const { pid, occupantPid } = resolveRunningPids(defaultSettings, recordedPort);
+      if (isOwnedByStateDir(defaultSettings, recordedPort, pid)) {
+        return {
+          running: true,
+          pid,
+          port: recordedPort,
+          settings: defaultSettings,
+          stateDir,
+          intendedPort,
+          occupantPid,
+          occupantIsPortless: true,
+        };
+      }
+      if (recordedPort === intendedPort) {
+        return {
+          running: false,
+          pid: null,
+          port: intendedPort,
+          settings: defaultSettings,
+          stateDir,
+          intendedPort,
+          occupantPid: includeOccupant ? (occupantPid ?? findPidOnPort(intendedPort)) : null,
+          occupantIsPortless: true,
+        };
+      }
+    }
+    const targetPort = options?.port ?? intendedPort;
+    return stoppedResult(targetPort, stateDir, targetPort);
+  }
+
+  const legacySettings = new ProxyState(LEGACY_SYSTEM_STATE_DIR, {
+    followSymlinks: false,
+  }).read();
+
+  const matchAttributedRunning = async (probePort: number): Promise<ProxyInspection> => {
+    const holders = findPidsOnPort(probePort);
+    const holderPid = holders[0] ?? null;
+    const claimsProbePort = (settings: ProxySettings, verifiedPid: number | null): boolean =>
+      isOwnedByStateDir(settings, probePort, verifiedPid) ||
+      (holderPid !== null && settings.pid === holderPid && verifiedPid !== null);
+    for (const [settings, dir] of [
+      [defaultSettings, USER_STATE_DIR],
+      [legacySettings, LEGACY_SYSTEM_STATE_DIR],
+    ] as const) {
+      const { pid, occupantPid } = resolveRunningPids(settings, probePort, holders);
+      if (!claimsProbePort(settings, pid)) continue;
+      return {
+        running: true,
+        pid,
+        port: probePort,
+        settings,
+        stateDir: dir,
+        intendedPort,
+        occupantPid: occupantPid ?? holderPid,
+        occupantIsPortless: true,
+      };
+    }
+    const tls = probePort === DEFAULT_HTTPS_PORT || (await isProxyRunning(probePort, true));
+    const inferred: ProxySettings = {
+      pid: holderPid,
+      startTime: null,
+      port: probePort,
+      tls,
+      customCert: false,
+      unprivileged: false,
+      bindAll: false,
+      bind: "loopback",
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+      httpRedirectPort:
+        tls && probePort !== DEFAULT_HTTP_REDIRECT_PORT ? DEFAULT_HTTP_REDIRECT_PORT : null,
+    };
+    return {
+      running: true,
+      pid: holderPid,
+      port: probePort,
+      settings: inferred,
+      stateDir: null,
+      intendedPort,
+      occupantPid: holderPid,
+      occupantIsPortless: true,
+    };
+  };
+
+  if (options?.port !== undefined) {
+    if (await isProxyRunning(options.port)) return matchAttributedRunning(options.port);
+    return stoppedResult(options.port, USER_STATE_DIR, options.port);
+  }
+
+  if (defaultSettings.port !== null && (await isProxyRunning(defaultSettings.port))) {
+    const { pid, occupantPid } = resolveRunningPids(defaultSettings, defaultSettings.port);
+    if (isOwnedByStateDir(defaultSettings, defaultSettings.port, pid)) {
+      return {
+        running: true,
+        pid,
+        port: defaultSettings.port,
+        settings: defaultSettings,
+        stateDir: USER_STATE_DIR,
+        intendedPort,
+        occupantPid,
+        occupantIsPortless: true,
+      };
+    }
+  }
+
+  if (legacySettings.port !== null && (await isProxyRunning(legacySettings.port))) {
+    const { pid, occupantPid } = resolveRunningPids(legacySettings, legacySettings.port);
+    if (isOwnedByStateDir(legacySettings, legacySettings.port, pid)) {
+      return {
+        running: true,
+        pid,
+        port: legacySettings.port,
+        settings: legacySettings,
+        stateDir: LEGACY_SYSTEM_STATE_DIR,
+        intendedPort,
+        occupantPid,
+        occupantIsPortless: true,
+      };
+    }
+  }
+
+  const probePorts = new Set([
+    DEFAULT_HTTPS_PORT,
+    DEFAULT_HTTP_PORT,
+    FALLBACK_PROXY_PORT,
+    intendedPort,
+  ]);
+  for (const probePort of probePorts) {
+    if (await isProxyRunning(probePort)) return matchAttributedRunning(probePort);
+  }
+
+  return stoppedResult(intendedPort, USER_STATE_DIR, intendedPort);
+}
+
+/**
+ * Inspect the shared proxy read-only: report whether a portless proxy is
+ * responding, its persisted settings, the port `proxy start` would target,
+ * and any non-portless process holding that port.
+ */
+export function inspectProxy(options?: {
+  port?: number;
+  env?: NodeJS.ProcessEnv;
+  request?: ProxyStartRequest;
+}): Promise<ProxyInspection> {
+  return inspectProxyInternal(options, true);
+}
+
+/** Project an inspection to the flat status shape that `proxy status --json` prints. */
+export function toProxyStatus(inspection: ProxyInspection): ProxyStatus {
+  if (inspection.running) {
+    return {
+      running: true,
+      pid: inspection.pid,
+      port: inspection.port,
+      intendedPort: inspection.intendedPort,
+      tls: inspection.settings.tls,
+      tlds: inspection.settings.tlds,
+      lan: inspection.settings.lanIp !== null,
+      unprivileged: inspection.settings.unprivileged,
+      bindAll: inspection.settings.bindAll,
+      bind: inspection.stateDir === null ? null : inspection.settings.bind,
+      httpRedirectPort: inspection.settings.httpRedirectPort,
+      stateDir: inspection.stateDir,
+      occupantPid: inspection.occupantPid,
+      occupantIsPortless: true,
+    };
+  }
+  return {
+    running: false,
+    pid: null,
+    port: inspection.intendedPort,
+    intendedPort: inspection.intendedPort,
+    tls: null,
+    tlds: null,
+    lan: null,
+    unprivileged: null,
+    bindAll: null,
+    bind: null,
+    httpRedirectPort: null,
+    stateDir: inspection.stateDir,
+    occupantPid: inspection.occupantPid,
+    occupantIsPortless: inspection.occupantIsPortless,
+  };
+}
+
 /**
  * Discover the active proxy's state directory, port, TLS mode, TLD, LAN mode,
  * and current LAN IP when available.
- * Checks the user-level dir first, then the legacy /tmp/portless dir as a
- * read-only fallback for proxies started with older versions.
+ * Reads the same inspection every other proxy status path uses.
  */
 export async function discoverState(): Promise<{
   dir: string;
@@ -672,96 +1062,15 @@ export async function discoverState(): Promise<{
   lanMode: boolean;
   lanIp: string | null;
 }> {
-  // Env var override
-  if (process.env.PORTLESS_STATE_DIR) {
-    const dir = process.env.PORTLESS_STATE_DIR;
-    const state = new ProxyState(dir).read();
-    const port = state.port ?? getDefaultPort();
-    const running = (await isProxyRunning(port)) || (await isPortListening(port));
-    return {
-      dir,
-      port,
-      tls: state.tls,
-      tld: state.tlds[0] ?? DEFAULT_TLD,
-      tlds: state.tlds,
-      lanMode: state.lanIp !== null,
-      lanIp: running ? state.lanIp : null,
-    };
-  }
-
-  // Check user-level state first (~/.portless)
-  const userState = new ProxyState(USER_STATE_DIR);
-  const userPort = userState.readPort();
-  if (userPort !== null) {
-    // Always use plain HTTP for the liveness check. The TLS-enabled proxy
-    // accepts plain HTTP via byte-peeking, so this works for both modes and
-    // avoids TLS handshake timeouts that can cause false negatives.
-    if (await isProxyRunning(userPort)) {
-      const settings = userState.read();
-      return {
-        dir: USER_STATE_DIR,
-        port: userPort,
-        tls: settings.tls,
-        tld: settings.tlds[0] ?? DEFAULT_TLD,
-        tlds: settings.tlds,
-        lanMode: settings.lanIp !== null,
-        lanIp: settings.lanIp,
-      };
-    }
-  }
-
-  // Check legacy system-level state (/tmp/portless) for proxies started with
-  // older versions. Read-only: no root operations are performed on this path.
-  const legacyState = new ProxyState(LEGACY_SYSTEM_STATE_DIR, { followSymlinks: false });
-  const legacyPort = legacyState.readPort();
-  if (legacyPort !== null) {
-    if (await isProxyRunning(legacyPort)) {
-      const settings = legacyState.read();
-      return {
-        dir: LEGACY_SYSTEM_STATE_DIR,
-        port: legacyPort,
-        tls: settings.tls,
-        tld: settings.tlds[0] ?? DEFAULT_TLD,
-        tlds: settings.tlds,
-        lanMode: settings.lanIp !== null,
-        lanIp: settings.lanIp,
-      };
-    }
-  }
-
-  // State files didn't help. Probe well-known ports as a last resort.
-  // Standard ports first (443, 80) since those are the new defaults, then the
-  // legacy fallback port, then any PORTLESS_PORT override.
-  const configuredPort = getDefaultPort();
-  const probePorts = new Set([443, 80, FALLBACK_PROXY_PORT, configuredPort]);
-  for (const port of probePorts) {
-    if (await isProxyRunning(port)) {
-      const dir = resolveStateDir();
-      const state = new ProxyState(dir).read();
-      // When the marker is missing, infer TLS from the port:
-      // 443 is always HTTPS, 80 is always HTTP.
-      return {
-        dir,
-        port,
-        tls: state.tls || port === getProtocolPort(true),
-        tld: state.tlds[0] ?? DEFAULT_TLD,
-        tlds: state.tlds,
-        lanMode: state.lanIp !== null,
-        lanIp: state.lanIp,
-      };
-    }
-  }
-
-  const dir = resolveStateDir();
-  const state = new ProxyState(dir).read();
+  const info = await inspectProxyInternal(undefined, false);
   return {
-    dir,
-    port: configuredPort,
-    tls: state.tls,
-    tld: state.tlds[0] ?? DEFAULT_TLD,
-    tlds: state.tlds,
-    lanMode: state.lanIp !== null,
-    lanIp: null,
+    dir: info.stateDir ?? resolveStateDir(),
+    port: info.port,
+    tls: info.settings.tls,
+    tld: info.settings.tlds[0] ?? DEFAULT_TLD,
+    tlds: info.settings.tlds,
+    lanMode: info.settings.lanIp !== null,
+    lanIp: info.running ? info.settings.lanIp : null,
   };
 }
 
@@ -835,16 +1144,17 @@ function probeHostsSyncAuth(
         ...(tls ? { rejectUnauthorized: false } : {}),
       },
       (res) => {
+        const isPortless = res.headers[PORTLESS_HEADER.toLowerCase()] === "1";
         const expectedProof = token ? createHostsSyncProof(token, challenge) : null;
         const suppliedProof = res.headers[HOSTS_SYNC_AUTH_PROOF_HEADER];
         const available =
-          res.headers[PORTLESS_HEADER.toLowerCase()] === "1" &&
+          isPortless &&
           typeof suppliedProof === "string" &&
           expectedProof !== null &&
           isValidHostsSyncToken(suppliedProof) &&
           crypto.timingSafeEqual(Buffer.from(suppliedProof), Buffer.from(expectedProof));
         res.resume();
-        res.on("end", () => resolve(available ? "available" : "mute"));
+        res.on("end", () => resolve(available ? "available" : isPortless ? "mute" : "absent"));
         res.on("error", () => resolve("mute"));
       }
     );
@@ -1956,6 +2266,9 @@ const ELEVATED_PORTLESS_ENV_VARS: readonly string[] = [
   "PORTLESS_LAN",
   "PORTLESS_LAN_IP",
   "PORTLESS_UNPRIVILEGED",
+  "PORTLESS_BIND_ALL",
+  "PORTLESS_HTTP_REDIRECT",
+  "PORTLESS_REDIRECT_PORT",
   "PORTLESS_SYNC_HOSTS",
   "PORTLESS_OPENSSL_TIMEOUT_MS",
   "PORTLESS_QUIET",
