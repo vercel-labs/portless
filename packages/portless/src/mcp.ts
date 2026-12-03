@@ -21,6 +21,14 @@ import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
 import colors from "./colors.js";
 import { isWindows, killTree } from "./cli-utils.js";
+import {
+  createTaskManager,
+  DEFAULT_TASK_GRACE_MS,
+  ERROR_MISSING_CLIENT_CAPABILITY,
+  TASKS_EXTENSION_ID,
+  TaskProtocolError,
+} from "./mcp-tasks.js";
+import { DEFAULT_WAIT_TIMEOUT_MS, waitForAppReadiness } from "./readiness.js";
 import { formatProcessTunnelBinaries, formatProcessTunnelUrlFields } from "./tunnel.js";
 
 const VERSION = typeof __VERSION__ === "string" ? __VERSION__ : "0.0.0";
@@ -44,6 +52,25 @@ declare const __PORTLESS_SKILLS__: {
 }[];
 
 const SKILLS_EXTENSION = { "io.modelcontextprotocol/skills": { directoryRead: true } };
+const MODERN_EXTENSIONS = {
+  ...SKILLS_EXTENSION,
+  [TASKS_EXTENSION_ID]: {},
+};
+const LEGACY_TASKS_CAPABILITY = {
+  list: {},
+  cancel: {},
+  requests: { tools: { call: {} } },
+};
+const MAX_TASK_GRACE_MS = 60_000;
+const PROGRESS_INTERVAL_MS = 500;
+const MAX_QUEUED_CANCELLATIONS = 256;
+const SHUTDOWN_DRAIN_TIMEOUT_MS = 2_000;
+
+/** Tools handled in-process instead of spawning the CLI. */
+export const IN_PROCESS_TOOLS = new Set(["tools_profiles", "wait_ready"]);
+
+/** Tools that support MCP Task execution in 2026-07-28 and 2025-11-25. */
+export const TASK_ELIGIBLE_TOOLS = new Set(["wait_ready", "proxy_start", "doctor", "prune"]);
 function buildSkillCatalog() {
   return __PORTLESS_SKILLS__.map(({ frontmatter, text }) => {
     const directory = `skill://${frontmatter.name}`;
@@ -287,6 +314,47 @@ export const TOOLS: ToolDef[] = [
     }
   ),
   tool(
+    "wait_ready",
+    "Wait for app readiness",
+    "Wait until a named Portless app is listening, or until an optional HTTP health path responds through the Portless proxy. Evaluates an explicit readiness state machine (waiting_for_route, waiting_for_listener, waiting_for_proxy, waiting_for_http, listening, ready), wakes on route table updates, and reports the last observed state on timeout without stopping or modifying the app.",
+    {
+      name: NAME_PROPERTY,
+      noWorktree: {
+        type: "boolean",
+        description:
+          "Skip config loading and worktree naming, including PORTLESS_PREFIX and git worktree detection.",
+      },
+      path: {
+        type: "string",
+        description:
+          'Optional HTTP path to probe through the Portless proxy (must start with "/", for example "/health"). Omit to wait for an active route and listening TCP port.',
+      },
+      expectedStatus: {
+        type: "integer",
+        minimum: 100,
+        maximum: 599,
+        description:
+          "Expected HTTP status code when path is set. Defaults to any 2xx or 3xx response.",
+      },
+      cwd: SHARED_PROPERTIES.cwd,
+      timeoutMs: {
+        type: "integer",
+        minimum: 1,
+        maximum: 2147483647,
+        default: DEFAULT_WAIT_TIMEOUT_MS,
+        description: "Maximum time to wait in milliseconds.",
+      },
+    },
+    ["name"],
+    {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    true
+  ),
+  tool(
     "tools_profiles",
     "Show tool profiles",
     "Show the active tool profiles and other profiles you can enable.",
@@ -439,8 +507,8 @@ export const TOOLS: ToolDef[] = [
 /** Profile name -> description and tool names. `all` has tools: "all". Aliases are not keys here. */
 export const PROFILES: Record<string, { description: string; tools: string[] | "all" }> = {
   core: {
-    description: "Everyday route lookup and static aliases.",
-    tools: ["list", "get", "env", "alias_add", "alias_remove", "tools_profiles"],
+    description: "Everyday route lookup, readiness waits, and static aliases.",
+    tools: ["list", "get", "wait_ready", "env", "alias_add", "alias_remove", "tools_profiles"],
   },
   proxy: {
     description: "Start, stop, and inspect the shared portless proxy.",
@@ -485,6 +553,19 @@ export function parseToolsFlag(value: string): string[] {
     );
   }
   return resolved;
+}
+
+/** Parse a non-negative integer task grace window in milliseconds. */
+export function parseTaskGraceMs(value: string, source = "--task-grace-ms"): number {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${source} must be an integer between 0 and ${MAX_TASK_GRACE_MS}.`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_TASK_GRACE_MS) {
+    throw new Error(`${source} must be an integer between 0 and ${MAX_TASK_GRACE_MS}.`);
+  }
+  return parsed;
 }
 
 function fail(message: string): never {
@@ -698,12 +779,63 @@ export function toToolResult(run: { exitCode: number | null; stdout: string; std
   };
 }
 
+function readOptionalIntInRange(
+  args: Record<string, unknown>,
+  key: string,
+  min: number,
+  max: number
+): number | undefined {
+  const value = args[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    fail(`${key} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function parseWaitReadyArgs(args: Record<string, unknown>): {
+  name: string;
+  noWorktree: boolean;
+  path?: string;
+  expectedStatus?: number;
+  cwd?: string;
+  timeoutMs: number;
+} {
+  const name = readRequiredName(args, "name");
+  const noWorktree = readBoolean(args, "noWorktree") === true;
+  const probePath = readString(args, "path", false);
+  if (probePath !== undefined) {
+    if (!probePath.startsWith("/") || /[\s\r\n\0]/.test(probePath)) {
+      fail('path must start with "/" and contain no whitespace');
+    }
+  }
+  const expectedStatus = readOptionalIntInRange(args, "expectedStatus", 100, 599);
+  if (expectedStatus !== undefined && probePath === undefined) {
+    fail("expectedStatus requires path");
+  }
+  const cwd = readString(args, "cwd", false);
+  if (cwd !== undefined && cwd.length === 0) fail("cwd must not be empty");
+  const timeoutMs =
+    readOptionalIntInRange(args, "timeoutMs", 1, 2147483647) ?? DEFAULT_WAIT_TIMEOUT_MS;
+  return { name, noWorktree, path: probePath, expectedStatus, cwd, timeoutMs };
+}
+
 function runChild(
   argv: string[],
   cwd: string,
-  timeoutMs: number
-): Promise<{ exitCode: number | null; stdout: string; stderr: string } | { spawnError: string }> {
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<
+  | { exitCode: number | null; stdout: string; stderr: string }
+  | { spawnError: string }
+  | { cancelled: true }
+> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ cancelled: true });
+      return;
+    }
+
     const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
     delete env.FORCE_COLOR;
     delete env.PORTLESS;
@@ -721,6 +853,21 @@ function runChild(
     let settled = false;
     let timedOut = false;
 
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killTree(child, "SIGKILL");
+      resolve({ cancelled: true });
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
     const timer = setTimeout(() => {
       timedOut = true;
       killTree(child, "SIGKILL");
@@ -730,7 +877,7 @@ function runChild(
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       const stdout = stripVTControlCharacters(Buffer.concat(out).toString("utf8"));
       let stderr = stripVTControlCharacters(Buffer.concat(err).toString("utf8"));
       if (timedOut) {
@@ -745,7 +892,7 @@ function runChild(
     child.on("error", (error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       resolve({ spawnError: error.message });
     });
     child.on("close", finish);
@@ -777,9 +924,11 @@ function resultResponse(id: unknown, result: Record<string, unknown>): Record<st
 }
 
 type RequestEra =
-  | { kind: "modern"; version: string }
-  | { kind: "legacy" }
+  | { kind: "modern"; version: string; clientCapabilities: Record<string, unknown> }
+  | { kind: "legacy"; clientCapabilities: Record<string, unknown> }
   | { kind: "error"; response: Record<string, unknown> };
+
+type ValidRequestEra = Exclude<RequestEra, { kind: "error" }>;
 
 function isModernMessage(message: Record<string, unknown>): boolean {
   if (message.method === "server/discover") return true;
@@ -793,11 +942,20 @@ function isModernMessage(message: Record<string, unknown>): boolean {
   );
 }
 
+function isRequestId(value: unknown): value is string | number {
+  return typeof value === "string" || (typeof value === "number" && Number.isInteger(value));
+}
+
+function requestIdKey(id: string | number): string {
+  return `${typeof id}:${String(id)}`;
+}
+
 function resolveRequestEra(
   message: Record<string, unknown>,
-  method: string,
+  _method: string,
   id: unknown,
-  params: unknown
+  params: unknown,
+  legacyClientCapabilities: Record<string, unknown>
 ): RequestEra {
   if (params !== undefined && !isObject(params)) {
     return { kind: "error", response: errorResponse(id, -32602, "params must be an object") };
@@ -813,7 +971,7 @@ function resolveRequestEra(
         response: errorResponse(null, -32600, 'Invalid Request: jsonrpc must be "2.0"'),
       };
     }
-    if (!(typeof id === "string" || (typeof id === "number" && Number.isInteger(id)))) {
+    if (!isRequestId(id)) {
       return {
         kind: "error",
         response: errorResponse(null, -32600, "Invalid Request: id must be a string or integer"),
@@ -866,24 +1024,57 @@ function resolveRequestEra(
         ),
       };
     }
-    return { kind: "modern", version: requested };
+    return {
+      kind: "modern",
+      version: requested,
+      clientCapabilities: meta[META_CLIENT_CAPABILITIES] as Record<string, unknown>,
+    };
   }
-  return { kind: "legacy" };
+  return { kind: "legacy", clientCapabilities: legacyClientCapabilities };
+}
+
+function clientSupportsModernTasks(era: ValidRequestEra): boolean {
+  if (era.kind !== "modern") return false;
+  const extensions = era.clientCapabilities.extensions;
+  return isObject(extensions) && isObject(extensions[TASKS_EXTENSION_ID]);
+}
+
+function missingTasksCapabilityError(id: unknown): Record<string, unknown> {
+  return errorResponse(id, ERROR_MISSING_CLIENT_CAPABILITY, "Missing required client capability", {
+    requiredCapabilities: {
+      extensions: {
+        [TASKS_EXTENSION_ID]: {},
+      },
+    },
+  });
+}
+
+function readProgressToken(
+  params: Record<string, unknown> | undefined
+): string | number | undefined {
+  if (!params || !isObject(params._meta)) return undefined;
+  const token = params._meta.progressToken;
+  return isRequestId(token) ? token : undefined;
 }
 
 function formatResult(
-  era: Exclude<RequestEra, { kind: "error" }>,
+  era: ValidRequestEra,
   payload: Record<string, unknown>
 ): Record<string, unknown> {
-  return era.kind === "modern"
-    ? { resultType: "complete", ...payload, _meta: { [META_SERVER_INFO]: SERVER_INFO } }
-    : payload;
+  if (era.kind !== "modern") return payload;
+  const existingMeta = isObject(payload._meta) ? payload._meta : {};
+  return {
+    resultType: "complete",
+    ...payload,
+    _meta: { ...existingMeta, [META_SERVER_INFO]: SERVER_INFO },
+  };
 }
 
 function buildInstructions(profiles: string[], enabled: Set<string>): string {
   const lookup: string[] = [];
   if (enabled.has("get")) lookup.push("the get tool to find an app's URL");
   if (enabled.has("list")) lookup.push("the list tool to see active routes");
+  if (enabled.has("wait_ready")) lookup.push("the wait_ready tool to wait for an app to be ready");
   return [
     `Portless MCP server. Active profiles: ${profiles.join(", ")}.`,
     lookup.length > 0 ? `Use ${lookup.join(", ")}.` : "",
@@ -895,12 +1086,29 @@ function buildInstructions(profiles: string[], enabled: Set<string>): string {
     .join(" ");
 }
 
+/** Options for configuring an MCP server instance. */
+export interface CreateServerOptions {
+  taskGraceMs?: number;
+  emit?: (message: Record<string, unknown>) => void;
+}
+
 /** A server for the given canonical profile names. */
-export function createServer(profiles: string[]): {
+export function createServer(
+  profiles: string[],
+  options: CreateServerOptions = {}
+): {
   handleLine(line: string): Promise<string | null>;
+  close(): void;
   readonly shutdown: boolean;
 } {
   const skills = buildSkillCatalog();
+  const emit = options.emit ?? (() => {});
+  const taskGraceMs = options.taskGraceMs ?? DEFAULT_TASK_GRACE_MS;
+  const tasks = createTaskManager({ emit });
+  const inFlight = new Map<string, AbortController>();
+  const cancelledQueued = new Set<string>();
+  let legacyClientCapabilities: Record<string, unknown> = {};
+  let legacyProtocolVersion: string = LEGACY_PROTOCOL_VERSIONS[0];
   let shutdown = false;
   const enabled = new Set<string>();
   for (const profileName of profiles) {
@@ -913,6 +1121,123 @@ export function createServer(profiles: string[]): {
     }
   }
 
+  async function executeTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    execution: {
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+    } = {}
+  ): Promise<{ result: Record<string, unknown> } | { cancelled: true }> {
+    if (toolName === "tools_profiles") {
+      const summaries = Object.entries(PROFILES).map(([name, profile]) => ({
+        name,
+        description: profile.description,
+        toolCount: profile.tools === "all" ? TOOLS.length : profile.tools.length,
+        usage: `portless mcp --tools ${name}`,
+      }));
+      const text = [
+        `Active profiles: ${profiles.join(", ")}`,
+        ...summaries.map(
+          (profile) =>
+            `${profile.name}: ${profile.description} (${profile.toolCount} tools), ${profile.usage}`
+        ),
+      ].join("\n");
+      return {
+        result: {
+          content: [{ type: "text", text }],
+          structuredContent: { activeProfiles: profiles, profiles: summaries },
+          isError: false,
+        },
+      };
+    }
+
+    if (toolName === "wait_ready") {
+      const parsed = parseWaitReadyArgs(args);
+      try {
+        const outcome = await waitForAppReadiness({
+          ...parsed,
+          signal: execution.signal,
+          onStateChange: (snapshot) => {
+            if (!snapshot.ready) {
+              execution.onStatus?.(`${snapshot.phase}: ${snapshot.detail}`);
+            }
+          },
+        });
+        const summary = outcome.timedOut
+          ? `Timed out after ${outcome.elapsedMs}ms in state ${outcome.phase}: ${outcome.detail}`
+          : `${outcome.phase}: ${outcome.detail}`;
+        return {
+          result: {
+            content: [{ type: "text", text: summary }],
+            structuredContent: {
+              ready: outcome.ready,
+              state: outcome.phase,
+              name: outcome.name,
+              hostname: outcome.hostname,
+              url: outcome.url,
+              ...(outcome.port !== undefined ? { port: outcome.port } : {}),
+              ...(outcome.pid !== undefined ? { pid: outcome.pid } : {}),
+              ...(outcome.routeState !== undefined ? { routeState: outcome.routeState } : {}),
+              ...(outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}),
+              detail: outcome.detail,
+              elapsedMs: outcome.elapsedMs,
+              timedOut: outcome.timedOut,
+            },
+            isError: !outcome.ready,
+          },
+        };
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+          return { cancelled: true };
+        }
+        return {
+          result: toolErrorResult(error instanceof Error ? error.message : String(error)),
+        };
+      }
+    }
+
+    const argv = buildArgv(toolName, args);
+    const cwd = typeof args.cwd === "string" ? args.cwd : process.cwd();
+    const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : DEFAULT_TIMEOUT_MS;
+    const run = await runChild(argv, cwd, timeoutMs, execution.signal);
+    if ("cancelled" in run) return { cancelled: true };
+    if ("spawnError" in run) {
+      return {
+        result: toolErrorResult(`Failed to run portless in ${cwd}: ${run.spawnError}`),
+      };
+    }
+    return { result: toToolResult(run) };
+  }
+
+  function formatToolEntry(def: ToolDef, era: ValidRequestEra): Record<string, unknown> {
+    if (
+      era.kind === "legacy" &&
+      legacyProtocolVersion === "2025-11-25" &&
+      TASK_ELIGIBLE_TOOLS.has(def.name)
+    ) {
+      return { ...def, execution: { taskSupport: "optional" } };
+    }
+    return { ...def };
+  }
+
+  function handleCancelledNotification(params: unknown): void {
+    if (!isObject(params) || !isRequestId(params.requestId)) return;
+    const targetId = params.requestId;
+    const key = requestIdKey(targetId);
+    const controller = inFlight.get(key);
+    if (controller) {
+      controller.abort();
+      return;
+    }
+    if (tasks.unsubscribe(targetId, { sendComplete: false })) return;
+    if (cancelledQueued.size >= MAX_QUEUED_CANCELLATIONS) {
+      const oldest = cancelledQueued.values().next().value;
+      if (oldest !== undefined) cancelledQueued.delete(oldest);
+    }
+    cancelledQueued.add(key);
+  }
+
   async function handleRequest(
     message: Record<string, unknown>
   ): Promise<Record<string, unknown> | null> {
@@ -922,9 +1247,14 @@ export function createServer(profiles: string[]): {
     if (typeof method !== "string") {
       return errorResponse(hasId ? id : null, -32600, "Invalid Request");
     }
-    if (!hasId) return null;
+    if (!hasId) {
+      if (method === "notifications/cancelled") {
+        handleCancelledNotification(message.params);
+      }
+      return null;
+    }
     const params = message.params;
-    const era = resolveRequestEra(message, method, id, params);
+    const era = resolveRequestEra(message, method, id, params, legacyClientCapabilities);
     if (era.kind === "error") return era.response;
     const objectParams = isObject(params) ? params : undefined;
 
@@ -961,175 +1291,473 @@ export function createServer(profiles: string[]): {
       });
     }
 
-    switch (method) {
-      case "server/discover":
-        return resultResponse(
-          id,
-          formatResult(era, {
-            supportedVersions: [...MODERN_PROTOCOL_VERSIONS],
-            capabilities: { tools: {}, resources: {}, extensions: SKILLS_EXTENSION },
+    const reqKey = isRequestId(id) ? requestIdKey(id) : null;
+    if (reqKey && cancelledQueued.delete(reqKey)) {
+      return null;
+    }
+    const requestController = reqKey ? new AbortController() : undefined;
+    if (reqKey && requestController) inFlight.set(reqKey, requestController);
+
+    try {
+      switch (method) {
+        case "server/discover":
+          return resultResponse(
+            id,
+            formatResult(era, {
+              supportedVersions: [...MODERN_PROTOCOL_VERSIONS],
+              capabilities: { tools: {}, resources: {}, extensions: MODERN_EXTENSIONS },
+              instructions: buildInstructions(profiles, enabled),
+              ttlMs: DISCOVER_CACHE_TTL_MS,
+              cacheScope: "public",
+            })
+          );
+        case "initialize": {
+          if (era.kind === "modern")
+            return errorResponse(id, -32601, "Method not found: initialize");
+          const requested = objectParams?.protocolVersion;
+          if (requested !== undefined && typeof requested !== "string") {
+            return errorResponse(id, -32602, "protocolVersion must be a string");
+          }
+          legacyClientCapabilities = isObject(objectParams?.capabilities)
+            ? objectParams.capabilities
+            : {};
+          const version =
+            typeof requested === "string" &&
+            (LEGACY_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
+              ? requested
+              : LEGACY_PROTOCOL_VERSIONS[0];
+          legacyProtocolVersion = version;
+          return resultResponse(id, {
+            protocolVersion: version,
+            capabilities: {
+              tools: {},
+              resources: {},
+              ...(version === "2025-11-25"
+                ? { tasks: LEGACY_TASKS_CAPABILITY, extensions: SKILLS_EXTENSION }
+                : {}),
+            },
+            serverInfo: SERVER_INFO,
             instructions: buildInstructions(profiles, enabled),
-            ttlMs: DISCOVER_CACHE_TTL_MS,
-            cacheScope: "public",
-          })
-        );
-      case "initialize": {
-        if (era.kind === "modern") return errorResponse(id, -32601, "Method not found: initialize");
-        const requested = objectParams?.protocolVersion;
-        if (requested !== undefined && typeof requested !== "string") {
-          return errorResponse(id, -32602, "protocolVersion must be a string");
+          });
         }
-        const version =
-          typeof requested === "string" &&
-          (LEGACY_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
-            ? requested
-            : LEGACY_PROTOCOL_VERSIONS[0];
-        return resultResponse(id, {
-          protocolVersion: version,
-          capabilities: {
-            tools: {},
-            resources: {},
-            ...(version === "2025-11-25" ? { extensions: SKILLS_EXTENSION } : {}),
-          },
-          serverInfo: SERVER_INFO,
-          instructions: buildInstructions(profiles, enabled),
-        });
-      }
-      case "ping":
-        return era.kind === "modern"
-          ? errorResponse(id, -32601, "Method not found: ping")
-          : resultResponse(id, {});
-      case "skills/get":
-      case "resources/read": {
-        const uri = objectParams?.uri;
-        if (typeof uri !== "string") return errorResponse(id, -32602, `${method} requires a URI`);
-        const skill = skills.find((entry) => entry.manifest.uri === uri);
-        if (!skill) return errorResponse(id, -32602, `Unknown URI: ${uri}`);
-        return catalogResult(
-          method === "skills/get" ? { skill: skill.manifest } : { contents: skill.contents }
-        );
-      }
-      case "skills/list":
-        return listResult(
-          "skills",
-          skills.map((entry) => entry.manifest)
-        );
-      case "resources/list":
-        return listResult(
-          "resources",
-          skills.map((entry) => entry.resource)
-        );
-      case "resources/templates/list":
-        return listResult("resourceTemplates", []);
-      case "resources/directory/read": {
-        const skill = skills.find((entry) => entry.directory === objectParams?.uri);
-        if (!skill) return errorResponse(id, -32602, "Unknown skill directory URI");
-        return listResult("resources", [skill.child]);
-      }
-      case "tools/list":
-        return listResult(
-          "tools",
-          TOOLS.filter((def) => enabled.has(def.name))
-        );
-      case "tools/call": {
-        if (!isObject(params)) {
-          return errorResponse(id, -32602, "params must be an object");
-        }
-        if (typeof params.name !== "string") {
-          return errorResponse(id, -32602, "params.name must be a string");
-        }
-        const toolName = params.name;
-        const rawArgs = params.arguments;
-        if (rawArgs !== undefined && rawArgs !== null && !isObject(rawArgs)) {
-          return errorResponse(id, -32602, "tool arguments must be an object");
-        }
-        const args = rawArgs ?? {};
-        const def = TOOLS.find((tool) => tool.name === toolName);
-        if (!def) return errorResponse(id, -32602, `Unknown tool: ${toolName}`);
-        if (!enabled.has(toolName)) {
-          return resultResponse(
-            id,
-            formatResult(
-              era,
-              toolErrorResult(
-                `Tool ${toolName} is not enabled. Restart with portless mcp --tools all or add a profile that includes it.`
-              )
-            )
+        case "ping":
+          return era.kind === "modern"
+            ? errorResponse(id, -32601, "Method not found: ping")
+            : resultResponse(id, {});
+        case "skills/get":
+        case "resources/read": {
+          const uri = objectParams?.uri;
+          if (typeof uri !== "string") return errorResponse(id, -32602, `${method} requires a URI`);
+          const skill = skills.find((entry) => entry.manifest.uri === uri);
+          if (!skill) return errorResponse(id, -32602, `Unknown URI: ${uri}`);
+          return catalogResult(
+            method === "skills/get" ? { skill: skill.manifest } : { contents: skill.contents }
           );
         }
-
-        const accepted = Object.keys(def.inputSchema.properties);
-        const unknown = Object.keys(args)
-          .filter((key) => !accepted.includes(key))
-          .sort();
-        if (unknown.length > 0) {
-          const own = accepted.filter((key) => !SHARED_FIELDS.includes(key)).join(", ") || "none";
-          return resultResponse(
-            id,
-            formatResult(
-              era,
-              toolErrorResult(
-                `Unknown argument(s) for ${toolName}: ${unknown.join(", ")}. Tool arguments: ${own}.`
-              )
-            )
+        case "skills/list":
+          return listResult(
+            "skills",
+            skills.map((entry) => entry.manifest)
           );
+        case "resources/list":
+          return listResult(
+            "resources",
+            skills.map((entry) => entry.resource)
+          );
+        case "resources/templates/list":
+          return listResult("resourceTemplates", []);
+        case "resources/directory/read": {
+          const skill = skills.find((entry) => entry.directory === objectParams?.uri);
+          if (!skill) return errorResponse(id, -32602, "Unknown skill directory URI");
+          return listResult("resources", [skill.child]);
         }
-
-        try {
-          if (toolName === "tools_profiles") {
-            const summaries = Object.entries(PROFILES).map(([name, profile]) => ({
-              name,
-              description: profile.description,
-              toolCount: profile.tools === "all" ? TOOLS.length : profile.tools.length,
-              usage: `portless mcp --tools ${name}`,
-            }));
-            const text = [
-              `Active profiles: ${profiles.join(", ")}`,
-              ...summaries.map(
-                (profile) =>
-                  `${profile.name}: ${profile.description} (${profile.toolCount} tools), ${profile.usage}`
-              ),
-            ].join("\n");
-            return resultResponse(
+        case "tools/list":
+          return listResult(
+            "tools",
+            TOOLS.filter((def) => enabled.has(def.name)).map((def) => formatToolEntry(def, era))
+          );
+        case "tasks/get": {
+          if (era.kind === "legacy" && legacyProtocolVersion !== "2025-11-25") {
+            return errorResponse(id, -32601, "Method not found: tasks/get");
+          }
+          if (era.kind === "modern" && !clientSupportsModernTasks(era)) {
+            return missingTasksCapabilityError(id);
+          }
+          const taskId = objectParams?.taskId;
+          if (typeof taskId !== "string" || taskId.length === 0) {
+            return errorResponse(id, -32602, "tasks/get requires string params.taskId");
+          }
+          return resultResponse(id, formatResult(era, tasks.getTask(taskId, era.kind)));
+        }
+        case "tasks/update": {
+          if (era.kind !== "modern") {
+            return errorResponse(id, -32601, "Method not found: tasks/update");
+          }
+          if (!clientSupportsModernTasks(era)) return missingTasksCapabilityError(id);
+          const taskId = objectParams?.taskId;
+          if (typeof taskId !== "string" || taskId.length === 0) {
+            return errorResponse(id, -32602, "tasks/update requires string params.taskId");
+          }
+          const inputResponses = objectParams?.inputResponses;
+          if (!isObject(inputResponses)) {
+            return errorResponse(id, -32602, "tasks/update requires object params.inputResponses");
+          }
+          return resultResponse(id, formatResult(era, tasks.updateTask(taskId, inputResponses)));
+        }
+        case "tasks/cancel": {
+          if (era.kind === "legacy" && legacyProtocolVersion !== "2025-11-25") {
+            return errorResponse(id, -32601, "Method not found: tasks/cancel");
+          }
+          if (era.kind === "modern" && !clientSupportsModernTasks(era)) {
+            return missingTasksCapabilityError(id);
+          }
+          const taskId = objectParams?.taskId;
+          if (typeof taskId !== "string" || taskId.length === 0) {
+            return errorResponse(id, -32602, "tasks/cancel requires string params.taskId");
+          }
+          return resultResponse(id, formatResult(era, tasks.cancelTask(taskId, era.kind)));
+        }
+        case "tasks/result": {
+          if (era.kind === "modern" || legacyProtocolVersion !== "2025-11-25") {
+            return errorResponse(id, -32601, "Method not found: tasks/result");
+          }
+          const taskId = objectParams?.taskId;
+          if (typeof taskId !== "string" || taskId.length === 0) {
+            return errorResponse(id, -32602, "tasks/result requires string params.taskId");
+          }
+          const taskResult = await tasks.waitForTaskResult(taskId, requestController?.signal);
+          if (requestController?.signal.aborted) return null;
+          return resultResponse(id, taskResult);
+        }
+        case "tasks/list": {
+          if (era.kind === "modern" || legacyProtocolVersion !== "2025-11-25") {
+            return errorResponse(id, -32601, "Method not found: tasks/list");
+          }
+          return resultResponse(id, tasks.listTasks(objectParams?.cursor));
+        }
+        case "subscriptions/listen": {
+          if (era.kind !== "modern") {
+            return errorResponse(id, -32601, "Method not found: subscriptions/listen");
+          }
+          if (!isRequestId(id)) {
+            return errorResponse(id, -32600, "Invalid Request: id must be a string or integer");
+          }
+          const notifications = objectParams?.notifications;
+          if (!isObject(notifications)) {
+            return errorResponse(
               id,
-              formatResult(era, {
-                content: [{ type: "text", text }],
-                structuredContent: { activeProfiles: profiles, profiles: summaries },
-                isError: false,
-              })
+              -32602,
+              "subscriptions/listen requires object params.notifications"
             );
           }
-          const argv = buildArgv(toolName, args);
-          const cwd = typeof args.cwd === "string" ? args.cwd : process.cwd();
-          const timeoutMs =
-            typeof args.timeoutMs === "number" ? args.timeoutMs : DEFAULT_TIMEOUT_MS;
-          const run = await runChild(argv, cwd, timeoutMs);
-          if ("spawnError" in run) {
+          let taskIds: string[] = [];
+          if (notifications.taskIds !== undefined) {
+            if (
+              !Array.isArray(notifications.taskIds) ||
+              !notifications.taskIds.every((item) => typeof item === "string")
+            ) {
+              return errorResponse(
+                id,
+                -32602,
+                "subscriptions/listen params.notifications.taskIds must be a string array"
+              );
+            }
+            if (!clientSupportsModernTasks(era)) return missingTasksCapabilityError(id);
+            taskIds = notifications.taskIds;
+          }
+          tasks.subscribe(id, taskIds);
+          return null;
+        }
+        case "tools/call": {
+          if (!isObject(params)) {
+            return errorResponse(id, -32602, "params must be an object");
+          }
+          if (typeof params.name !== "string") {
+            return errorResponse(id, -32602, "params.name must be a string");
+          }
+          const toolName = params.name;
+          const rawArgs = params.arguments;
+          if (rawArgs !== undefined && rawArgs !== null && !isObject(rawArgs)) {
+            return errorResponse(id, -32602, "tool arguments must be an object");
+          }
+          const args = rawArgs ?? {};
+          const def = TOOLS.find((toolDef) => toolDef.name === toolName);
+          if (!def) return errorResponse(id, -32602, `Unknown tool: ${toolName}`);
+          if (!enabled.has(toolName)) {
             return resultResponse(
               id,
               formatResult(
                 era,
-                toolErrorResult(`Failed to run portless in ${cwd}: ${run.spawnError}`)
+                toolErrorResult(
+                  `Tool ${toolName} is not enabled. Restart with portless mcp --tools all or add a profile that includes it.`
+                )
               )
             );
           }
-          return resultResponse(id, formatResult(era, toToolResult(run)));
-        } catch (error) {
-          if (error instanceof McpError && error.code === -32602) {
-            return resultResponse(id, formatResult(era, toolErrorResult(error.message)));
+
+          const accepted = Object.keys(def.inputSchema.properties);
+          const unknown = Object.keys(args)
+            .filter((key) => !accepted.includes(key))
+            .sort();
+          if (unknown.length > 0) {
+            const own = accepted.filter((key) => !SHARED_FIELDS.includes(key)).join(", ") || "none";
+            return resultResponse(
+              id,
+              formatResult(
+                era,
+                toolErrorResult(
+                  `Unknown argument(s) for ${toolName}: ${unknown.join(", ")}. Tool arguments: ${own}.`
+                )
+              )
+            );
           }
-          if (error instanceof McpError) {
-            return errorResponse(id, error.code, error.message);
+
+          const validateToolInputs = () => {
+            if (toolName === "wait_ready") {
+              parseWaitReadyArgs(args);
+            } else if (toolName !== "tools_profiles") {
+              buildArgv(toolName, args);
+            }
+          };
+
+          if (
+            era.kind === "legacy" &&
+            legacyProtocolVersion === "2025-11-25" &&
+            params.task !== undefined
+          ) {
+            if (!isObject(params.task)) {
+              return errorResponse(id, -32602, "params.task must be an object");
+            }
+            const rawTtl = params.task.ttl;
+            if (
+              rawTtl !== undefined &&
+              (typeof rawTtl !== "number" || !Number.isInteger(rawTtl) || rawTtl < 1)
+            ) {
+              return errorResponse(id, -32602, "params.task.ttl must be a positive integer");
+            }
+            if (!TASK_ELIGIBLE_TOOLS.has(toolName)) {
+              return errorResponse(
+                id,
+                -32601,
+                `Task execution not supported for tool: ${toolName}`
+              );
+            }
+
+            validateToolInputs();
+
+            const taskAbort = new AbortController();
+            const { taskId, createPayload } = tasks.createTask({
+              era: "legacy",
+              ttlMs: rawTtl,
+              statusMessage: `Running ${toolName}`,
+              onCancel: () => taskAbort.abort(),
+            });
+
+            void executeTool(toolName, args, {
+              signal: taskAbort.signal,
+              onStatus: (statusMessage) => tasks.setStatusMessage(taskId, statusMessage),
+            })
+              .then((outcome) => {
+                if ("cancelled" in outcome) return;
+                const firstText =
+                  Array.isArray(outcome.result.content) &&
+                  isObject(outcome.result.content[0]) &&
+                  typeof outcome.result.content[0].text === "string"
+                    ? outcome.result.content[0].text
+                    : undefined;
+                tasks.completeTask(taskId, outcome.result, {
+                  isToolError: outcome.result.isError === true,
+                  statusMessage: firstText,
+                });
+              })
+              .catch((error: unknown) => {
+                if (error instanceof McpError) {
+                  tasks.failTask(taskId, { code: error.code, message: error.message });
+                } else {
+                  tasks.failTask(taskId, {
+                    code: -32603,
+                    message: `Failed to run portless: ${(error as Error).message}`,
+                  });
+                }
+              });
+
+            return resultResponse(id, createPayload);
           }
-          return errorResponse(id, -32603, `Failed to run portless: ${(error as Error).message}`);
+
+          if (
+            era.kind === "modern" &&
+            clientSupportsModernTasks(era) &&
+            TASK_ELIGIBLE_TOOLS.has(toolName)
+          ) {
+            validateToolInputs();
+
+            const taskAbort = new AbortController();
+            const { taskId, createPayload } = tasks.createTask({
+              era: "modern",
+              statusMessage: `Running ${toolName}`,
+              onCancel: () => taskAbort.abort(),
+            });
+
+            type RunOutcome =
+              | { kind: "done"; result: Record<string, unknown> }
+              | { kind: "cancelled" }
+              | { kind: "error"; code: number; message: string };
+
+            const runPromise: Promise<RunOutcome> = executeTool(toolName, args, {
+              signal: taskAbort.signal,
+              onStatus: (statusMessage) => tasks.setStatusMessage(taskId, statusMessage),
+            }).then(
+              (outcome): RunOutcome => {
+                if ("cancelled" in outcome) return { kind: "cancelled" };
+                return { kind: "done", result: outcome.result };
+              },
+              (error: unknown): RunOutcome => {
+                if (error instanceof McpError && error.code === -32602) {
+                  return { kind: "done", result: toolErrorResult(error.message) };
+                }
+                if (error instanceof McpError) {
+                  return { kind: "error", code: error.code, message: error.message };
+                }
+                return {
+                  kind: "error",
+                  code: -32603,
+                  message: `Failed to run portless: ${(error as Error).message}`,
+                };
+              }
+            );
+
+            const completeModernTask = (outcome: RunOutcome) => {
+              if (outcome.kind === "cancelled") return;
+              if (outcome.kind === "done") {
+                const firstText =
+                  Array.isArray(outcome.result.content) &&
+                  isObject(outcome.result.content[0]) &&
+                  typeof outcome.result.content[0].text === "string"
+                    ? outcome.result.content[0].text
+                    : undefined;
+                tasks.completeTask(taskId, outcome.result, {
+                  isToolError: outcome.result.isError === true,
+                  statusMessage: firstText,
+                });
+              } else {
+                tasks.failTask(taskId, { code: outcome.code, message: outcome.message });
+              }
+            };
+
+            let unexposed = true;
+            void runPromise.then((outcome) => {
+              if (!unexposed) completeModernTask(outcome);
+            });
+
+            const graceOutcome = await new Promise<
+              | { kind: "finished"; outcome: RunOutcome }
+              | { kind: "grace_expired" }
+              | { kind: "aborted" }
+            >((resolve) => {
+              if (requestController?.signal.aborted) {
+                resolve({ kind: "aborted" });
+                return;
+              }
+              if (taskGraceMs === 0) {
+                resolve({ kind: "grace_expired" });
+                return;
+              }
+              let settled = false;
+              const finish = (
+                value:
+                  | { kind: "finished"; outcome: RunOutcome }
+                  | { kind: "grace_expired" }
+                  | { kind: "aborted" }
+              ) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                requestController?.signal.removeEventListener("abort", onAbort);
+                resolve(value);
+              };
+              const onAbort = () => finish({ kind: "aborted" });
+              requestController?.signal.addEventListener("abort", onAbort, { once: true });
+              const timer = setTimeout(() => finish({ kind: "grace_expired" }), taskGraceMs);
+              void runPromise.then((outcome) => finish({ kind: "finished", outcome }));
+            });
+
+            if (graceOutcome.kind === "aborted") {
+              taskAbort.abort();
+              tasks.deleteUnexposedTask(taskId);
+              return null;
+            }
+
+            if (graceOutcome.kind === "finished") {
+              tasks.deleteUnexposedTask(taskId);
+              const { outcome } = graceOutcome;
+              if (outcome.kind === "cancelled") return null;
+              if (outcome.kind === "error") {
+                return errorResponse(id, outcome.code, outcome.message);
+              }
+              return resultResponse(id, formatResult(era, outcome.result));
+            }
+
+            unexposed = false;
+            void runPromise.then(completeModernTask);
+            return resultResponse(id, formatResult(era, createPayload));
+          }
+
+          const progressToken = readProgressToken(objectParams);
+          let progressStep = 0;
+          const emitProgress = (progressMessage: string) => {
+            if (progressToken === undefined) return;
+            progressStep += 1;
+            emit({
+              jsonrpc: "2.0",
+              method: "notifications/progress",
+              params: {
+                progressToken,
+                progress: progressStep,
+                message: progressMessage,
+              },
+            });
+          };
+
+          const progressTimer =
+            progressToken !== undefined && !IN_PROCESS_TOOLS.has(toolName)
+              ? setInterval(() => {
+                  emitProgress(`Running ${toolName}`);
+                }, PROGRESS_INTERVAL_MS)
+              : null;
+
+          try {
+            const outcome = await executeTool(toolName, args, {
+              signal: requestController?.signal,
+              onStatus: emitProgress,
+            });
+            if ("cancelled" in outcome || requestController?.signal.aborted) return null;
+            return resultResponse(id, formatResult(era, outcome.result));
+          } finally {
+            if (progressTimer) clearInterval(progressTimer);
+          }
         }
+        case "shutdown": {
+          shutdown = true;
+          tasks.shutdown();
+          return resultResponse(id, formatResult(era, {}));
+        }
+        default:
+          return errorResponse(id, -32601, `Method not found: ${method}`);
       }
-      case "shutdown": {
-        shutdown = true;
-        return resultResponse(id, formatResult(era, {}));
+    } catch (error) {
+      if (requestController?.signal.aborted) return null;
+      if (error instanceof TaskProtocolError) {
+        return errorResponse(id, error.code, error.message, error.data);
       }
-      default:
-        return errorResponse(id, -32601, `Method not found: ${method}`);
+      if (error instanceof McpError && error.code === -32602 && method === "tools/call") {
+        return resultResponse(id, formatResult(era, toolErrorResult(error.message)));
+      }
+      if (error instanceof McpError) {
+        return errorResponse(id, error.code, error.message);
+      }
+      return errorResponse(id, -32603, `Failed to run portless: ${(error as Error).message}`);
+    } finally {
+      if (reqKey) inFlight.delete(reqKey);
     }
   }
 
@@ -1167,6 +1795,11 @@ export function createServer(profiles: string[]): {
       const response = await handleRequest(message);
       return response === null ? null : JSON.stringify(response);
     },
+    close(): void {
+      for (const controller of inFlight.values()) controller.abort();
+      inFlight.clear();
+      tasks.shutdown();
+    },
     get shutdown() {
       return shutdown;
     },
@@ -1176,15 +1809,21 @@ export function createServer(profiles: string[]): {
 export function printMcpHelp(): void {
   process.stdout.write(
     [
-      "Usage: portless mcp [--tools <profiles>]",
+      "Usage: portless mcp [--tools <profiles>] [--task-grace-ms <ms>]",
       "",
       "Start a Model Context Protocol server over stdio. The client launches this",
       "process and exchanges newline-delimited JSON-RPC messages on stdin/stdout;",
       "stdout carries only protocol messages and diagnostics go to stderr.",
-      "Supports MCP 2026-07-28 (server/discover and per-request _meta) as well as",
-      "legacy initialize revisions 2025-11-25 through 2024-11-05 (including 2025-03-26 batches).",
+      "Supports MCP 2026-07-28 (server/discover, per-request _meta, Tasks, Skills,",
+      "and subscriptions/listen) as well as legacy initialize revisions 2025-11-25",
+      "through 2024-11-05 (including 2025-03-26 batches and 2025-11-25 tasks).",
       "",
       "Every profile serves the portless and oauth skills over MCP.",
+      "Long-running tools (wait_ready, proxy_start, doctor, prune) support MCP Tasks.",
+      "",
+      "Options:",
+      "  --tools <profiles>      Comma separated tool profiles (default: core).",
+      `  --task-grace-ms <ms>    Wait up to <ms> before returning a 2026-07-28 task (default: ${DEFAULT_TASK_GRACE_MS}).`,
       "",
       "Profiles:",
       ...Object.entries(PROFILES).map(
@@ -1194,6 +1833,7 @@ export function printMcpHelp(): void {
       "Common tools:",
       "  list            List active routes (json: true for JSON, origin and live-missing-dir per route).",
       "  get             Print an app URL (json: true adds port and origin; running: true requires an active route; a live route with a missing directory counts, read errors exit 3).",
+      "  wait_ready      Wait for an app route, TCP listener, and optional HTTP health path through the proxy.",
       "  env             Print environment variables for sibling processes.",
       "  alias_add       Register a static route with an optional HTTP or HTTPS upstream.",
       "  tools_profiles  Show active and available profiles.",
@@ -1218,13 +1858,14 @@ export function printMcpHelp(): void {
       "upstream, message) for non-HTML clients; app errors pass through unchanged.",
       "",
       "Environment:",
-      "  PORTLESS_STATE_DIR      Directory for portless state.",
-      "  PORTLESS_PORT           Default proxy port.",
-      "  PORTLESS_TLD            Default TLD or comma separated TLD list.",
-      "  PORTLESS_PREFIX         Override the worktree label (empty disables it).",
-      "  PORTLESS_BIND_ALL       Listen on every interface and accept non-loopback peers (1 enables, 0 disables).",
-      "  PORTLESS_HTTP_REDIRECT  Serve the HTTP-to-HTTPS redirect listener (1 enables, 0 disables).",
-      "  PORTLESS_REDIRECT_PORT  Port for the HTTP-to-HTTPS redirect listener instead of 80.",
+      "  PORTLESS_STATE_DIR          Directory for portless state.",
+      "  PORTLESS_PORT               Default proxy port.",
+      "  PORTLESS_TLD                Default TLD or comma separated TLD list.",
+      "  PORTLESS_PREFIX             Override the worktree label (empty disables it).",
+      "  PORTLESS_BIND_ALL           Listen on every interface and accept non-loopback peers (1 enables, 0 disables).",
+      "  PORTLESS_HTTP_REDIRECT      Serve the HTTP-to-HTTPS redirect listener (1 enables, 0 disables).",
+      "  PORTLESS_REDIRECT_PORT      Port for the HTTP-to-HTTPS redirect listener instead of 80.",
+      `  PORTLESS_MCP_TASK_GRACE_MS  Default value for --task-grace-ms (default: ${DEFAULT_TASK_GRACE_MS}).`,
       "",
       "Client config:",
       '  {"mcpServers":{"portless":{"command":"portless","args":["mcp"]}}}',
@@ -1234,12 +1875,30 @@ export function printMcpHelp(): void {
   );
 }
 
+function classifyStdioLine(line: string): "tool" | "detached" | "shutdown" | "inline" {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (Array.isArray(parsed)) {
+      if (parsed.some((item) => isObject(item) && item.method === "tools/call")) return "tool";
+      return "inline";
+    }
+    if (!isObject(parsed) || typeof parsed.method !== "string") return "inline";
+    if (parsed.method === "tools/call") return "tool";
+    if (parsed.method === "tasks/result") return "detached";
+    if (parsed.method === "shutdown") return "shutdown";
+    return "inline";
+  } catch {
+    return "inline";
+  }
+}
+
 export async function runMcp(args: string[]): Promise<void> {
   let toolsValue: string | undefined;
+  let taskGraceValue: string | undefined;
 
   const usageError = (message: string): void => {
     console.error(colors.red(`Error: ${message}`));
-    console.error("Usage: portless mcp [--tools <profiles>]");
+    console.error("Usage: portless mcp [--tools <profiles>] [--task-grace-ms <ms>]");
     process.exit(2);
   };
 
@@ -1259,32 +1918,118 @@ export async function runMcp(args: string[]): Promise<void> {
       toolsValue = arg.slice("--tools=".length);
       continue;
     }
+    if (arg === "--task-grace-ms") {
+      if (index + 1 >= args.length) usageError("--task-grace-ms requires a value");
+      taskGraceValue = args[index + 1];
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--task-grace-ms=")) {
+      taskGraceValue = arg.slice("--task-grace-ms=".length);
+      continue;
+    }
     usageError(`Unknown argument: ${arg}`);
   }
 
   let profiles: string[];
+  let taskGraceMs: number;
   try {
     profiles = toolsValue === undefined ? ["core"] : parseToolsFlag(toolsValue);
+    const envGrace = process.env.PORTLESS_MCP_TASK_GRACE_MS;
+    taskGraceMs =
+      taskGraceValue !== undefined
+        ? parseTaskGraceMs(taskGraceValue, "--task-grace-ms")
+        : envGrace !== undefined && envGrace.trim().length > 0
+          ? parseTaskGraceMs(envGrace, "PORTLESS_MCP_TASK_GRACE_MS")
+          : DEFAULT_TASK_GRACE_MS;
   } catch (error) {
     usageError((error as Error).message);
     return;
   }
 
-  const server = createServer(profiles);
+  let streamClosed = false;
+  const writeSerialized = (text: string): void => {
+    if (streamClosed) return;
+    try {
+      process.stdout.write(`${text}\n`);
+    } catch {
+      streamClosed = true;
+    }
+  };
+
+  const server = createServer(profiles, {
+    taskGraceMs,
+    emit: (message) => writeSerialized(JSON.stringify(message)),
+  });
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  const onStreamError = (): void => rl.close();
+  const onStreamError = (): void => {
+    streamClosed = true;
+    rl.close();
+  };
   process.stdout.on("error", onStreamError);
 
-  for await (const line of rl) {
+  let inlineQueue: Promise<void> = Promise.resolve();
+  let toolQueue: Promise<void> = Promise.resolve();
+  const active = new Set<Promise<void>>();
+
+  const track = (work: Promise<void>): void => {
+    const safe = work.catch(() => {});
+    active.add(safe);
+    void safe.finally(() => active.delete(safe));
+  };
+
+  const runLine = async (line: string): Promise<void> => {
     const reply = await server.handleLine(line);
-    if (reply !== null) {
-      try {
-        process.stdout.write(`${reply}\n`);
-      } catch {
-        break;
+    if (reply !== null) writeSerialized(reply);
+    if (server.shutdown) rl.close();
+  };
+
+  await new Promise<void>((resolve) => {
+    rl.on("line", (line) => {
+      if (server.shutdown) return;
+      const lane = classifyStdioLine(line);
+      if (lane === "tool") {
+        const next = toolQueue.then(() => runLine(line));
+        toolQueue = next.catch(() => {});
+        track(next);
+        return;
       }
-    }
-    if (server.shutdown) break;
+      if (lane === "shutdown") {
+        const next = Promise.all([inlineQueue, toolQueue]).then(() => runLine(line));
+        toolQueue = next.catch(() => {});
+        inlineQueue = toolQueue;
+        track(next);
+        return;
+      }
+      if (lane === "detached") {
+        track(runLine(line));
+        return;
+      }
+      const next = inlineQueue.then(() => runLine(line));
+      inlineQueue = next.catch(() => {});
+      track(next);
+    });
+    rl.on("close", () => resolve());
+  });
+
+  const raceDrain = (drain: Promise<unknown>, ms: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      timer.unref?.();
+      void drain.finally(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
+  const drain = Promise.allSettled([...active]);
+  if (server.shutdown) {
+    await raceDrain(drain, SHUTDOWN_DRAIN_TIMEOUT_MS);
+    server.close();
+  } else {
+    await raceDrain(drain, SHUTDOWN_DRAIN_TIMEOUT_MS);
+    server.close();
+    await raceDrain(drain, 250);
   }
   rl.close();
   process.stdout.off("error", onStreamError);
