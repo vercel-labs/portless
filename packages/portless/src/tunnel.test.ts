@@ -165,7 +165,7 @@ describe("startHostRewriteBridge", () => {
     let bridge: HostRewriteBridge | undefined;
     try {
       const upstreamPort = await listenOnLoopback(upstream);
-      bridge = await startHostRewriteBridge(upstreamPort, UPSTREAM);
+      bridge = await startHostRewriteBridge(upstreamPort, UPSTREAM, [PUBLIC_HOST]);
 
       const first = await requestThroughBridge(bridge.port, "/one", agent);
       const second = await requestThroughBridge(bridge.port, "/two", agent);
@@ -200,7 +200,7 @@ describe("startHostRewriteBridge", () => {
     let client: net.Socket | undefined;
     try {
       const upstreamPort = await listenOnLoopback(upstream);
-      bridge = await startHostRewriteBridge(upstreamPort, UPSTREAM);
+      bridge = await startHostRewriteBridge(upstreamPort, UPSTREAM, [PUBLIC_HOST]);
 
       client = net.connect(bridge.port, "127.0.0.1");
       let received = "";
@@ -272,6 +272,133 @@ describe("startHostRewriteBridge", () => {
       agent.destroy();
       stopTunnelProcess(started?.child);
       await closeLoopbackServer(upstream);
+    }
+  });
+
+  it("rejects unrecognized Host headers on HTTP and WebSocket upgrades", async () => {
+    let upstreamHits = 0;
+    const upstream = http.createServer((_req, res) => {
+      upstreamHits += 1;
+      res.end("ok");
+    });
+    upstream.on("upgrade", (_req, socket) => {
+      upstreamHits += 1;
+      socket.destroy();
+    });
+    let bridge: HostRewriteBridge | undefined;
+    let client: net.Socket | undefined;
+    try {
+      const upstreamPort = await listenOnLoopback(upstream);
+      bridge = await startHostRewriteBridge(upstreamPort, UPSTREAM, [PUBLIC_HOST]);
+
+      const httpStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: bridge!.port,
+            path: "/secret",
+            headers: { host: "evil.example" },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          }
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(httpStatus).toBe(403);
+
+      client = net.connect(bridge.port, "127.0.0.1");
+      let wsResponse = "";
+      client.setEncoding("utf-8");
+      client.on("data", (chunk: string) => (wsResponse += chunk));
+      await new Promise<void>((resolve) => client?.once("connect", () => resolve()));
+      client.write(
+        "GET /ws HTTP/1.1\r\nHost: evil.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+      );
+      await waitFor(
+        () => wsResponse.includes("403 Forbidden"),
+        "The bridge did not reject an untrusted WebSocket Host header"
+      );
+      expect(upstreamHits).toBe(0);
+    } finally {
+      client?.destroy();
+      bridge?.close();
+      await closeLoopbackServer(upstream);
+    }
+  });
+
+  it("reaches an IPv6-only loopback app for both HTTP and WebSocket upgrades", async () => {
+    const upstream = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`ipv6:${req.headers.host}`);
+    });
+    const upgradedSockets: Duplex[] = [];
+    upstream.on("upgrade", (req, socket) => {
+      upgradedSockets.push(socket);
+      socket.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Host: ${req.headers.host}\r\n\r\n`
+      );
+      socket.on("data", (chunk) => socket.write(chunk));
+    });
+    let bridge: HostRewriteBridge | undefined;
+    let client: net.Socket | undefined;
+    let listening = false;
+    try {
+      const upstreamPort = await new Promise<number>((resolve, reject) => {
+        upstream.once("error", reject);
+        upstream.listen(0, "::1", () => {
+          listening = true;
+          const address = upstream.address();
+          if (!address || typeof address === "string") {
+            reject(new Error("Missing IPv6 address"));
+            return;
+          }
+          resolve(address.port);
+        });
+      });
+      bridge = await startHostRewriteBridge(upstreamPort, UPSTREAM, [PUBLIC_HOST]);
+
+      const httpBody = await new Promise<string>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: bridge!.port,
+            path: "/v6",
+            headers: { host: PUBLIC_HOST },
+          },
+          (res) => {
+            let body = "";
+            res.setEncoding("utf-8");
+            res.on("data", (c) => (body += c));
+            res.on("end", () => resolve(`${res.statusCode}:${body}`));
+          }
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(httpBody).toBe(`200:ipv6:${UPSTREAM}`);
+
+      client = net.connect(bridge.port, "127.0.0.1");
+      let received = "";
+      client.setEncoding("utf-8");
+      client.on("data", (chunk: string) => (received += chunk));
+      await new Promise<void>((resolve) => client?.once("connect", () => resolve()));
+      client.write(
+        `GET /ws HTTP/1.1\r\nHost: ${PUBLIC_HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`
+      );
+      await waitFor(
+        () => received.includes(`X-Host: ${UPSTREAM}`),
+        "The bridge did not relay WebSocket upgrade to IPv6-only upstream"
+      );
+      client.write("v6-frame");
+      await waitFor(() => received.includes("v6-frame"), "The bridge did not relay IPv6 WS data");
+    } finally {
+      client?.destroy();
+      for (const socket of upgradedSockets) socket.destroy();
+      bridge?.close();
+      if (listening) await closeLoopbackServer(upstream);
     }
   });
 });

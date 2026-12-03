@@ -215,6 +215,7 @@ export function ensureTunnelAvailable(
 /** A loopback listener that forwards to the app with a rewritten Host header. */
 export interface HostRewriteBridge {
   readonly port: number;
+  allowIncomingHost(hostname: string): void;
   close(): void;
 }
 
@@ -288,24 +289,70 @@ function buildBridgeHeaders(
   return headers;
 }
 
+function extractBridgeIncomingHost(rawHost: string | undefined): string | null {
+  if (!rawHost) return null;
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed || /[\s/@\\?#]/.test(trimmed)) return null;
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]");
+    if (end <= 1) return null;
+    const rest = trimmed.slice(end + 1);
+    if (rest && !/^:\d{1,5}$/.test(rest)) return null;
+    return trimmed.slice(0, end + 1);
+  }
+  const colon = trimmed.indexOf(":");
+  if (colon !== -1) {
+    if (trimmed.indexOf(":", colon + 1) !== -1) return null;
+    const portText = trimmed.slice(colon + 1);
+    if (!/^\d{1,5}$/.test(portText)) return null;
+    const port = Number(portText);
+    if (port < 1 || port > 65535) return null;
+    return trimmed.slice(0, colon) || null;
+  }
+  return trimmed;
+}
+
+function isLoopbackRemote(address: string | undefined): boolean {
+  return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
+}
+
+function isAllowedBridgeRequest(
+  req: http.IncomingMessage,
+  allowedHosts: ReadonlySet<string>
+): boolean {
+  if (!isLoopbackRemote(req.socket.remoteAddress)) return false;
+  const host = extractBridgeIncomingHost(req.headers.host);
+  if (!host) return false;
+  return allowedHosts.has(host) || host === "127.0.0.1" || host === "[::1]" || host === "localhost";
+}
+
 /**
  * Start a loopback HTTP bridge that rewrites the Host header before forwarding to `targetPort`.
- * WebSocket upgrades pass through so dev-server HMR keeps working behind the tunnel.
+ * Rejects unrecognized Host headers on HTTP and WebSocket upgrades to block DNS rebinding.
  */
 export async function startHostRewriteBridge(
   targetPort: number,
-  hostHeader: string
+  hostHeader: string,
+  initialAllowedHosts: readonly string[] = []
 ): Promise<HostRewriteBridge> {
   const server = http.createServer();
-  const agent = new http.Agent({ keepAlive: true });
+  const allowedHosts = new Set<string>();
+  const allowHost = (hostname: string) => {
+    const normalized = extractBridgeIncomingHost(hostname);
+    if (normalized) allowedHosts.add(normalized);
+  };
+  allowHost(hostHeader);
+  for (const host of initialAllowedHosts) allowHost(host);
 
   server.on("request", (req, res) => {
+    if (!isAllowedBridgeRequest(req, allowedHosts)) {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      res.end("Forbidden\n");
+      return;
+    }
     let cancelDial: (() => void) | undefined;
     let finished = false;
     const proxyReq = http.request({
-      agent,
-      hostname: "127.0.0.1",
-      port: targetPort,
       createConnection: (_options, callback) => {
         cancelDial = createLoopbackConnection(targetPort, (error, socket) => {
           callback(error, socket!);
@@ -367,11 +414,18 @@ export async function startHostRewriteBridge(
   });
 
   server.on("upgrade", (req, socket, head) => {
+    if (!isAllowedBridgeRequest(req, allowedHosts)) {
+      if (socket.writable) {
+        socket.end(
+          "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nForbidden\n"
+        );
+      } else {
+        socket.destroy();
+      }
+      return;
+    }
     let cancelDial: (() => void) | undefined;
     const proxyReq = http.request({
-      agent: false,
-      hostname: "127.0.0.1",
-      port: targetPort,
       createConnection: (_options, callback) => {
         cancelDial = createLoopbackConnection(targetPort, (error, socket) => {
           callback(error, socket!);
@@ -447,7 +501,6 @@ export async function startHostRewriteBridge(
   await new Promise<void>((resolve, reject) => {
     const onError = (err: Error) => {
       server.removeListener("listening", onListening);
-      agent.destroy();
       server.close();
       reject(err);
     };
@@ -462,17 +515,16 @@ export async function startHostRewriteBridge(
 
   const address = server.address();
   if (!address || typeof address === "string") {
-    agent.destroy();
     server.close();
     throw new Error("Failed to start the host rewrite bridge.");
   }
   let closed = false;
   return {
     port: address.port,
+    allowIncomingHost: allowHost,
     close: () => {
       if (closed) return;
       closed = true;
-      agent.destroy();
       server.close();
       server.closeAllConnections();
     },
@@ -532,6 +584,12 @@ export async function startTunnel(
       }
       const url = spec.extractUrl(completedOutput);
       if (url) {
+        try {
+          const shareHost = new URL(url).hostname;
+          if (shareHost) bridge?.allowIncomingHost(shareHost);
+        } catch {
+          void 0;
+        }
         settle(() => {
           started = true;
           resolve({ url, pid: child.pid, child });
