@@ -39,6 +39,13 @@ import {
   type ElicitationCategory,
 } from "./mcp-elicitation.js";
 import {
+  createEventManager,
+  ERROR_EVENT_UNSUPPORTED,
+  EVENTS_EXTENSION_CAPABILITY,
+  EVENTS_EXTENSION_ID,
+  EventProtocolError,
+} from "./mcp-events.js";
+import {
   createTaskManager,
   DEFAULT_TASK_GRACE_MS,
   ERROR_MISSING_CLIENT_CAPABILITY,
@@ -73,6 +80,7 @@ const SKILLS_EXTENSION = { "io.modelcontextprotocol/skills": { directoryRead: tr
 const MODERN_EXTENSIONS = {
   ...SKILLS_EXTENSION,
   [TASKS_EXTENSION_ID]: {},
+  [EVENTS_EXTENSION_ID]: EVENTS_EXTENSION_CAPABILITY,
 };
 const LEGACY_TASKS_CAPABILITY = {
   list: {},
@@ -1149,6 +1157,7 @@ export function createServer(
   const elicitationTimeoutMs = options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS;
   const requestStateSigner = createRequestStateSigner(elicitationTimeoutMs);
   const tasks = createTaskManager({ emit });
+  const events = createEventManager({ emit });
   const inFlight = new Map<string, AbortController>();
   const cancelledQueued = new Set<string>();
   const pendingClientRequests = new Map<
@@ -1356,6 +1365,7 @@ export function createServer(
       return;
     }
     if (tasks.unsubscribe(targetId, { sendComplete: false })) return;
+    if (events.cancelStream(targetId, { sendComplete: false })) return;
     if (cancelledQueued.size >= MAX_QUEUED_CANCELLATIONS) {
       const oldest = cancelledQueued.values().next().value;
       if (oldest !== undefined) cancelledQueued.delete(oldest);
@@ -1592,6 +1602,41 @@ export function createServer(
           }
           tasks.subscribe(id, taskIds);
           return null;
+        }
+        case "events/list": {
+          if (era.kind !== "modern") {
+            return errorResponse(id, -32601, "Method not found: events/list");
+          }
+          return resultResponse(id, formatResult(era, events.listEvents(objectParams?.cursor)));
+        }
+        case "events/poll": {
+          if (era.kind !== "modern") {
+            return errorResponse(id, -32601, "Method not found: events/poll");
+          }
+          const polled = await events.pollEvents(objectParams);
+          return resultResponse(id, formatResult(era, polled));
+        }
+        case "events/stream": {
+          if (era.kind !== "modern") {
+            return errorResponse(id, -32601, "Method not found: events/stream");
+          }
+          if (!isRequestId(id)) {
+            return errorResponse(id, -32600, "Invalid Request: id must be a string or integer");
+          }
+          await events.streamEvents(id, objectParams, requestController?.signal);
+          return null;
+        }
+        case "events/subscribe":
+        case "events/unsubscribe": {
+          if (era.kind !== "modern") {
+            return errorResponse(id, -32601, `Method not found: ${method}`);
+          }
+          return errorResponse(
+            id,
+            ERROR_EVENT_UNSUPPORTED,
+            "Webhook delivery is not supported over stdio; use poll or push delivery",
+            { deliveryMode: "webhook" }
+          );
         }
         case "tools/call": {
           if (!isObject(params)) {
@@ -1849,6 +1894,7 @@ export function createServer(
             pending.reject(new Error("Server shutting down"));
           }
           pendingClientRequests.clear();
+          events.shutdown();
           tasks.shutdown();
           return resultResponse(id, formatResult(era, {}));
         }
@@ -1859,6 +1905,9 @@ export function createServer(
       if (requestController?.signal.aborted) return null;
       if (error instanceof ElicitationProtocolError) {
         return errorResponse(id, error.code, error.message);
+      }
+      if (error instanceof EventProtocolError) {
+        return errorResponse(id, error.code, error.message, error.data);
       }
       if (error instanceof TaskProtocolError) {
         return errorResponse(id, error.code, error.message, error.data);
@@ -1927,6 +1976,7 @@ export function createServer(
       pendingClientRequests.clear();
       for (const controller of inFlight.values()) controller.abort();
       inFlight.clear();
+      events.shutdown();
       tasks.shutdown();
     },
     get shutdown() {
@@ -1944,13 +1994,14 @@ export function printMcpHelp(): void {
       "process and exchanges newline-delimited JSON-RPC messages on stdin/stdout;",
       "stdout carries only protocol messages and diagnostics go to stderr.",
       "Supports MCP 2026-07-28 (server/discover, per-request _meta, Tasks, Skills,",
-      "MRTR form elicitation, and subscriptions/listen) as well as legacy initialize",
-      "revisions 2025-11-25 through 2024-11-05 (including 2025-03-26 batches,",
-      "2025-11-25 tasks, and 2025-11-25/2025-06-18 form elicitation).",
+      "Events, MRTR form elicitation, and subscriptions/listen) as well as legacy",
+      "initialize revisions 2025-11-25 through 2024-11-05 (including 2025-03-26",
+      "batches, 2025-11-25 tasks, and 2025-11-25/2025-06-18 form elicitation).",
       "",
       "Every profile serves the portless and oauth skills over MCP.",
       "Long-running tools (wait_ready, proxy_start, doctor, prune) support MCP Tasks.",
       "Destructive tools ask for form confirmation when the client supports elicitation.",
+      "MCP Events exposes route_changed and app_readiness_changed over poll and push.",
       "",
       "Options:",
       "  --tools <profiles>      Comma separated tool profiles (default: core).",
@@ -2027,7 +2078,12 @@ function classifyStdioLine(line: string): "tool" | "detached" | "shutdown" | "in
     }
     if (typeof parsed.method !== "string") return "inline";
     if (parsed.method === "tools/call") return "tool";
-    if (parsed.method === "tasks/result" || parsed.method === "notifications/cancelled") {
+    if (
+      parsed.method === "tasks/result" ||
+      parsed.method === "events/poll" ||
+      parsed.method === "events/stream" ||
+      parsed.method === "notifications/cancelled"
+    ) {
       return "detached";
     }
     if (parsed.method === "shutdown") return "shutdown";
