@@ -5,7 +5,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as utils from "./utils.js";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   augmentedPath,
   buildProxyStartConfig,
@@ -35,6 +35,9 @@ import {
   triggerHostsSync,
   syncHostsWithWarning,
   listenOnProxyInterface,
+  inspectProcessCommand,
+  matchWindowsCommandLine,
+  resolveWindowsSpawn,
   parsePidFromNetstat,
   resolveStateDir,
   ownedProcessIds,
@@ -1546,6 +1549,173 @@ describe.skipIf(process.platform === "win32")("stopProcessGroup", () => {
       process.kill(-orphanPid, "SIGKILL");
       fs.rmSync(path.dirname(ready), { recursive: true, force: true });
     }
+  });
+});
+
+describe.skipIf(process.platform === "win32")("inspectProcessCommand", () => {
+  const children: ChildProcess[] = [];
+  let dir: string | undefined;
+
+  afterEach(() => {
+    for (const child of children.splice(0)) child.kill("SIGKILL");
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+
+  async function startScript(name: string, subdirectory?: string): Promise<number> {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-command-"));
+    const scriptDir = subdirectory === undefined ? dir : path.join(dir, subdirectory);
+    if (subdirectory !== undefined) fs.mkdirSync(scriptDir, { recursive: true });
+    const script = path.join(scriptDir, name);
+    fs.writeFileSync(
+      script,
+      '#!/usr/bin/env node\nconsole.log("ready");\nsetInterval(() => {}, 1000);\n'
+    );
+    fs.chmodSync(script, 0o755);
+    const child = spawn(script, [], { stdio: ["ignore", "pipe", "ignore"] });
+    children.push(child);
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.stdout!.once("data", () => resolve());
+    });
+    return child.pid!;
+  }
+
+  it("matches a CLI that runs through its script interpreter", async () => {
+    const pid = await startScript("lt");
+
+    expect(inspectProcessCommand(pid, "lt")).toBe("match");
+    expect(inspectProcessCommand(pid, "ngrok")).toBe("mismatch");
+  });
+
+  it("matches a JS script by its binary name and extension", async () => {
+    const pid = await startScript("lt.js");
+
+    expect(inspectProcessCommand(pid, "lt")).toBe("match");
+  });
+
+  it("matches a script installed under a directory with spaces", async () => {
+    const pid = await startScript("lt", "my tools dir");
+
+    expect(inspectProcessCommand(pid, "lt")).toBe("match");
+    expect(inspectProcessCommand(pid, "ngrok")).toBe("mismatch");
+  });
+
+  it("does not match inline code run by the interpreter", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    children.push(child);
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("spawn", () => resolve());
+    });
+
+    expect(inspectProcessCommand(child.pid!, "lt")).toBe("mismatch");
+    expect(inspectProcessCommand(child.pid!, "ngrok")).toBe("mismatch");
+  });
+
+  it("reports a pid whose command line cannot be read as unreadable", () => {
+    expect(inspectProcessCommand(999999, "lt")).toBe("unreadable");
+  });
+});
+
+describe("matchWindowsCommandLine", () => {
+  const cmdWrapper = String.raw`cmd.exe /d /v:off /s /c ""C:\Users\Jane Doe\AppData\Roaming\npm\lt.cmd" --port 4123"`;
+  const cmdWrapperNoSpaces = String.raw`cmd.exe /d /v:off /s /c "C:\npm\lt.cmd --port 4123"`;
+  const quotedShim = String.raw`cmd.exe /c "C:\Users\Jane Doe\lt.cmd"`;
+  const unquotedShim = String.raw`cmd.exe /c C:\npm\lt.cmd --port 4123`;
+  const unrelatedCmd = String.raw`cmd.exe /d /s /c "echo lt"`;
+  const nodeScript = String.raw`"C:\Program Files\nodejs\node.exe" "C:\Users\Jane Doe\AppData\Roaming\npm\node_modules\localtunnel\bin\lt.js" --port 4123`;
+  const nodeInline = String.raw`"C:\Program Files\nodejs\node.exe" -e "console.log('lt')"`;
+
+  it("treats the cmd.exe wrapper from resolveWindowsSpawn as the shim's process tree", () => {
+    expect(matchWindowsCommandLine("cmd", cmdWrapper, "lt")).toBe("match-tree");
+    expect(matchWindowsCommandLine("cmd", cmdWrapper, "ngrok")).toBe("mismatch");
+    expect(matchWindowsCommandLine("cmd", cmdWrapperNoSpaces, "lt")).toBe("match-tree");
+    expect(matchWindowsCommandLine("cmd", cmdWrapperNoSpaces, "ngrok")).toBe("mismatch");
+  });
+
+  it("treats a quoted cmd.exe shim as a process tree", () => {
+    expect(matchWindowsCommandLine("cmd", quotedShim, "lt")).toBe("match-tree");
+  });
+
+  it("treats an unquoted cmd.exe shim as a process tree", () => {
+    expect(matchWindowsCommandLine("cmd", unquotedShim, "lt")).toBe("match-tree");
+  });
+
+  it("does not match an unrelated cmd.exe command that mentions the binary", () => {
+    expect(matchWindowsCommandLine("cmd", unrelatedCmd, "lt")).toBe("mismatch");
+  });
+
+  it("matches a node process running a script named after the binary", () => {
+    expect(matchWindowsCommandLine("node", nodeScript, "lt")).toBe("match");
+    expect(matchWindowsCommandLine("node", nodeScript, "ngrok")).toBe("mismatch");
+  });
+
+  it("does not match inline node code that mentions the binary", () => {
+    expect(matchWindowsCommandLine("node", nodeInline, "lt")).toBe("mismatch");
+  });
+});
+
+describe("resolveWindowsSpawn", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-windows-spawn-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function asWindows<T>(run: () => T): T {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    try {
+      return run();
+    } finally {
+      Object.defineProperty(process, "platform", descriptor);
+    }
+  }
+
+  const pathEnv = (): NodeJS.ProcessEnv => ({ PATH: dir, Path: dir });
+
+  it("wraps a batch shim through cmd.exe", () => {
+    const shim = path.resolve(dir, "lt.cmd");
+    fs.writeFileSync(shim, "@echo off\r\n");
+
+    const resolved = asWindows(() => resolveWindowsSpawn("lt", ["--port", "4123"], pathEnv()));
+
+    expect(resolved.command.toLowerCase()).toMatch(/cmd\.exe$/);
+    expect(resolved.args.slice(0, 4)).toEqual(["/d", "/v:off", "/s", "/c"]);
+    expect(resolved.windowsVerbatimArguments).toBe(true);
+    const commandLine = resolved.args.slice(4).join(" ");
+    expect(commandLine).toContain(shim);
+    expect(commandLine).toContain("--port 4123");
+  });
+
+  it("runs a native executable in PATH directly", () => {
+    const executable = path.resolve(dir, "ngrok.exe");
+    fs.writeFileSync(executable, "");
+
+    const resolved = asWindows(() => resolveWindowsSpawn("ngrok", ["version"], pathEnv()));
+
+    expect({ command: resolved.command, args: resolved.args }).toEqual({
+      command: executable,
+      args: ["version"],
+    });
+    expect(resolved.windowsVerbatimArguments).not.toBe(true);
+  });
+
+  it("leaves a binary that is not in PATH unchanged so the caller sees ENOENT", () => {
+    const resolved = asWindows(() => resolveWindowsSpawn("lt", ["--version"], pathEnv()));
+
+    expect({ command: resolved.command, args: resolved.args }).toEqual({
+      command: "lt",
+      args: ["--version"],
+    });
+    expect(resolved.windowsVerbatimArguments).not.toBe(true);
   });
 });
 

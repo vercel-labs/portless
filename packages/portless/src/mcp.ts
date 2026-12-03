@@ -5,8 +5,8 @@
  * Intentionally omitted: run, <name> <cmd>, --name, and zero-arg mode
  * (foreground dev servers with no detached form), sharing flags (--tailscale,
  * --tailscale-port, --tailscale-service, --funnel, --ngrok, --ngrok-url,
- * --cloudflare, --netbird, --netbird-password, --netbird-pin, and
- * --netbird-groups) because shares only apply to long-lived apps,
+ * --cloudflare, --netbird, --netbird-password, --netbird-pin,
+ * --netbird-groups, and --localtunnel) because shares only apply to long-lived apps,
  * compose (runs Docker Compose, often in the foreground), proxy start --foreground
  * (blocks), trust --device (serves the CA in the foreground), trust, clean,
  * hosts sync, hosts clean, and service (may prompt for sudo or need a TTY),
@@ -20,6 +20,7 @@ import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
 import colors from "./colors.js";
 import { isWindows, killTree } from "./cli-utils.js";
+import { formatProcessTunnelBinaries, formatProcessTunnelUrlFields } from "./tunnel.js";
 
 const VERSION = typeof __VERSION__ === "string" ? __VERSION__ : "0.0.0";
 
@@ -57,6 +58,20 @@ const SHARED_PROPERTIES: Record<string, unknown> = {
 };
 
 const SHARED_FIELDS = Object.keys(SHARED_PROPERTIES);
+
+/** Join names into a sentence list, such as "a, b, and c". */
+function formatEnglishList(items: readonly string[]): string {
+  if (items.length <= 1) return items.join("");
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
+}
+
+const LIST_SHARING_FIELDS = [
+  "tailscaleUrl",
+  "tailscaleFunnel",
+  "tailscaleService",
+  ...formatProcessTunnelUrlFields(),
+];
 
 export class McpError extends Error {
   constructor(
@@ -133,7 +148,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "list",
     "List routes",
-    'List active routes with their URLs, ports, PIDs, uptime, and upstream settings. Sharing fields appear per route when set: tailscaleUrl, tailscaleFunnel, tailscaleService, ngrokUrl, cloudflareUrl, and netbirdUrl. Route origin (cwd, worktreeRoot, branch) and a missing-directory state (state: "live-missing-dir" in JSON, a warning line in text) appear per route when set.',
+    `List active routes with their URLs, ports, PIDs, uptime, and upstream settings. Sharing fields appear per route when set: ${formatEnglishList(LIST_SHARING_FIELDS)}. Route origin (cwd, worktreeRoot, branch) and a missing-directory state (state: "live-missing-dir" in JSON, a warning line in text) appear per route when set.`,
     {
       json: { type: "boolean", description: "Return routes as JSON, including upstream settings." },
     },
@@ -374,7 +389,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "prune",
     "Prune servers",
-    "Remove stale routes and shares, and stop matching recorded process groups. App ports in stale Tailscale Serve or Funnel records stay reserved after the server stops: automatic assignment skips them, and fixed-port registration refuses them even with --force. Prune stale shares before reusing their ports. A group keeps its route and shares while any member is still running, even after it closes its port, and the surviving member is recorded for a retry. A group that cannot be verified is reported and kept, never signaled. A port holder that cannot be proven part of the recorded group is reported and kept, never killed. Live routes whose recorded directory no longer exists are reported and kept, never signaled. A stale Tailscale share whose unshare fails is kept, so a later prune retries it. Stop recorded ngrok, cloudflared, and netbird tunnels only when their executable names match, including on Windows. Windows process groups and unrelated port holders are not killed. Refuses a state directory that another user owns or can write to, and signals nothing.",
+    `Remove stale routes and shares, and stop matching recorded process groups. App ports in stale Tailscale Serve or Funnel records stay reserved after the server stops: automatic assignment skips them, and fixed-port registration refuses them even with --force. Prune stale shares before reusing their ports. A group keeps its route and shares while any member is still running, even after it closes its port, and the surviving member is recorded for a retry. A group that cannot be verified is reported and kept, never signaled. A port holder that cannot be proven part of the recorded group is reported and kept, never killed. Live routes whose recorded directory no longer exists are reported and kept, never signaled. A stale Tailscale share whose unshare fails is kept, so a later prune retries it. Stop recorded ${formatProcessTunnelBinaries()} tunnels only when their executable names match, including on Windows. Windows process groups and unrelated port holders are not killed. Refuses a state directory that another user owns or can write to, and signals nothing.`,
     {
       force: {
         type: "boolean",

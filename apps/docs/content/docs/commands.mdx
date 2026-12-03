@@ -129,6 +129,10 @@ portless docs.myapp next dev
       <td>`--cloudflare`</td>
       <td>Share the app publicly via a Cloudflare quick tunnel. Requires `cloudflared`.</td>
     </tr>
+    <tr>
+      <td>`--localtunnel`</td>
+      <td>Share the app publicly via localtunnel. Requires `lt`.</td>
+    </tr>
   </tbody>
 </table>
 
@@ -165,7 +169,7 @@ portless myapp --tailscale next dev     # -> https://devbox.ts.net
 portless api --tailscale pnpm start     # -> https://devbox.ts.net:8443
 ```
 
-With Vite and Tailscale or Funnel, the active share hostname fills `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` (for example `devbox.example.ts.net`), so the shared URL loads. This applies to `--tailscale`, `--funnel`, `PORTLESS_TAILSCALE=1`, and `PORTLESS_FUNNEL=1`. Vite treats the variable as one host before 8.1, so the share hostname takes the slot while `localhost` stays allowed and custom TLDs are not added. ngrok and Cloudflare rewrite the upstream `Host` header to the local app hostname, so the local TLD allowlist already covers them.
+With Vite and Tailscale or Funnel, the active share hostname fills `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` (for example `devbox.example.ts.net`), so the shared URL loads. This applies to `--tailscale`, `--funnel`, `PORTLESS_TAILSCALE=1`, and `PORTLESS_FUNNEL=1`. Vite treats the variable as one host before 8.1, so the share hostname takes the slot while `localhost` stays allowed and custom TLDs are not added. ngrok, Cloudflare, NetBird, and localtunnel rewrite the upstream `Host` header to the local app hostname, so the local TLD allowlist already covers them.
 
 Use `--funnel` to expose your dev server to the public internet through [Tailscale Funnel](https://tailscale.com/kb/1223/funnel/):
 
@@ -216,6 +220,18 @@ portless myapp --cloudflare next dev
 ```
 
 Set `PORTLESS_CLOUDFLARE=1` to enable it by default. `portless list` shows the Cloudflare URL, and the app gets it as `PORTLESS_CLOUDFLARE_URL`. You can combine it with `--ngrok`, `--tailscale`, or `--funnel`. The tunnel stops when the app exits. Quick tunnels do not support Server-Sent Events, allow at most 200 in-flight requests, and get a new URL on every run. Requires the [`cloudflared`](https://developers.cloudflare.com/tunnel/downloads/) CLI on your `PATH`.
+
+### Share with localtunnel
+
+Expose your dev server to the public internet with [localtunnel](https://github.com/localtunnel/localtunnel). No account is needed:
+
+```bash
+portless myapp --localtunnel next dev
+# -> https://myapp.localhost (local)
+# -> https://<random>.loca.lt (public)
+```
+
+Portless runs `lt --port <port>`. Set `PORTLESS_LOCALTUNNEL=1` to enable it by default. `portless list` shows the localtunnel URL, and the app gets it as `PORTLESS_LOCALTUNNEL_URL`. You can combine it with `--ngrok`, `--cloudflare`, `--netbird`, `--tailscale`, or `--funnel`. The tunnel stops when the app exits. Requires the [`lt` CLI](https://github.com/localtunnel/localtunnel) on your `PATH`, installed with `npm install -g localtunnel`.
 
 ## Get a service URL
 
@@ -401,7 +417,7 @@ portless prune --force
 
 Finds routes whose owning portless process is gone, then removes the stale routes and their Tailscale and tunnel shares once the recorded group is gone. On macOS and Linux, it signals the recorded dev server process group only if its leader still matches the recorded start time, or if a member recorded by an earlier run still matches, and it reports the group stopped only after every member has exited. While any member is still running, even one that closed its port after SIGTERM, prune keeps the route and its shares and records the member that survived, so a retry with `portless prune --force` verifies that member and sends SIGKILL. A group prune cannot verify is kept and reported, never signaled, except that a member holding its port while the recorded leader is gone is recorded so a retry can stop it. Prune reports unrelated port holders without killing them. A live route whose recorded directory no longer exists is reported and kept without signaling its PID; stop the process yourself, or replace the route with `portless run --force`.
 
-On Windows, prune cannot verify or signal process groups. It removes stale routes and Tailscale shares and reports any port holders. Prune and clean stop recorded ngrok, cloudflared, and NetBird tunnels only when their executable names match, including on Windows. `portless run` also attempts to stop recorded orphaned process groups on startup.
+On Windows, prune cannot verify or signal process groups. It removes stale routes and Tailscale shares and reports any port holders. Prune and clean stop recorded ngrok, cloudflared, NetBird, and localtunnel tunnels only when their executable names match, including on Windows. `portless run` also attempts to stop recorded orphaned process groups on startup.
 
 ## Proxy control
 

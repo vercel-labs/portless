@@ -649,6 +649,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(stdout).toContain("PORTLESS_PREFIX");
       expect(stdout).toContain("--ngrok");
       expect(stdout).toContain("--cloudflare");
+      expect(stdout).toContain("--localtunnel");
       expect(stdout).toContain("portless clean");
     });
 
@@ -8127,6 +8128,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       { args: ["--netbird-password", "secret"], key: "PORTLESS_NETBIRD_PASSWORD", value: "secret" },
       { args: ["--netbird-pin", "1234"], key: "PORTLESS_NETBIRD_PIN", value: "1234" },
       { args: ["--netbird-groups", "dev,ops"], key: "PORTLESS_NETBIRD_GROUPS", value: "dev,ops" },
+      { args: ["--localtunnel"], key: "PORTLESS_LOCALTUNNEL", value: "1" },
     ])("passes $args to the child in each flag position", ({ args, key, value }) => {
       const child = [process.execPath, "-e", `console.log(process.env.${key})`];
       for (const command of [
@@ -8237,6 +8239,7 @@ describe("CLI", { timeout: 15_000 }, () => {
             PORTLESS_NGROK: "0",
             PORTLESS_NETBIRD: "0",
             PORTLESS_CLOUDFLARE: "0",
+            PORTLESS_LOCALTUNNEL: "0",
             PATH: [tmpDir, process.env.PATH].filter(Boolean).join(path.delimiter),
             ...sharingEnv,
           },
@@ -8248,6 +8251,187 @@ describe("CLI", { timeout: 15_000 }, () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
+
+    it.skipIf(process.platform === "win32")(
+      "starts NetBird and localtunnel together and hands their URLs to the child",
+      async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-netbird-lt-"));
+        const binDir = path.join(tmpDir, "bin");
+        fs.mkdirSync(binDir);
+        const capturePath = path.join(tmpDir, "child-env.json");
+        const ltEnvPath = path.join(tmpDir, "lt-env.json");
+        const routesPath = path.join(tmpDir, "routes.json");
+        const proxy = await startMockProxy(tmpDir);
+        let cli: ReturnType<typeof spawn> | undefined;
+        try {
+          fs.writeFileSync(path.join(tmpDir, "proxy.port"), proxy.port.toString());
+          fs.writeFileSync(
+            path.join(binDir, "netbird"),
+            [
+              "#!/usr/bin/env node",
+              'if (process.argv.includes("status")) {',
+              '  console.log(JSON.stringify({ daemonStatus: "Connected" }));',
+              "  process.exit(0);",
+              "}",
+              'console.log("URL: https://stub-netbird.netbird.cloud/");',
+              "setInterval(() => {}, 1000);",
+              "",
+            ].join("\n"),
+            { mode: 0o755 }
+          );
+          fs.writeFileSync(
+            path.join(binDir, "lt"),
+            [
+              "#!/usr/bin/env node",
+              'if (process.argv.includes("--version")) { console.log("1.9.0"); process.exit(0); }',
+              'const fs = require("node:fs");',
+              `fs.writeFileSync(${JSON.stringify(ltEnvPath)}, JSON.stringify({ host: process.env.HOST, args: process.argv.slice(2) }));`,
+              'console.log("your url is: https://stub-lt.loca.lt/");',
+              "setInterval(() => {}, 1000);",
+              "",
+            ].join("\n"),
+            { mode: 0o755 }
+          );
+
+          const cliEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+            HOST: "0.0.0.0",
+            PORTLESS_STATE_DIR: tmpDir,
+            PORTLESS_PORT: String(proxy.port),
+            PORTLESS_HTTPS: "0",
+            PORTLESS_SYNC_HOSTS: "0",
+            PORTLESS_PREFIX: "",
+            NO_COLOR: "1",
+          };
+          delete cliEnv.PORTLESS;
+          delete cliEnv.PNPM_SCRIPT_SRC_DIR;
+          if (cliEnv.npm_command === "exec") delete cliEnv.npm_command;
+          let output = "";
+          cli = spawn(
+            process.execPath,
+            [
+              CLI_PATH,
+              "myapp",
+              "--netbird",
+              "--localtunnel",
+              process.execPath,
+              "-e",
+              `require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ netbirdUrl: process.env.PORTLESS_NETBIRD_URL, localtunnelUrl: process.env.PORTLESS_LOCALTUNNEL_URL, netbirdFlag: process.env.PORTLESS_NETBIRD, localtunnelFlag: process.env.PORTLESS_LOCALTUNNEL, viteAllowedHosts: process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS }));require("node:http").createServer((req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ host: req.headers.host, forwardedHost: req.headers["x-forwarded-host"] })); }).listen(Number(process.env.PORT), "127.0.0.1");setInterval(() => {}, 1000);`,
+            ],
+            {
+              cwd: tmpDir,
+              env: cliEnv,
+              stdio: ["ignore", "pipe", "pipe"],
+            }
+          );
+          cli.stdout?.on("data", (chunk) => (output += chunk.toString()));
+          cli.stderr?.on("data", (chunk) => (output += chunk.toString()));
+
+          let captured: Record<string, string | undefined> = {};
+          for (let i = 0; i < 40; i++) {
+            try {
+              captured = JSON.parse(fs.readFileSync(capturePath, "utf-8"));
+            } catch {
+              captured = {};
+            }
+            if (captured.netbirdUrl && captured.localtunnelUrl) break;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+
+          for (let i = 0; i < 40; i++) {
+            if (
+              output.includes("NetBird -> https://stub-netbird.netbird.cloud") &&
+              output.includes("localtunnel -> https://stub-lt.loca.lt")
+            ) {
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+
+          expect(output).toContain("NetBird -> https://stub-netbird.netbird.cloud");
+          expect(output).toContain("localtunnel -> https://stub-lt.loca.lt");
+          expect(captured.netbirdUrl, output).toBe("https://stub-netbird.netbird.cloud");
+          expect(captured.localtunnelUrl, output).toBe("https://stub-lt.loca.lt");
+          expect(captured.netbirdFlag).toBeUndefined();
+          expect(captured.localtunnelFlag).toBeUndefined();
+          expect(captured.viteAllowedHosts, output).toBe(".localhost");
+
+          const ltEnv: { host?: string; args: string[] } = JSON.parse(
+            fs.readFileSync(ltEnvPath, "utf-8")
+          );
+          expect(ltEnv.host, output).toBeUndefined();
+          expect(ltEnv.args).toEqual(["--port", expect.any(String)]);
+
+          const bridgePort = Number(ltEnv.args[1]);
+          expect(Number.isInteger(bridgePort), output).toBe(true);
+          const fetchThroughBridge = () =>
+            new Promise<{ host?: string; forwardedHost?: string }>((resolve, reject) => {
+              const req = http.request(
+                {
+                  hostname: "127.0.0.1",
+                  port: bridgePort,
+                  path: "/",
+                  headers: { host: "stub-lt.loca.lt" },
+                },
+                (res) => {
+                  let body = "";
+                  res.setEncoding("utf-8");
+                  res.on("data", (chunk: string) => (body += chunk));
+                  res.on("end", () => {
+                    try {
+                      resolve(JSON.parse(body));
+                    } catch {
+                      reject(new Error(`Bridge returned ${res.statusCode}: ${body}`));
+                    }
+                  });
+                }
+              );
+              req.on("error", reject);
+              req.end();
+            });
+          let forwarded: { host?: string; forwardedHost?: string } | undefined;
+          for (let i = 0; i < 40; i++) {
+            try {
+              forwarded = await fetchThroughBridge();
+              break;
+            } catch {
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+          }
+          expect(forwarded, output).toEqual({
+            host: "myapp.localhost",
+            forwardedHost: "stub-lt.loca.lt",
+          });
+
+          let route: { tunnels?: Record<string, { url?: string; pid?: number }> } | undefined;
+          for (let i = 0; i < 40; i++) {
+            let routes: Array<{
+              hostname: string;
+              tunnels?: Record<string, { url?: string; pid?: number }>;
+            }> = [];
+            try {
+              routes = JSON.parse(fs.readFileSync(routesPath, "utf-8"));
+            } catch {
+              routes = [];
+            }
+            route = routes.find((entry) => entry.hostname.startsWith("myapp"));
+            if (route?.tunnels?.netbird && route.tunnels.localtunnel) break;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+          expect(route?.tunnels).toEqual({
+            netbird: { url: "https://stub-netbird.netbird.cloud", pid: expect.any(Number) },
+            localtunnel: { url: "https://stub-lt.loca.lt", pid: expect.any(Number) },
+          });
+          expect(route).not.toHaveProperty("netbirdUrl");
+        } finally {
+          if (cli) await stopChild(cli);
+          await stopChild(proxy.child);
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      },
+      20_000
+    );
 
     it.skipIf(process.platform === "win32")(
       "infers a Tailscale Service from a dotted app name",

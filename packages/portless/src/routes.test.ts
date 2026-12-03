@@ -248,6 +248,70 @@ describe("RouteStore", () => {
       expect(loaded[0].port).toBe(4001);
     });
 
+    it("lifts legacy tunnel fields into tunnels and strips the flat keys", () => {
+      store.ensureDir();
+      fs.writeFileSync(
+        store.getRoutesPath(),
+        JSON.stringify([
+          {
+            hostname: "legacy.localhost",
+            port: 4001,
+            pid: process.pid,
+            ngrokUrl: "https://abc.ngrok.app",
+            ngrokPid: 11,
+            cloudflareUrl: "https://quick.trycloudflare.com",
+            cloudflarePid: 22,
+            netbirdUrl: "https://app.netbird.cloud",
+            netbirdPid: 33,
+          },
+        ])
+      );
+
+      const [route] = store.loadRoutes();
+      expect(route.tunnels).toEqual({
+        ngrok: { url: "https://abc.ngrok.app", pid: 11 },
+        cloudflare: { url: "https://quick.trycloudflare.com", pid: 22 },
+        netbird: { url: "https://app.netbird.cloud", pid: 33 },
+      });
+      for (const key of [
+        "ngrokUrl",
+        "ngrokPid",
+        "cloudflareUrl",
+        "cloudflarePid",
+        "netbirdUrl",
+        "netbirdPid",
+      ])
+        expect(route).not.toHaveProperty(key);
+    });
+
+    it("saves lifted tunnel fields in the normalized shape", async () => {
+      store.ensureDir();
+      fs.writeFileSync(
+        store.getRoutesPath(),
+        JSON.stringify([
+          {
+            hostname: "legacy.localhost",
+            port: 4001,
+            pid: process.pid,
+            ngrokUrl: "https://abc.ngrok.app",
+            ngrokPid: 11,
+          },
+        ])
+      );
+
+      await store.register({ hostnames: ["other.localhost"], pid: process.pid, port: 4002 });
+
+      const raw = JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8")) as Array<
+        Record<string, unknown>
+      >;
+      const legacy = raw.find((route) => route.hostname === "legacy.localhost");
+      expect(legacy).toMatchObject({
+        tunnels: { ngrok: { url: "https://abc.ngrok.app", pid: 11 } },
+      });
+      expect(legacy).not.toHaveProperty("ngrokUrl");
+      expect(legacy).not.toHaveProperty("ngrokPid");
+    });
+
     it("filters out routes with dead PIDs", () => {
       const deadPid = 999999;
       const routes = [
@@ -342,8 +406,13 @@ describe("RouteStore", () => {
         expect.arrayContaining([unsupported, malformed, incomplete, alias, owned])
       );
       expect(disk()).not.toContainEqual(stale);
-      store.updateRoute("owned.localhost", { ngrokUrl: "https://example.test" });
-      expect(disk()).toContainEqual({ ...owned, ngrokUrl: "https://example.test" });
+      store.updateRoute("owned.localhost", {
+        tunnels: { ngrok: { url: "https://example.test" } },
+      });
+      expect(disk()).toContainEqual({
+        ...owned,
+        tunnels: { ngrok: { url: "https://example.test" } },
+      });
       expect(store.transferRoute("owned.localhost", process.pid, process.ppid)).toBe(true);
       store.remove(["alias.localhost"], 0);
 
@@ -414,16 +483,14 @@ describe("RouteStore", () => {
       const metadata = {
         tailscaleShare: share,
         tailscaleHttpsPort: 8443,
-        netbirdUrl: "https://netbird.example",
-        netbirdPid: 1234,
+        tunnels: { netbird: { url: "https://netbird.example", pid: 1234 } },
       };
       store.updateRoute("app.localhost", metadata);
       expect(store.loadRoutes()[0]).toMatchObject(metadata);
       store.updateRoute("app.localhost", {
         tailscaleShare: null,
         tailscaleHttpsPort: null,
-        netbirdUrl: null,
-        netbirdPid: null,
+        tunnels: { netbird: null },
       });
       const [live, recovery] = store.loadRoutes({ includeStale: true });
       for (const key of Object.keys(metadata)) expect(live).not.toHaveProperty(key);
@@ -437,8 +504,10 @@ describe("RouteStore", () => {
         tailscaleSharePending: true,
         tailscaleHttpsPort: 8443,
         tailscaleFunnel: true,
-        netbirdUrl: "https://netbird.example",
-        netbirdPid: 1234,
+        tunnels: { netbird: { url: "https://netbird.example", pid: 1234 } },
+      });
+      expect(store.loadRoutes()[0].tunnels).toEqual({
+        netbird: { url: "https://netbird.example", pid: 1234 },
       });
       expect(store.transferRoute("app.localhost", process.pid, process.ppid)).toBe(true);
       const route = store.loadRoutes()[0];
@@ -448,8 +517,7 @@ describe("RouteStore", () => {
         "tailscaleSharePending",
         "tailscaleHttpsPort",
         "tailscaleFunnel",
-        "netbirdUrl",
-        "netbirdPid",
+        "tunnels",
       ])
         expect(route).not.toHaveProperty(key);
     });
@@ -466,9 +534,12 @@ describe("RouteStore", () => {
             { hostname: "gone.localhost", port: 4002, pid: 999999 },
           ])
         );
-        store.updateRoute("live.localhost", { netbirdPid: 1234 });
+        store.updateRoute("live.localhost", { tunnels: { netbird: { pid: 1234 } } });
         expect(store.loadRoutes({ includeStale: true })).toEqual([
-          expect.objectContaining({ hostname: "live.localhost", netbirdPid: 1234 }),
+          expect.objectContaining({
+            hostname: "live.localhost",
+            tunnels: { netbird: { pid: 1234 } },
+          }),
           expect.objectContaining({ ...stale, tailscaleShare, retired: true }),
         ]);
         await expect(
@@ -964,7 +1035,17 @@ describe("RouteStore", () => {
       ngrokPid: 5151,
       registeredAt: Date.now() - 60_000,
     };
-    const retiredRoute = { ...staleRoute, retired: true };
+    const normalizedStaleRoute = {
+      hostname: staleRoute.hostname,
+      port: staleRoute.port,
+      pid: staleRoute.pid,
+      childPgid: staleRoute.childPgid,
+      childStartTime: staleRoute.childStartTime,
+      tailscaleHttpsPort: staleRoute.tailscaleHttpsPort,
+      registeredAt: staleRoute.registeredAt,
+      tunnels: { ngrok: { pid: 5151 } },
+    };
+    const retiredRoute = { ...normalizedStaleRoute, retired: true as const };
 
     const writeRoutes = (routes: unknown[]) =>
       fs.writeFileSync(path.join(tmpDir, "routes.json"), JSON.stringify(routes));
@@ -975,7 +1056,7 @@ describe("RouteStore", () => {
         port: number;
         orphanPid?: number;
         orphanStartTime?: string;
-        ngrokUrl?: string;
+        tunnels?: Record<string, { url?: string; pid?: number }>;
       }>;
 
     it("keeps a stale record out of the active view", () => {
@@ -983,7 +1064,7 @@ describe("RouteStore", () => {
       writeRoutes([staleRoute]);
 
       expect(store.loadRoutes()).toEqual([]);
-      expect(store.loadRoutes({ includeStale: true })).toEqual([staleRoute]);
+      expect(store.loadRoutes({ includeStale: true })).toEqual([normalizedStaleRoute]);
     });
 
     it.each([
@@ -1001,7 +1082,11 @@ describe("RouteStore", () => {
         const { port } = await store.register({ hostnames: [shared.hostname], pid: process.pid });
         expect(port).not.toBe(shared.port);
         expect(store.loadRoutes()[0].port).toBe(port);
-        expect(store.findStaleRoutes()).toContainEqual({ ...shared, retired: true });
+        expect(store.findStaleRoutes()).toContainEqual({
+          ...normalizedStaleRoute,
+          ...metadata,
+          retired: true as const,
+        });
       } finally {
         random.mockRestore();
       }
@@ -1082,7 +1167,9 @@ describe("RouteStore", () => {
       writeRoutes([staleRoute]);
 
       await store.register({ hostnames: ["other.localhost"], pid: process.pid, port: 4001 });
-      store.updateRoute("other.localhost", { ngrokUrl: "https://other.ngrok.app" });
+      store.updateRoute("other.localhost", {
+        tunnels: { ngrok: { url: "https://other.ngrok.app" } },
+      });
       expect(store.transferRoute("other.localhost", process.pid, process.ppid)).toBe(true);
       store.remove(["other.localhost"], process.ppid);
 
@@ -1127,7 +1214,7 @@ describe("RouteStore", () => {
       writeRoutes([staleRoute, live]);
 
       const all = store.loadRoutes({ includeStale: true });
-      expect(all).toEqual([live, staleRoute]);
+      expect(all).toEqual([live, normalizedStaleRoute]);
       expect(all.find((route) => route.hostname === "stale.localhost")).toEqual(live);
     });
 
@@ -1136,10 +1223,15 @@ describe("RouteStore", () => {
       const live = { hostname: "stale.localhost", port: 4999, pid: process.pid };
       writeRoutes([staleRoute, live]);
 
-      store.updateRoute("stale.localhost", { ngrokUrl: "https://live.ngrok.app" });
+      store.updateRoute("stale.localhost", {
+        tunnels: { ngrok: { url: "https://live.ngrok.app" } },
+      });
 
       const raw = readRaw();
-      expect(raw[0]).toEqual({ ...live, ngrokUrl: "https://live.ngrok.app" });
+      expect(raw[0]).toEqual({
+        ...live,
+        tunnels: { ngrok: { url: "https://live.ngrok.app" } },
+      });
       expect(raw[1]).toEqual(retiredRoute);
     });
 
@@ -1164,7 +1256,9 @@ describe("RouteStore", () => {
 
       expect(store.removeStaleRoute("stale.localhost", 111111)).toBe(false);
       expect(store.removeStaleRoute("stale.localhost", deadPid)).toBe(true);
-      expect(readRaw()).toEqual([{ ...second, retired: true }]);
+      expect(readRaw()).toEqual([
+        { ...normalizedStaleRoute, hostname: "second.localhost", port: 4311, retired: true },
+      ]);
     });
 
     it("drops stale entries without recovery data on the next write", async () => {
@@ -1175,6 +1269,41 @@ describe("RouteStore", () => {
       await store.register({ hostnames: ["other.localhost"], pid: process.pid, port: 4001 });
 
       expect(readRaw().map((route) => route.hostname)).toEqual(["other.localhost"]);
+    });
+
+    it("keeps a stale record whose only recovery data is a legacy tunnel pid", async () => {
+      store.ensureDir();
+      const legacy = {
+        hostname: "orphan.localhost",
+        port: 4300,
+        pid: deadPid,
+        ngrokPid: 5252,
+        registeredAt: Date.now() - 60_000,
+      };
+      writeRoutes([legacy]);
+
+      expect(store.findStaleRoutes()).toEqual([
+        {
+          hostname: "orphan.localhost",
+          port: 4300,
+          pid: deadPid,
+          registeredAt: legacy.registeredAt,
+          tunnels: { ngrok: { pid: 5252 } },
+        },
+      ]);
+
+      await store.register({ hostnames: ["other.localhost"], pid: process.pid, port: 4001 });
+
+      const saved = readRaw().find((route) => route.hostname === "orphan.localhost");
+      expect(saved).toEqual({
+        hostname: "orphan.localhost",
+        port: 4300,
+        pid: deadPid,
+        registeredAt: legacy.registeredAt,
+        tunnels: { ngrok: { pid: 5252 } },
+        retired: true,
+      });
+      expect(saved).not.toHaveProperty("ngrokPid");
     });
   });
 
@@ -1191,21 +1320,22 @@ describe("RouteStore", () => {
     it("drops sharing URLs, whose tunnels stop with the previous owner", async () => {
       await store.register({ hostnames: ["myapp.localhost"], pid: process.pid, port: 4001 });
       store.updateRoute("myapp.localhost", {
-        ngrokUrl: "https://abc.ngrok.app",
-        ngrokPid: 123,
-        cloudflareUrl: "https://abc.trycloudflare.com",
-        cloudflarePid: 456,
+        tunnels: {
+          ngrok: { url: "https://abc.ngrok.app", pid: 123 },
+          cloudflare: { url: "https://abc.trycloudflare.com", pid: 456 },
+        },
         tunnelPending: true,
         tailscaleUrl: "https://dev.tail1234.ts.net",
         tailscaleHttpsPort: 8443,
         tailscaleFunnel: true,
       });
+      expect(store.loadRoutes()[0].tunnels).toEqual({
+        ngrok: { url: "https://abc.ngrok.app", pid: 123 },
+        cloudflare: { url: "https://abc.trycloudflare.com", pid: 456 },
+      });
       store.transferRoute("myapp.localhost", process.pid, process.ppid);
       const route = store.loadRoutes()[0];
-      expect(route.ngrokUrl).toBeUndefined();
-      expect(route.ngrokPid).toBeUndefined();
-      expect(route.cloudflareUrl).toBeUndefined();
-      expect(route.cloudflarePid).toBeUndefined();
+      expect(route).not.toHaveProperty("tunnels");
       expect(route.tunnelPending).toBeUndefined();
       expect(route.tailscaleUrl).toBeUndefined();
       expect(route.tailscaleHttpsPort).toBeUndefined();
@@ -1554,20 +1684,51 @@ describe("RouteStore", () => {
       expect(routes[0].tailscaleUrl).toBeUndefined();
     });
 
-    it("persists, loads and clears ngrok fields via updateRoute", async () => {
+    it("merges one tunnel without clobbering another", async () => {
       await store.register({ hostnames: ["myapp.localhost"], pid: process.pid, port: 4123 });
       store.updateRoute("myapp.localhost", {
-        ngrokUrl: "https://abc123.ngrok.app",
-        ngrokPid: 12345,
+        tunnels: {
+          ngrok: { url: "https://abc123.ngrok.app", pid: 12345 },
+          cloudflare: { url: "https://quick.trycloudflare.com", pid: 6789 },
+        },
       });
-      let routes = store.loadRoutes();
-      expect(routes[0].ngrokUrl).toBe("https://abc123.ngrok.app");
-      expect(routes[0].ngrokPid).toBe(12345);
+      store.updateRoute("myapp.localhost", {
+        tunnels: { ngrok: { url: "https://new.ngrok.app", pid: 23456 } },
+      });
 
-      store.updateRoute("myapp.localhost", { ngrokUrl: null, ngrokPid: null });
-      routes = store.loadRoutes();
-      expect(routes[0].ngrokUrl).toBeUndefined();
-      expect(routes[0].ngrokPid).toBeUndefined();
+      const expected = {
+        ngrok: { url: "https://new.ngrok.app", pid: 23456 },
+        cloudflare: { url: "https://quick.trycloudflare.com", pid: 6789 },
+      };
+      expect(store.loadRoutes()[0].tunnels).toEqual(expected);
+      const raw = JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8")) as Array<
+        Record<string, unknown>
+      >;
+      expect(raw[0].tunnels).toEqual(expected);
+      expect(raw[0]).not.toHaveProperty("ngrokUrl");
+      expect(raw[0]).not.toHaveProperty("cloudflarePid");
+    });
+
+    it("clears one tunnel, drops the map when the last one goes, and clears all at once", async () => {
+      await store.register({ hostnames: ["myapp.localhost"], pid: process.pid, port: 4123 });
+      store.updateRoute("myapp.localhost", {
+        tunnels: {
+          ngrok: { url: "https://abc123.ngrok.app", pid: 12345 },
+          cloudflare: { url: "https://quick.trycloudflare.com", pid: 6789 },
+        },
+      });
+
+      store.updateRoute("myapp.localhost", { tunnels: { ngrok: null } });
+      expect(store.loadRoutes()[0].tunnels).toEqual({
+        cloudflare: { url: "https://quick.trycloudflare.com", pid: 6789 },
+      });
+
+      store.updateRoute("myapp.localhost", { tunnels: { cloudflare: null } });
+      expect(store.loadRoutes()[0]).not.toHaveProperty("tunnels");
+
+      store.updateRoute("myapp.localhost", { tunnels: { ngrok: { pid: 1 }, netbird: { pid: 2 } } });
+      store.updateRoute("myapp.localhost", { tunnels: null });
+      expect(store.loadRoutes()[0]).not.toHaveProperty("tunnels");
     });
   });
 
@@ -2099,7 +2260,7 @@ describe("RouteStore", () => {
       const tunnel = await spawnTunnel();
       try {
         await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
-        store.updateRoute("app.localhost", { ngrokPid: tunnel.pid });
+        store.updateRoute("app.localhost", { tunnels: { ngrok: { pid: tunnel.pid } } });
         await expect(
           store.register({
             hostnames: ["app.localhost"],
@@ -2176,7 +2337,7 @@ describe("RouteStore", () => {
       const tunnel = await spawnTunnel();
       try {
         await store.register({ hostnames: ["app.localhost"], pid: owner.pid, port: owner.port });
-        store.updateRoute("app.localhost", { ngrokPid: tunnel.pid });
+        store.updateRoute("app.localhost", { tunnels: { ngrok: { pid: tunnel.pid } } });
         store.remove(["app.localhost"], owner.pid);
         expect(store.loadRoutes()).toEqual([]);
         await owner.stop();
