@@ -240,12 +240,18 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
     </tr>
     <tr>
       <td>`PORTLESS_LAN`</td>
-      <td>Set to `1` to always enable LAN mode (mDNS `.local` domains)</td>
+      <td>
+        Set to `1` to always enable LAN mode (mDNS `.local` domains). Values from `PORTLESS_TLD` are
+        kept and `.local` is appended when missing.
+      </td>
       <td>off</td>
     </tr>
     <tr>
       <td>`PORTLESS_TLD`</td>
-      <td>Use one or more TLDs, single or multi-segment (e.g. `localhost,dev.example.com`)</td>
+      <td>
+        Use one or more TLDs, single or multi-segment (e.g. `localhost,dev.example.com`). In LAN
+        mode, `.local` is appended when the list does not already include it.
+      </td>
       <td>`localhost`</td>
     </tr>
     <tr>
@@ -283,8 +289,37 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
     </tr>
     <tr>
       <td>`PORTLESS_UNPRIVILEGED`</td>
-      <td>Set to `1` to take a port below 1024 without sudo (same as `--unprivileged`)</td>
+      <td>
+        Set to `1` to take a port below 1024 without sudo (same as `--unprivileged`). Binds
+        `127.0.0.1` and `::1` when this process can bind loopback without root, and falls back to
+        `0.0.0.0` and `::` with loopback-only peers only when the loopback bind needs root.
+      </td>
       <td>off</td>
+    </tr>
+    <tr>
+      <td>`PORTLESS_BIND_ALL`</td>
+      <td>
+        Set to `1` to bind `0.0.0.0` and `::` and accept non-loopback peers without LAN mode, mDNS,
+        or a TLD change (same as `--bind-all`). Set to `0` to switch back.
+      </td>
+      <td>off</td>
+    </tr>
+    <tr>
+      <td>`PORTLESS_HTTP_REDIRECT`</td>
+      <td>
+        Set to `0` to stop answering plain HTTP with a redirect to HTTPS (same as
+        `--no-http-redirect`). Set to `1` to restore the listener on port `80`. Cannot be combined
+        with `PORTLESS_REDIRECT_PORT`.
+      </td>
+      <td>on</td>
+    </tr>
+    <tr>
+      <td>`PORTLESS_REDIRECT_PORT`</td>
+      <td>
+        Port for the HTTP-to-HTTPS redirect listener instead of `80` (same as `--redirect-port`). If
+        that port is unavailable, the main HTTPS proxy keeps running.
+      </td>
+      <td>`80`</td>
     </tr>
     <tr>
       <td>`PORTLESS_STATE_DIR`</td>
@@ -409,6 +444,25 @@ Portless stores state (routes, PID file, port file, TLS marker) in `~/.portless`
     <tr>
       <td>`proxy.lan`</td>
       <td>Remembers LAN mode and stores the last known LAN IP</td>
+    </tr>
+    <tr>
+      <td>`proxy.bind-all`</td>
+      <td>Remembers bind-all mode across restarts until `PORTLESS_BIND_ALL=0` clears it</td>
+    </tr>
+    <tr>
+      <td>`proxy.bind`</td>
+      <td>
+        Where the proxy listener binds: `loopback` for `127.0.0.1` and `::1`, or `wildcard` for
+        `0.0.0.0` and `::`. A proxy started before this file existed is inferred from `proxy.lan`,
+        `proxy.bind-all`, and `proxy.unprivileged`. Cleared when the proxy stops.
+      </td>
+    </tr>
+    <tr>
+      <td>`proxy.redirect-port`</td>
+      <td>
+        HTTP port that redirects to HTTPS, or `0` when the listener is off. Cleared when the port is
+        the default, the proxy runs without HTTPS, or the proxy stops normally.
+      </td>
     </tr>
   </tbody>
 </table>
