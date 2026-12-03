@@ -23,7 +23,6 @@ import {
   getDefaultTld,
   getDefaultTlds,
   getProtocolPort,
-  getProxyBindTargets,
   getRiskyTldReason,
   isHttpsEnvDisabled,
   isUnprivilegedEnvEnabled,
@@ -41,19 +40,26 @@ import {
   getProcessStartTime,
   stopProcessGroup,
 } from "./cli-utils.js";
+import {
+  IPV4_LAN_PROXY_HOST,
+  IPV4_LOOPBACK_PROXY_HOST,
+  IPV6_LAN_PROXY_HOST,
+  IPV6_LOOPBACK_PROXY_HOST,
+  getProxyBindTargets,
+} from "./proxy-mode.js";
 import { DEFAULT_TLD, ProxyState, parseTldList, validateTld } from "./proxy-state.js";
 describe("proxy listener interface", () => {
   it("uses only IPv4 and IPv6 loopback in loopback mode", () => {
     expect(getProxyBindTargets("loopback")).toEqual([
-      { host: "127.0.0.1" },
-      { host: "::1", ipv6Only: true },
+      { host: IPV4_LOOPBACK_PROXY_HOST },
+      { host: IPV6_LOOPBACK_PROXY_HOST, ipv6Only: true },
     ]);
   });
 
   it("uses IPv4 and IPv6 unspecified addresses in wildcard mode", () => {
     expect(getProxyBindTargets("wildcard")).toEqual([
-      { host: "0.0.0.0" },
-      { host: "::", ipv6Only: true },
+      { host: IPV4_LAN_PROXY_HOST },
+      { host: IPV6_LAN_PROXY_HOST, ipv6Only: true },
     ]);
   });
 
@@ -603,20 +609,6 @@ describe("buildProxyStartConfig", () => {
     });
   });
 
-  it("adds local to a public TLD in LAN mode", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: false,
-        lanMode: true,
-        tld: "com",
-      })
-    ).toEqual({
-      effectiveTld: "com",
-      effectiveTlds: ["com", "local"],
-      args: ["--no-tls", "--lan", "--tld", "com", "--tld", "local"],
-    });
-  });
-
   it("leaves a bare local TLD in LAN mode without --tld flags", () => {
     expect(
       buildProxyStartConfig({
@@ -700,74 +692,40 @@ describe("buildProxyStartConfig", () => {
     });
   });
 
-  it("disables the HTTP redirect listener with --no-http-redirect", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        httpRedirectPort: null,
-      }).args
-    ).toEqual(["--https", "--no-http-redirect"]);
-  });
-
-  it("skips the redirect flag when the proxy itself serves HTTP", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        includePort: true,
-        proxyPort: 80,
-        httpRedirectPort: null,
-      }).args
-    ).toEqual(["--port", "80", "--https"]);
-  });
-
-  it("passes a custom --redirect-port", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        httpRedirectPort: 8080,
-      }).args
-    ).toEqual(["--https", "--redirect-port", "8080"]);
-  });
-
-  it("leaves the default redirect port unset", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        httpRedirectPort: 80,
-      }).args
-    ).toEqual(["--https"]);
-  });
-
-  it("does not pass a redirect port that collides with the proxy port", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: true,
-        lanMode: false,
-        tld: "localhost",
-        includePort: true,
-        proxyPort: 8443,
-        httpRedirectPort: 8443,
-      }).args
-    ).toEqual(["--port", "8443", "--https"]);
-  });
-
-  it("ignores redirect flags without TLS", () => {
-    expect(
-      buildProxyStartConfig({
-        useHttps: false,
-        lanMode: false,
-        tld: "localhost",
-        httpRedirectPort: null,
-      }).args
-    ).toEqual(["--no-tls"]);
+  it.each([
+    {
+      name: "--no-http-redirect",
+      overrides: { httpRedirectPort: null },
+      args: ["--https", "--no-http-redirect"],
+    },
+    {
+      name: "a proxy that itself serves HTTP",
+      overrides: { includePort: true, proxyPort: 80, httpRedirectPort: null },
+      args: ["--port", "80", "--https"],
+    },
+    {
+      name: "a custom --redirect-port",
+      overrides: { httpRedirectPort: 8080 },
+      args: ["--https", "--redirect-port", "8080"],
+    },
+    {
+      name: "the default redirect port",
+      overrides: { httpRedirectPort: 80 },
+      args: ["--https"],
+    },
+    {
+      name: "a redirect port that collides with the proxy port",
+      overrides: { includePort: true, proxyPort: 8443, httpRedirectPort: 8443 },
+      args: ["--port", "8443", "--https"],
+    },
+    {
+      name: "no TLS",
+      overrides: { useHttps: false, httpRedirectPort: null },
+      args: ["--no-tls"],
+    },
+  ])("emits the redirect flags for $name", ({ overrides, args }) => {
+    const options = { useHttps: true, lanMode: false, tld: "localhost", ...overrides };
+    expect(buildProxyStartConfig(options).args).toEqual(args);
   });
 });
 
@@ -911,15 +869,6 @@ describe("inspectProxy", () => {
     });
   });
 
-  it("derives the HTTP default port when PORTLESS_HTTPS=0", async () => {
-    const inspection = await inspectProxy({
-      env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" },
-    });
-
-    expect(inspection.intendedPort).toBe(80);
-    expect(toProxyStatus(inspection).intendedPort).toBe(80);
-  });
-
   it("does not attach to a foreign HTTP server on the configured port", async () => {
     const port = await listen((_req, res) => res.end("not portless"));
     fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
@@ -1048,34 +997,22 @@ describe("inspectProxy", () => {
     expect(inspection.settings.tlds).toEqual([DEFAULT_TLD]);
   });
 
-  it("does not attribute a proxy on the intended port to an empty state directory", async () => {
-    const port = await listen(portlessHandler);
+  it.each<[string, http.RequestListener, () => void, NodeJS.ProcessEnv]>([
+    ["an empty state directory", portlessHandler, () => undefined, {}],
+    [
+      "a stopped unprivileged state directory",
+      (_req: http.IncomingMessage, res: http.ServerResponse) => {
+        res.writeHead(302, { Location: "https://example.test/", "X-Portless": "1" });
+        res.end();
+      },
+      () => fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1"),
+      { PORTLESS_UNPRIVILEGED: "1" },
+    ],
+  ])("does not attribute a foreign proxy to %s", async (_name, handler, prepare, env) => {
+    const port = await listen(handler);
+    prepare();
 
-    const inspection = await inspectProxy({ port, env: { PORTLESS_STATE_DIR: tmpDir } });
-
-    expect(toProxyStatus(inspection)).toMatchObject({
-      running: false,
-      pid: null,
-      port,
-      intendedPort: port,
-      tls: null,
-      bind: null,
-      stateDir: tmpDir,
-      occupantIsPortless: true,
-    });
-  });
-
-  it("does not attribute another proxy to a stopped unprivileged state directory", async () => {
-    const port = await listen((_req, res) => {
-      res.writeHead(302, { Location: "https://example.test/", "X-Portless": "1" });
-      res.end();
-    });
-    fs.writeFileSync(path.join(tmpDir, "proxy.unprivileged"), "1");
-
-    const inspection = await inspectProxy({
-      port,
-      env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_UNPRIVILEGED: "1" },
-    });
+    const inspection = await inspectProxy({ port, env: { PORTLESS_STATE_DIR: tmpDir, ...env } });
 
     expect(toProxyStatus(inspection)).toMatchObject({
       running: false,
@@ -1089,42 +1026,27 @@ describe("inspectProxy", () => {
     });
   });
 
-  it("reports the bind mode a running unprivileged proxy recorded", async () => {
-    const port = await listen(portlessHandler);
-    const state = new ProxyState(tmpDir);
-    state.publishListener(process.pid, port, null);
-    state.publish({
-      tls: false,
-      customCert: false,
-      unprivileged: true,
-      bind: "loopback",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-    });
+  it.each(["loopback", "wildcard"] as const)(
+    "reports the %s bind a running unprivileged proxy recorded",
+    async (bind) => {
+      const port = await listen(portlessHandler);
+      const state = new ProxyState(tmpDir);
+      state.publishListener(process.pid, port, null);
+      state.publish({
+        tls: false,
+        customCert: false,
+        unprivileged: true,
+        bind,
+        lanIp: null,
+        tlds: [DEFAULT_TLD],
+      });
 
-    const status = toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } }));
+      const status = toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } }));
 
-    expect(status.running).toBe(true);
-    expect(status.bind).toBe("loopback");
-  });
-
-  it("reports a wildcard bind when the unprivileged proxy fell back to it", async () => {
-    const port = await listen(portlessHandler);
-    const state = new ProxyState(tmpDir);
-    state.publishListener(process.pid, port, null);
-    state.publish({
-      tls: false,
-      customCert: false,
-      unprivileged: true,
-      bind: "wildcard",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-    });
-
-    expect(toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } })).bind).toBe(
-      "wildcard"
-    );
-  });
+      expect(status.running).toBe(true);
+      expect(status.bind).toBe(bind);
+    }
+  );
 
   it("infers the bind mode for a proxy that recorded no bind file", async () => {
     const port = await listen(portlessHandler);

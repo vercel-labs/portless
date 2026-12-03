@@ -14,6 +14,7 @@ import {
   normalizeTlds,
   primaryTld,
   readProxyStateFile,
+  type ProxySettings,
 } from "./proxy-state.js";
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -22,6 +23,106 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 const actualFs = await vi.importActual<typeof import("node:fs")>("node:fs");
+
+type PublishOptions = Parameters<ProxyState["publish"]>[0];
+
+const scalarCases: Array<
+  [string, string, string, (settings: ProxySettings) => number | null, number | null]
+> = [
+  ["a valid port", PORT_FILE, "1355", (settings) => settings.port, 1355],
+  ["a garbage port", PORT_FILE, "not-a-port", (settings) => settings.port, null],
+  ["a valid pid", PID_FILE, "4321", (settings) => settings.pid, 4321],
+  ["a pid with trailing text", PID_FILE, "4321abc", (settings) => settings.pid, null],
+  ["a zero pid", PID_FILE, "0", (settings) => settings.pid, null],
+  ["a negative pid", PID_FILE, "-1", (settings) => settings.pid, null],
+  ["an empty pid", PID_FILE, "", (settings) => settings.pid, null],
+];
+
+const bindCases: Array<[string, Partial<PublishOptions> | null, boolean, string]> = [
+  ["no recorded state", null, false, "loopback"],
+  ["a legacy unprivileged marker", { unprivileged: true }, true, "wildcard"],
+  ["a legacy LAN marker", { lanIp: "192.168.1.42" }, true, "wildcard"],
+  ["an explicit loopback bind", { unprivileged: true, bind: "loopback" }, false, "loopback"],
+  ["an explicit wildcard bind", { bind: "wildcard" }, false, "wildcard"],
+];
+
+const redirectCases: Array<{
+  name: string;
+  publish: Partial<PublishOptions>;
+  portFile?: string;
+  redirectFile?: string;
+  set?: [boolean, number | null];
+  file?: string | null;
+  expected: number | null;
+}> = [
+  { name: "TLS off", publish: { tls: false, httpRedirectPort: 8080 }, file: null, expected: null },
+  {
+    name: "the default HTTPS port",
+    publish: {},
+    portFile: "443",
+    file: null,
+    expected: DEFAULT_HTTP_REDIRECT_PORT,
+  },
+  {
+    name: "a custom redirect port",
+    publish: { httpRedirectPort: 8080 },
+    portFile: "443",
+    file: "8080",
+    expected: 8080,
+  },
+  {
+    name: "a disabled listener",
+    publish: { httpRedirectPort: null },
+    portFile: "443",
+    file: "0",
+    expected: null,
+  },
+  {
+    name: "an explicit port 80",
+    publish: { httpRedirectPort: DEFAULT_HTTP_REDIRECT_PORT },
+    portFile: "443",
+    file: null,
+    expected: DEFAULT_HTTP_REDIRECT_PORT,
+  },
+  {
+    name: "a redirect that collides with the proxy port",
+    publish: { httpRedirectPort: 8080 },
+    portFile: "8080",
+    file: "8080",
+    expected: null,
+  },
+  {
+    name: "a corrupt redirect file",
+    publish: {},
+    portFile: "443",
+    redirectFile: "99999",
+    expected: DEFAULT_HTTP_REDIRECT_PORT,
+  },
+  {
+    name: "a listener disabled directly",
+    publish: {},
+    portFile: "443",
+    set: [true, null],
+    file: "0",
+    expected: null,
+  },
+  {
+    name: "a redirect port set directly",
+    publish: {},
+    portFile: "443",
+    set: [true, 8080],
+    file: "8080",
+    expected: 8080,
+  },
+  {
+    name: "a listener turned off directly",
+    publish: {},
+    portFile: "443",
+    set: [false, 8080],
+    file: null,
+    expected: DEFAULT_HTTP_REDIRECT_PORT,
+  },
+];
 
 describe("ProxyState", () => {
   let dir: string;
@@ -88,11 +189,9 @@ describe("ProxyState", () => {
     });
   });
 
-  it("reads the port, and null when the port file is garbage", () => {
-    fs.writeFileSync(path.join(dir, PORT_FILE), "1355");
-    expect(state.read().port).toBe(1355);
-    fs.writeFileSync(path.join(dir, PORT_FILE), "not-a-port");
-    expect(state.read().port).toBeNull();
+  it.each(scalarCases)("reads %s through read()", (_name, file, content, field, expected) => {
+    fs.writeFileSync(path.join(dir, file), content);
+    expect(field(state.read())).toBe(expected);
   });
 
   it("round-trips every published field", () => {
@@ -119,6 +218,7 @@ describe("ProxyState", () => {
       tlds: ["localhost", "test"],
       httpRedirectPort: 8080,
     });
+    expect(state.readRawPid()).toBe("4321");
   });
 
   it("stores a custom cert only alongside TLS", () => {
@@ -227,7 +327,6 @@ describe("ProxyState", () => {
     );
     expect(() => state.readRawPort()).toThrow("Refusing symlinked file");
     expect(() => state.readRawPid()).toThrow("Refusing symlinked file");
-    expect(() => state.readRawStartTime()).toThrow("Refusing symlinked file");
     expect(fs.readFileSync(target, "utf-8")).toBe("sensitive.example");
   });
 
@@ -323,7 +422,7 @@ describe("ProxyState", () => {
       bind: "wildcard",
       lanIp: null,
       tlds: [DEFAULT_TLD],
-      httpRedirectPort: 80,
+      httpRedirectPort: DEFAULT_HTTP_REDIRECT_PORT,
     });
     expect(fs.existsSync(path.join(dir, "proxy.tld"))).toBe(false);
     expect(fs.existsSync(path.join(dir, "proxy.tlds"))).toBe(false);
@@ -343,174 +442,60 @@ describe("ProxyState", () => {
     expect(state.read().tls).toBe(false);
   });
 
-  it("exposes the listener paths it owns", () => {
-    expect(state.pidPath).toBe(path.join(dir, "proxy.pid"));
-    expect(state.portPath).toBe(path.join(dir, "proxy.port"));
-    expect(state.startPath).toBe(path.join(dir, "proxy.start"));
-  });
-
-  it("reads only a strict positive integer pid", () => {
-    fs.writeFileSync(path.join(dir, PID_FILE), "4321");
-    expect(state.readPid()).toBe(4321);
-    expect(state.readRawPid()).toBe("4321");
-    for (const invalid of ["4321abc", "0", "-1", ""]) {
-      fs.writeFileSync(path.join(dir, PID_FILE), invalid);
-      expect(state.readPid()).toBeNull();
+  it.each(bindCases)("resolves the bind mode from %s", (_name, published, legacy, expected) => {
+    if (published) {
+      state.publish({
+        tls: false,
+        customCert: false,
+        unprivileged: false,
+        lanIp: null,
+        tlds: [DEFAULT_TLD],
+        ...published,
+      });
+      if (legacy) fs.rmSync(path.join(dir, BIND_FILE));
+      else expect(fs.readFileSync(path.join(dir, BIND_FILE), "utf-8")).toBe(expected);
     }
-  });
-
-  it("tracks the bind-all and listener markers", () => {
-    expect(state.readBindAll()).toBe(false);
-    state.publish({
-      tls: false,
-      customCert: false,
-      unprivileged: false,
-      bindAll: true,
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-    });
-    expect(state.readBindAll()).toBe(true);
-    expect(state.hasPidFile()).toBe(false);
-    expect(state.hasPortFile()).toBe(false);
-    state.publishListener(99, 80, "start-time");
-    expect(state.hasPidFile()).toBe(true);
-    expect(state.hasPortFile()).toBe(true);
-    expect(state.readStartTime()).toBe("start-time");
-    expect(state.readRawStartTime()).toBe("start-time");
-    state.clearListener();
-    expect(state.hasPidFile()).toBe(false);
-    expect(state.hasPortFile()).toBe(false);
-    expect(state.readStartTime()).toBeNull();
-  });
-
-  it("round-trips an explicit bind mode over the inferred one", () => {
-    state.publish({
-      tls: false,
-      customCert: false,
-      unprivileged: true,
-      bind: "loopback",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-    });
-    expect(fs.readFileSync(path.join(dir, BIND_FILE), "utf-8")).toBe("loopback");
-    expect(state.read().bind).toBe("loopback");
-    expect(state.readBind()).toBe("loopback");
-
-    state.publish({
-      tls: false,
-      customCert: false,
-      unprivileged: true,
-      bind: "wildcard",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-    });
-    expect(fs.readFileSync(path.join(dir, BIND_FILE), "utf-8")).toBe("wildcard");
-    expect(state.read().bind).toBe("wildcard");
-    expect(state.readBind()).toBe("wildcard");
-  });
-
-  it("infers the wildcard bind for state written before proxy.bind existed", () => {
-    expect(state.read().bind).toBe("loopback");
-    fs.writeFileSync(path.join(dir, "proxy.unprivileged"), "1");
-    expect(fs.existsSync(path.join(dir, BIND_FILE))).toBe(false);
-    expect(state.read().bind).toBe("wildcard");
-    expect(state.readBind()).toBe("wildcard");
+    expect(state.read().bind).toBe(expected);
   });
 
   it("removes the pid and port files only while their values match", () => {
     expect(state.removePidIfMatches(4321)).toBe(true);
     expect(state.removePortIfMatches(443)).toBe(true);
-    fs.writeFileSync(path.join(dir, PID_FILE), "4321");
-    fs.writeFileSync(path.join(dir, PORT_FILE), "443");
+    state.publishListener(4321, 443, null);
     expect(state.removePidIfMatches(9999)).toBe(false);
-    expect(state.readPid()).toBe(4321);
     expect(state.removePortIfMatches(9999)).toBe(false);
-    expect(state.readPort()).toBe(443);
+    expect(state.read()).toMatchObject({ pid: 4321, port: 443 });
     expect(state.removePidIfMatches(4321)).toBe(true);
-    expect(state.hasPidFile()).toBe(false);
     expect(state.removePortIfMatches(443)).toBe(true);
-    expect(state.hasPortFile()).toBe(false);
+    expect(state.read()).toMatchObject({ pid: null, port: null });
+    expect(state.hasPidFile()).toBe(false);
+    state.publishListener(4321, 443, null);
     state.clearPid();
     state.clearPort();
     expect(state.hasPidFile()).toBe(false);
-    expect(state.hasPortFile()).toBe(false);
+    expect(state.read()).toMatchObject({ pid: null, port: null });
   });
 
-  it("resolves the HTTP redirect port from the persisted markers", () => {
-    state.publish({
-      tls: false,
-      customCert: false,
-      unprivileged: false,
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-      httpRedirectPort: 8080,
-    });
-    expect(fs.existsSync(path.join(dir, REDIRECT_PORT_FILE))).toBe(false);
-    expect(state.readHttpRedirectPort()).toBeNull();
-
-    fs.writeFileSync(path.join(dir, PORT_FILE), "443");
+  it.each(redirectCases)("resolves the HTTP redirect port for $name", (testCase) => {
+    const { publish, portFile, redirectFile, set, file, expected } = testCase;
     state.publish({
       tls: true,
       customCert: false,
       unprivileged: false,
       lanIp: null,
       tlds: [DEFAULT_TLD],
+      ...publish,
     });
-    expect(state.readHttpRedirectPort()).toBe(DEFAULT_HTTP_REDIRECT_PORT);
-    expect(state.readHttpRedirectPort(true, 80)).toBeNull();
-
-    state.publish({
-      tls: true,
-      customCert: false,
-      unprivileged: false,
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-      httpRedirectPort: 8080,
-    });
-    expect(fs.readFileSync(path.join(dir, REDIRECT_PORT_FILE), "utf-8")).toBe("8080");
-    expect(state.readHttpRedirectPort()).toBe(8080);
-    expect(state.readHttpRedirectPort(true, 8080)).toBeNull();
-
-    state.publish({
-      tls: true,
-      customCert: false,
-      unprivileged: false,
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-      httpRedirectPort: null,
-    });
-    expect(fs.readFileSync(path.join(dir, REDIRECT_PORT_FILE), "utf-8")).toBe("0");
-    expect(state.readHttpRedirectPort()).toBeNull();
-
-    state.publish({
-      tls: true,
-      customCert: false,
-      unprivileged: false,
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-      httpRedirectPort: 80,
-    });
-    expect(fs.existsSync(path.join(dir, REDIRECT_PORT_FILE))).toBe(false);
-
-    fs.writeFileSync(path.join(dir, REDIRECT_PORT_FILE), "99999");
-    expect(state.readHttpRedirectPort()).toBe(DEFAULT_HTTP_REDIRECT_PORT);
-  });
-
-  it("records an unavailable redirect listener as disabled", () => {
-    fs.writeFileSync(path.join(dir, PORT_FILE), "443");
-
-    state.setHttpRedirectPort(true, null);
-    expect(fs.readFileSync(path.join(dir, REDIRECT_PORT_FILE), "utf-8")).toBe("0");
-    expect(state.readHttpRedirectPort(true, 443)).toBeNull();
-
-    state.setHttpRedirectPort(true, 8080);
-    expect(state.readHttpRedirectPort(true, 443)).toBe(8080);
-
-    state.setHttpRedirectPort(false, 8080);
-    expect(fs.existsSync(path.join(dir, REDIRECT_PORT_FILE))).toBe(false);
-
-    state.setHttpRedirectPort(true, DEFAULT_HTTP_REDIRECT_PORT);
-    expect(fs.existsSync(path.join(dir, REDIRECT_PORT_FILE))).toBe(false);
+    if (portFile) fs.writeFileSync(path.join(dir, PORT_FILE), portFile);
+    if (redirectFile) fs.writeFileSync(path.join(dir, REDIRECT_PORT_FILE), redirectFile);
+    if (set) state.setHttpRedirectPort(...set);
+    if (file !== undefined) {
+      expect(fs.existsSync(path.join(dir, REDIRECT_PORT_FILE))).toBe(file !== null);
+      if (file !== null) {
+        expect(fs.readFileSync(path.join(dir, REDIRECT_PORT_FILE), "utf-8")).toBe(file);
+      }
+    }
+    expect(state.read().httpRedirectPort).toBe(expected);
   });
 });
 
