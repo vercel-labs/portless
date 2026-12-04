@@ -3,6 +3,7 @@
  * decides whether a call may proceed, and signs the `requestState` round trip.
  */
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import * as path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { INTERNAL_LAN_IP_FLAG, resolveStateDir } from "./cli-utils.js";
 import { parseProxyEnvRequest, resolveProxyMode, type ProxyStartRequest } from "./proxy-mode.js";
@@ -77,6 +78,12 @@ function tokensFor(args: Json, argv?: readonly string[]): readonly string[] {
   return args.extraArgs.filter((item): item is string => typeof item === "string");
 }
 
+/** Resolve the absolute state directory for a tool running in `cwd`. */
+export function resolveEffectiveStateDir(cwd?: string): string {
+  const raw = resolveStateDir();
+  return path.isAbsolute(raw) ? raw : path.resolve(cwd ?? process.cwd(), raw);
+}
+
 function readProxySettings(dir: string): ProxySettings {
   const opened = openTrustedStateDir(dir);
   if (opened.status === "missing") return defaultProxySettings();
@@ -87,7 +94,8 @@ function readProxySettings(dir: string): ProxySettings {
 
 function proxyStartExposesNetwork(args: Json, tokens: readonly string[]): boolean {
   try {
-    const persisted = readProxySettings(resolveStateDir());
+    const cwd = typeof args.cwd === "string" && args.cwd.length > 0 ? args.cwd : undefined;
+    const persisted = readProxySettings(resolveEffectiveStateDir(cwd));
     const request: ProxyStartRequest = { ...parseProxyEnvRequest() };
     if (args.lan === true) request.lanMode = true;
     if (args.bindAll === true) request.bindAll = true;

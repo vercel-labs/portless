@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -83,6 +83,17 @@ it("gates inherited and persisted LAN mode", () => {
   writeFileSync(join(dir, "proxy.lan"), "");
   writeFileSync(join(dir, "proxy.bind-all"), "1");
   expect(classifyElicitation("proxy_start", {})).toBe("network");
+
+  const projectDir = mkdtempSync(join(tmpdir(), "portless-elicit-cwd-"));
+  const relState = join(projectDir, "state");
+  mkdirSync(relState, { mode: 0o700 });
+  writeFileSync(join(relState, "proxy.bind-all"), "1");
+  vi.stubEnv("PORTLESS_STATE_DIR", "./state");
+  try {
+    expect(classifyElicitation("proxy_start", { cwd: projectDir })).toBe("network");
+  } finally {
+    rmSync(projectDir, { recursive: true, force: true });
+  }
 });
 
 it("finds forbidden internal flags", () => {

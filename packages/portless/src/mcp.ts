@@ -34,6 +34,7 @@ import {
   missingElicitationCapabilityData,
   parseElicitCategories,
   parseElicitDecision,
+  resolveEffectiveStateDir,
   type ConfirmationPrompt,
   type ElicitationCategory,
 } from "./mcp-elicitation.js";
@@ -870,6 +871,9 @@ function runChild(
     }
 
     const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
+    if (process.env.PORTLESS_STATE_DIR) {
+      env.PORTLESS_STATE_DIR = resolveEffectiveStateDir(cwd);
+    }
     delete env.FORCE_COLOR;
     delete env.PORTLESS;
 
