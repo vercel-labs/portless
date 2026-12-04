@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { LEGACY_SYSTEM_STATE_DIR, USER_STATE_DIR } from "./cli-utils.js";
-import { openTrustedStateDir } from "./state-dir.js";
+import { openTrustedStateDir, type TrustedStateDir } from "./state-dir.js";
 import { explainUnsafeStateDir, isCleanableStateDir } from "./utils.js";
 import { PROXY_FILES } from "./proxy-state.js";
 
@@ -87,7 +87,33 @@ export function collectStateDirsForCleanupWithFailures(): CollectedStateDirs {
   return { dirs: [...dirs], failures: [...failures] };
 }
 
-/** Attempt CA trust removal wherever cleanup finds a CA certificate. */
+/**
+ * State files that track CA trust work portless still owes. They outlive a
+ * deleted ca.pem, so clean must still run trust removal when only these remain.
+ */
+const CA_TRUST_TRACKING_FILES = ["ca.history.json", "ca.trust-refresh-pending"] as const;
+
+type TrackedCATrustInspection = { needed: boolean; error?: string };
+
+/** Whether tracking files require trust removal; symlinked or unreadable entries fail closed. */
+function inspectTrackedCATrust(handle: TrustedStateDir): TrackedCATrustInspection {
+  let needed = false;
+  for (const file of CA_TRUST_TRACKING_FILES) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(handle.entryPath(file));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      const message = error instanceof Error ? error.message : String(error);
+      return { needed: false, error: `Could not inspect ${file}: ${message}` };
+    }
+    if (stat.isSymbolicLink()) return { needed: false, error: `refusing symlinked ${file}` };
+    if (stat.isFile()) needed = true;
+  }
+  return { needed };
+}
+
+/** Attempt CA trust removal wherever cleanup finds a CA certificate or tracked CA trust. */
 export function attemptCATrustRemovalForCleanup(
   stateDirs: string[],
   untrust: (stateDir: string) => CATrustRemovalResult
@@ -103,29 +129,36 @@ export function attemptCATrustRemovalForCleanup(
       });
       continue;
     }
-    let hasCA = false;
+    let needsRemoval = false;
+    let inspectError: string | undefined;
     try {
       const caPath = opened.handle.entryPath("ca.pem");
       if (fs.lstatSync(caPath).isSymbolicLink()) {
-        results.set(stateDir, {
-          removed: false,
-          error: "Could not inspect CA certificate: refusing symlinked ca.pem",
-        });
-        continue;
+        inspectError = "refusing symlinked ca.pem";
+      } else {
+        const tracked = inspectTrackedCATrust(opened.handle);
+        needsRemoval = opened.handle.readFile("ca.pem") !== null || tracked.needed;
+        inspectError = tracked.error;
       }
-      hasCA = opened.handle.readFile("ca.pem") !== null;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      const message = error instanceof Error ? error.message : String(error);
-      results.set(stateDir, {
-        removed: false,
-        error: `Could not inspect CA certificate: ${message}`,
-      });
-      continue;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        const tracked = inspectTrackedCATrust(opened.handle);
+        needsRemoval = tracked.needed;
+        inspectError = tracked.error;
+      } else {
+        inspectError ??= error instanceof Error ? error.message : String(error);
+      }
     } finally {
       opened.handle.close();
     }
-    if (hasCA) results.set(stateDir, untrust(stateDir));
+    if (inspectError !== undefined) {
+      results.set(stateDir, {
+        removed: false,
+        error: `Could not inspect CA certificate: ${inspectError}`,
+      });
+      continue;
+    }
+    if (needsRemoval) results.set(stateDir, untrust(stateDir));
   }
   return results;
 }

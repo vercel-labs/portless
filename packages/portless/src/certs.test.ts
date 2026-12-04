@@ -1426,14 +1426,18 @@ describe("ensureTrust", () => {
   );
 });
 
-function withDarwin<T>(run: () => T): T {
-  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  Object.defineProperty(process, "platform", { configurable: true, value: "darwin" });
+function withPlatform<T>(platform: NodeJS.Platform, run: () => T): T {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { configurable: true, value: platform });
   try {
     return run();
   } finally {
-    Object.defineProperty(process, "platform", platform);
+    Object.defineProperty(process, "platform", descriptor);
   }
+}
+
+function withDarwin<T>(run: () => T): T {
+  return withPlatform("darwin", run);
 }
 
 function sha1(cert: crypto.X509Certificate): string {
@@ -2601,8 +2605,129 @@ describe("untrustCA", () => {
   });
 
   it("returns removed when ca.pem is missing", () => {
-    expect(untrustCA(tmpDir)).toEqual({ removed: true });
+    const keychain = simulateKeychain(true);
+    expect(withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos }))).toEqual({
+      removed: true,
+    });
   });
+
+  it("prunes tracked Windows roots after ca.pem is deleted", () => {
+    const first = readCert(ensureCerts(tmpDir).caPath);
+    replaceCA(tmpDir);
+    const trackedSha1 = sha1(first).toLowerCase();
+    const store = new Set<string>([trackedSha1]);
+    const windows = {
+      command: "certutil",
+      run: vi.fn((_command: string, args: string[]) => {
+        if (args[0] === "-store") {
+          return [...store].map((fingerprint) => `Cert Hash(sha1): ${fingerprint}`).join("\n");
+        }
+        if (args[0] === "-delstore") {
+          store.delete(args[3].toLowerCase());
+          return "";
+        }
+        return "";
+      }),
+    };
+
+    fs.rmSync(path.join(tmpDir, "ca.pem"));
+
+    const result = withPlatform("win32", () => untrustCA(tmpDir, { windows }));
+
+    expect(result).toEqual({ removed: true });
+    expect([...store]).toEqual([]);
+    expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(false);
+  });
+
+  it("keeps tracked Windows roots when the store cannot be pruned without ca.pem", () => {
+    ensureCerts(tmpDir);
+    replaceCA(tmpDir);
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    const windows = {
+      command: "certutil",
+      run: vi.fn(() => {
+        throw new Error("certutil unavailable");
+      }),
+    };
+
+    fs.rmSync(path.join(tmpDir, "ca.pem"));
+
+    const result = withPlatform("win32", () => untrustCA(tmpDir, { windows }));
+
+    expect(result.removed).toBe(false);
+    expect(fs.existsSync(historyPath)).toBe(true);
+  });
+
+  it("prunes only this state directory's macOS keychain copies after ca.pem is deleted", () => {
+    const first = readCert(ensureCerts(tmpDir).caPath);
+    replaceCA(tmpDir);
+    const otherDir = path.join(tmpDir, "other-ca");
+    fs.mkdirSync(otherDir);
+    const other = readCert(writeTestCA(otherDir));
+    const keychain = simulateKeychain(true);
+    keychain.seed(keychain.loginKeychain, first);
+    keychain.seed(keychain.loginKeychain, other);
+    fs.rmSync(path.join(tmpDir, "ca.pem"));
+
+    const result = withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos }));
+
+    expect(result).toEqual({ removed: true });
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(other)]);
+    expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(false);
+  });
+
+  it("fails closed on corrupt CA history after ca.pem is deleted", () => {
+    ensureCerts(tmpDir);
+    replaceCA(tmpDir);
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    fs.writeFileSync(historyPath, "{not json", { mode: 0o600 });
+    fs.rmSync(path.join(tmpDir, "ca.pem"));
+    const windows = { command: "certutil", run: vi.fn(() => "") };
+
+    const result = withPlatform("win32", () => untrustCA(tmpDir, { windows }));
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toContain("not valid JSON");
+    expect(fs.readFileSync(historyPath, "utf-8")).toBe("{not json");
+    expect(hasRemainingCATrust(tmpDir)).toBe(true);
+  });
+
+  it("fails closed on a malformed history entry after ca.pem is deleted", () => {
+    ensureCerts(tmpDir);
+    replaceCA(tmpDir);
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    const entries = JSON.parse(fs.readFileSync(historyPath, "utf-8")) as unknown[];
+    fs.writeFileSync(historyPath, JSON.stringify([...entries, 42]), { mode: 0o600 });
+    fs.rmSync(path.join(tmpDir, "ca.pem"));
+    const windows = { command: "certutil", run: vi.fn(() => "") };
+
+    const result = withPlatform("win32", () => untrustCA(tmpDir, { windows }));
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toContain("invalid entry");
+    expect(JSON.parse(fs.readFileSync(historyPath, "utf-8"))).toContain(42);
+    expect(hasRemainingCATrust(tmpDir)).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "fails closed on a symlinked CA history after ca.pem is deleted",
+    () => {
+      ensureCerts(tmpDir);
+      replaceCA(tmpDir);
+      const historyPath = path.join(tmpDir, "ca.history.json");
+      const targetPath = path.join(tmpDir, "history-target.json");
+      fs.renameSync(historyPath, targetPath);
+      fs.symlinkSync(targetPath, historyPath);
+      fs.rmSync(path.join(tmpDir, "ca.pem"));
+      const windows = { command: "certutil", run: vi.fn(() => "") };
+
+      const result = withPlatform("win32", () => untrustCA(tmpDir, { windows }));
+
+      expect(result.removed).toBe(false);
+      expect(result.error).toContain("symlink");
+      expect(fs.lstatSync(historyPath).isSymbolicLink()).toBe(true);
+    }
+  );
 
   it("retries a failed Linux trust refresh after the source certificate is gone", () => {
     const { caPath } = ensureCerts(tmpDir);
