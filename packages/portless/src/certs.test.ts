@@ -1969,6 +1969,16 @@ describe("macOS CA trust", () => {
       expect([...store]).toEqual([]);
       expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(false);
       expect(hasRemainingCATrust(tmpDir, { windows })).toBe(false);
+
+      // An uninspectable Windows Root store fails closed when replaced history exists.
+      replaceCA(tmpDir);
+      const failingWindows = {
+        command: "certutil",
+        run: vi.fn(() => {
+          throw new Error("certutil unavailable");
+        }),
+      };
+      expect(hasRemainingCATrust(tmpDir, { windows: failingWindows })).toBe(true);
     } finally {
       Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
     }

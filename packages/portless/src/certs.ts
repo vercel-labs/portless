@@ -13,8 +13,8 @@ import {
 } from "./state-dir.js";
 import { fixOwnership, isCleanableStateDir, resolveUserHome } from "./utils.js";
 import {
+  inspectWindowsCAFingerprintTrust,
   inspectWindowsCATrust,
-  isWindowsCAFingerprintTrusted,
   isWSL,
   trustWindowsCA,
   untrustWindowsCA,
@@ -2340,37 +2340,41 @@ function pruneStaleWindowsCAs(
   currentCaCertPath: string | null,
   options?: WindowsCAStoreOptions
 ): { removed: boolean; errors: string[] } {
-  const current = currentCaCertPath ? tryReadCertificateFingerprints(currentCaCertPath) : undefined;
-  const recorded = readReplacedCAHistory(stateDir).filter(
-    (entry) =>
-      (!current || entry.sha256 !== current.sha256) &&
-      (!current?.sha1 || entry.sha1 !== current.sha1)
-  );
-  const withSha1 = recorded.filter((entry): entry is ReplacedCAEntry & { sha1: string } =>
-    Boolean(entry.sha1)
-  );
-  if (withSha1.length === 0) return { removed: true, errors: [] };
+  return withCALock(stateDir, () => {
+    const current = currentCaCertPath
+      ? tryReadCertificateFingerprints(currentCaCertPath)
+      : undefined;
+    const recorded = readReplacedCAHistory(stateDir).filter(
+      (entry) =>
+        (!current || entry.sha256 !== current.sha256) &&
+        (!current?.sha1 || entry.sha1 !== current.sha1)
+    );
+    const withSha1 = recorded.filter((entry): entry is ReplacedCAEntry & { sha1: string } =>
+      Boolean(entry.sha1)
+    );
+    if (withSha1.length === 0) return { removed: true, errors: [] };
 
-  const errors: string[] = [];
-  const stillPresent = new Set<string>();
-  for (const entry of withSha1) {
-    const res = untrustWindowsCAByFingerprint(entry.sha1, options);
-    if (!res.removed) {
-      stillPresent.add(entry.sha256);
-      errors.push(
-        res.error ?? `Could not remove previous CA ${entry.sha1} from Windows Root store`
-      );
+    const errors: string[] = [];
+    const stillPresent = new Set<string>();
+    for (const entry of withSha1) {
+      const res = untrustWindowsCAByFingerprint(entry.sha1, options);
+      if (!res.removed) {
+        stillPresent.add(entry.sha256);
+        errors.push(
+          res.error ?? `Could not remove previous CA ${entry.sha1} from Windows Root store`
+        );
+      }
     }
-  }
-  const remaining = recorded.filter((entry) => !entry.sha1 || stillPresent.has(entry.sha256));
-  if (remaining.length !== recorded.length) {
-    try {
-      writeReplacedCAHistory(stateDir, remaining);
-    } catch {
-      // Best effort: root store pruning already succeeded for removed entries.
+    const remaining = recorded.filter((entry) => !entry.sha1 || stillPresent.has(entry.sha256));
+    if (remaining.length !== recorded.length) {
+      try {
+        writeReplacedCAHistory(stateDir, remaining);
+      } catch {
+        // Best effort: root store pruning already succeeded for removed entries.
+      }
     }
-  }
-  return { removed: errors.length === 0, errors };
+    return { removed: errors.length === 0, errors };
+  });
 }
 
 function clearReplacedCAHistory(stateDir: string): void {
@@ -3046,7 +3050,11 @@ export function hasRemainingCATrust(
         const winOpts =
           options?.windows ??
           (process.platform === "linux" ? wslWindowsCAStoreOptions() : undefined);
-        if (recorded.some((entry) => isWindowsCAFingerprintTrusted(entry.sha1!, winOpts))) {
+        if (
+          recorded.some(
+            (entry) => inspectWindowsCAFingerprintTrust(entry.sha1!, winOpts).state !== "untrusted"
+          )
+        ) {
           return true;
         }
       } catch {

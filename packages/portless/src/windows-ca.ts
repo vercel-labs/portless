@@ -149,18 +149,31 @@ function normalizeSha1Fingerprint(fingerprint: string): string {
   return normalized;
 }
 
+/**
+ * Inspect whether a certificate with the given SHA-1 thumbprint is present in the
+ * Windows user Root store. Reports `unavailable` if certutil fails so callers fail closed.
+ */
+export function inspectWindowsCAFingerprintTrust(
+  fingerprint: string,
+  options: WindowsCAStoreOptions = {}
+): { state: WindowsCATrustState; error?: string } {
+  try {
+    const resolved = storeOptions(options);
+    const normalized = normalizeSha1Fingerprint(fingerprint);
+    return storeContainsFingerprint(normalized, resolved)
+      ? { state: "trusted" }
+      : { state: "untrusted" };
+  } catch (error: unknown) {
+    return { state: "unavailable", error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /** Return whether a certificate with the given SHA-1 thumbprint is in the Windows user Root store. */
 export function isWindowsCAFingerprintTrusted(
   fingerprint: string,
   options: WindowsCAStoreOptions = {}
 ): boolean {
-  try {
-    const resolved = storeOptions(options);
-    const normalized = normalizeSha1Fingerprint(fingerprint);
-    return storeContainsFingerprint(normalized, resolved);
-  } catch {
-    return false;
-  }
+  return inspectWindowsCAFingerprintTrust(fingerprint, options).state === "trusted";
 }
 
 /** Remove a certificate from the Windows user Root store by SHA-1 thumbprint. */
