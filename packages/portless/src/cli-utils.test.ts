@@ -42,6 +42,7 @@ import {
   ownedProcessIds,
   getProcessStartTime,
   stopProcessGroup,
+  spawnCommand,
 } from "./cli-utils.js";
 import {
   IPV4_LAN_PROXY_HOST,
@@ -1769,5 +1770,45 @@ describe("collectPortlessEnvArgs", () => {
       "PORTLESS_REDIRECT_PORT=8080",
       "PORTLESS_SYNC_HOSTS=0",
     ]);
+  });
+});
+
+describe("spawnCommand", () => {
+  it("exits with the child's code when an async cleanup hook never settles", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const exitCodes: Array<number | undefined> = [];
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+      exitCodes.push(code);
+      return undefined as never;
+    }) as typeof process.exit);
+    try {
+      let reportExit!: () => void;
+      const childExited = new Promise<void>((resolve) => {
+        reportExit = resolve;
+      });
+      spawnCommand([process.execPath, "-e", "process.exit(7)"], {
+        onCleanup: () => new Promise<void>(() => {}),
+        onExit: async () => {
+          reportExit();
+        },
+      });
+
+      // Wait for the real child to exit, then let finish() start cleanup and
+      // arm the cleanup timeout, which is the only fake timer.
+      await childExited;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(1);
+
+      // The race must not finish while the hook is still pending.
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(exitSpy).not.toHaveBeenCalled();
+
+      // The timeout releases the wait, so the CLI exits instead of hanging.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(exitCodes).toEqual([7]);
+    } finally {
+      exitSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

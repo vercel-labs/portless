@@ -65,17 +65,25 @@ describe.skipIf(process.platform === "win32")(
     let stateDir: string;
     let proxyPort: number;
 
-    const env = (): NodeJS.ProcessEnv => ({
-      ...process.env,
-      PORTLESS_STATE_DIR: stateDir,
-      PORTLESS_PORT: String(proxyPort),
-      PORTLESS_HTTPS: "0",
-      PORTLESS_SYNC_HOSTS: "0",
-      PORTLESS_TLD: "localhost",
-      PORTLESS_LAN: "0",
-      PORTLESS_PREFIX: "",
-      NO_COLOR: "1",
-    });
+    const env = (): NodeJS.ProcessEnv => {
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        PORTLESS_STATE_DIR: stateDir,
+        PORTLESS_PORT: String(proxyPort),
+        PORTLESS_HTTPS: "0",
+        PORTLESS_SYNC_HOSTS: "0",
+        PORTLESS_TLD: "localhost",
+        PORTLESS_LAN: "0",
+        PORTLESS_PREFIX: "",
+        NO_COLOR: "1",
+      };
+      // Vitest runs under pnpm; strip parent-only vars so the CLI child does not look like pnpm dlx / npx.
+      delete childEnv.PNPM_SCRIPT_SRC_DIR;
+      if (childEnv.npm_command === "exec") {
+        delete childEnv.npm_command;
+      }
+      return childEnv;
+    };
 
     const run = (args: string[]) =>
       spawnSync(process.execPath, [CLI_PATH, ...args], {

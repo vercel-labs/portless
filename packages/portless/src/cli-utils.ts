@@ -101,7 +101,11 @@ export const SIGNAL_CODES: Record<string, number> = {
 const COMMAND_SHUTDOWN_GRACE_MS = 5000;
 const COMMAND_SHUTDOWN_FORCE_MS = 10_000;
 const COMMAND_SHUTDOWN_POLL_MS = 50;
-/** How long exit cleanup may run before the CLI exits anyway. */
+/**
+ * How long to wait for an asynchronous exit cleanup hook to settle before
+ * exiting anyway. A synchronous hook that blocks the event loop is not
+ * interrupted by this limit.
+ */
 const COMMAND_CLEANUP_TIMEOUT_MS = 5000;
 
 /** How long (ms) to wait for a signaled process group to exit before reporting it as surviving. */
@@ -2101,7 +2105,11 @@ export function spawnCommand(
     if (!onCleanup) return;
     let timeout: NodeJS.Timeout | undefined;
     try {
-      // Bounded so a stuck cleanup hook cannot keep the CLI from exiting.
+      // Bound only the wait on an asynchronous cleanup hook, so a hook that
+      // returns a promise which never settles cannot keep the CLI from
+      // exiting. The timer can fire only while the event loop is free, so a
+      // synchronous hook that blocks (for example on file lock acquisition)
+      // still blocks the exit; this race cannot interrupt it.
       await Promise.race([
         Promise.resolve().then(() => onCleanup()),
         new Promise<void>((resolve) => {
