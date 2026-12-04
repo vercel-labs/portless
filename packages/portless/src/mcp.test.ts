@@ -59,6 +59,14 @@ type McpReply = {
     execution?: { taskSupport: string };
     inputRequests?: Record<string, { method: string; params: Record<string, unknown> }>;
     requestState?: string;
+    events?: Array<{
+      name?: string;
+      delivery?: string[];
+      data?: Record<string, unknown>;
+      [key: string]: unknown;
+    }>;
+    cursor?: string;
+    truncated?: boolean;
     result?: { isError?: boolean; content?: { text: string }[]; _meta?: Record<string, unknown> };
   };
   error?: { code: number; message: string; data?: unknown };
@@ -495,6 +503,7 @@ describe("modern protocol", () => {
         extensions: {
           "io.modelcontextprotocol/skills": { directoryRead: true },
           "io.modelcontextprotocol/tasks": {},
+          "io.modelcontextprotocol/events": { listChanged: false },
         },
       },
       cacheScope: "public",
@@ -1252,6 +1261,165 @@ describe("elicitation over MCP", () => {
   });
 });
 
+describe("events over MCP", () => {
+  const modern = {
+    _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {},
+    },
+  };
+
+  it("lists route and readiness events with poll and push delivery", async () => {
+    const listed = await call(["core"], "events/list", modern);
+    expect(listed.result.resultType).toBe("complete");
+    const events = listed.result.events as Array<{ name: string; delivery: string[] }>;
+    expect(events.map((event) => event.name)).toEqual(["route_changed", "app_readiness_changed"]);
+    for (const event of events) expect(event.delivery).toEqual(["poll", "push"]);
+  });
+
+  it("polls real route additions and removals and truncates unknown cursors", async () => {
+    await withStateDir(async (dir) => {
+      const server = createServer(["core"]);
+      const first = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+      });
+      expect(first!.result).toMatchObject({
+        resultType: "complete",
+        events: [],
+        truncated: false,
+      });
+      const start = first!.result.cursor!;
+
+      await new RouteStore(dir).register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 3000,
+      });
+      const added = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+        cursor: start,
+      });
+      expect(added!.result.events).toContainEqual(
+        expect.objectContaining({
+          name: "route_changed",
+          data: expect.objectContaining({ change: "added", hostname: "app.localhost" }),
+        })
+      );
+      const addedCursor = added!.result.cursor!;
+
+      new RouteStore(dir).remove(["app.localhost"], process.pid);
+      const removed = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+        cursor: addedCursor,
+      });
+      expect(removed!.result.events).toContainEqual(
+        expect.objectContaining({
+          name: "route_changed",
+          data: expect.objectContaining({ change: "removed", hostname: "app.localhost" }),
+        })
+      );
+
+      const unknown = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+        cursor: "evt_999",
+      });
+      expect(unknown!.result).toMatchObject({ resultType: "complete", truncated: true });
+    });
+  });
+
+  it("streams route events and stops on cancellation", async () => {
+    await withStateDir(async (dir) => {
+      const emitted: Record<string, unknown>[] = [];
+      const server = createServer(["core"], { emit: (message) => emitted.push(message) });
+      const reply = await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "events/stream",
+          params: { ...modern, name: "route_changed", cursor: null },
+        })
+      );
+      expect(reply).toBeNull();
+      const active = emitted.find((message) => message.method === "notifications/events/active") as
+        | { params: { cursor: string } }
+        | undefined;
+      expect(active).toMatchObject({
+        params: {
+          cursor: expect.any(String),
+          _meta: { "io.modelcontextprotocol/subscriptionId": 9 },
+        },
+      });
+      const initialCursor = active!.params.cursor;
+
+      await new RouteStore(dir).register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 3000,
+      });
+      await waitUntil(() =>
+        emitted.some((message) => message.method === "notifications/events/event")
+      );
+      expect(
+        emitted.find((message) => message.method === "notifications/events/event")
+      ).toMatchObject({
+        params: {
+          name: "route_changed",
+          data: { change: "added", hostname: "app.localhost" },
+          _meta: { "io.modelcontextprotocol/subscriptionId": 9 },
+        },
+      });
+
+      const before = emitted.length;
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 9 },
+        })
+      );
+      new RouteStore(dir).remove(["app.localhost"], process.pid);
+      const after = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+        cursor: initialCursor,
+      });
+      expect(after!.result.events).toContainEqual(
+        expect.objectContaining({
+          name: "route_changed",
+          data: expect.objectContaining({ change: "removed", hostname: "app.localhost" }),
+        })
+      );
+      expect(emitted.length).toBe(before);
+    });
+  });
+
+  it("rejects unsupported, unknown, and legacy event requests", async () => {
+    const server = createServer(["core"]);
+    for (const method of ["events/subscribe", "events/unsubscribe"]) {
+      const res = await request(server, method, modern);
+      expect(res!.error?.code).toBe(-32026);
+    }
+    const unknown = await request(server, "events/poll", {
+      ...modern,
+      name: "unknown",
+    });
+    expect(unknown!.error?.code).toBe(-32023);
+
+    const legacy = createServer(["core"]);
+    const initialized = await request(legacy, "initialize", { protocolVersion: "2025-11-25" });
+    const extensions = (
+      initialized!.result.capabilities as { extensions?: Record<string, unknown> }
+    ).extensions;
+    expect(extensions?.["io.modelcontextprotocol/events"]).toBeUndefined();
+    const legacyList = await request(legacy, "events/list", {});
+    expect(legacyList!.error?.code).toBe(-32601);
+  });
+});
+
 describe("skills over MCP", () => {
   const SKILL_NAMES = ["oauth", "portless"] as const;
   const skillsExtension = { "io.modelcontextprotocol/skills": { directoryRead: true } };
@@ -1281,7 +1449,11 @@ describe("skills over MCP", () => {
     const modernCapabilities = {
       tools: {},
       resources: {},
-      extensions: { ...skillsExtension, "io.modelcontextprotocol/tasks": {} },
+      extensions: {
+        ...skillsExtension,
+        "io.modelcontextprotocol/tasks": {},
+        "io.modelcontextprotocol/events": { listChanged: false },
+      },
     };
     expect((await call(["core"], "server/discover", modern)).result.capabilities).toEqual(
       modernCapabilities
