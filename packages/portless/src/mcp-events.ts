@@ -159,6 +159,7 @@ interface Monitor {
   routeFilter: string | null;
   readinessKey: string | null;
   readinessPhase: ReadinessSnapshot["phase"] | null;
+  abort: AbortController;
   closed: boolean;
 }
 interface StreamRecord {
@@ -335,6 +336,7 @@ export function createEventManager(
   function retire(monitor: Monitor): void {
     if (monitor.closed || monitor.subscribers.size > 0) return;
     monitor.closed = true;
+    monitor.abort.abort();
     closeWatcher(monitor);
     monitor.pollTimer = clearTimer(monitor.pollTimer);
     monitor.idleTimer = clearTimer(monitor.idleTimer);
@@ -451,6 +453,7 @@ export function createEventManager(
       ...(typeof monitor.args.expectedStatus === "number"
         ? { expectedStatus: monitor.args.expectedStatus }
         : {}),
+      signal: monitor.abort.signal,
     });
     if (monitor.closed) return;
     const key = [snapshot.phase, snapshot.port ?? "", snapshot.httpStatus ?? ""].join("|");
@@ -548,6 +551,7 @@ export function createEventManager(
       routeFilter: null,
       readinessKey: null,
       readinessPhase: null,
+      abort: new AbortController(),
       closed: false,
     };
     monitors.set(key, monitor);
@@ -703,6 +707,7 @@ export function createEventManager(
       for (const stream of [...streams.values()]) closeStream(stream.subscriptionId, true);
       for (const monitor of [...monitors.values()]) {
         monitor.closed = true;
+        monitor.abort.abort();
         closeWatcher(monitor);
         monitor.pollTimer = clearTimer(monitor.pollTimer);
         monitor.idleTimer = clearTimer(monitor.idleTimer);
