@@ -3083,11 +3083,9 @@ async function handleTrust(args: string[] = []): Promise<void> {
         console.error(colors.yellow(result.hint));
       }
     }
-    if (rotate && hadExistingCA && process.platform !== "darwin") {
+    if (rotate && hadExistingCA && process.platform === "linux") {
       console.error(
-        colors.yellow(
-          "Previous CA entries may remain in your OS or browser trust store. Run `portless clean` if you want to remove older trust entries."
-        )
+        colors.yellow("Previous browser NSS CA entries may remain until you run `portless clean`.")
       );
     }
     return;

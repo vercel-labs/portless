@@ -139,21 +139,57 @@ export function trustWindowsCA(caCertPath: string, options: WindowsCAStoreOption
   );
 }
 
+const SHA1_FINGERPRINT_PATTERN = /^[0-9a-f]{40}$/i;
+
+function normalizeSha1Fingerprint(fingerprint: string): string {
+  const normalized = fingerprint.replace(/:/g, "").trim().toLowerCase();
+  if (!SHA1_FINGERPRINT_PATTERN.test(normalized)) {
+    throw new Error(`Invalid Windows certificate SHA-1 fingerprint: ${fingerprint}`);
+  }
+  return normalized;
+}
+
+/** Return whether a certificate with the given SHA-1 thumbprint is in the Windows user Root store. */
+export function isWindowsCAFingerprintTrusted(
+  fingerprint: string,
+  options: WindowsCAStoreOptions = {}
+): boolean {
+  try {
+    const resolved = storeOptions(options);
+    const normalized = normalizeSha1Fingerprint(fingerprint);
+    return storeContainsFingerprint(normalized, resolved);
+  } catch {
+    return false;
+  }
+}
+
+/** Remove a certificate from the Windows user Root store by SHA-1 thumbprint. */
+export function untrustWindowsCAByFingerprint(
+  fingerprint: string,
+  options: WindowsCAStoreOptions = {}
+): { removed: boolean; error?: string } {
+  try {
+    const resolved = storeOptions(options);
+    const normalized = normalizeSha1Fingerprint(fingerprint);
+    if (!storeContainsFingerprint(normalized, resolved)) return { removed: true };
+
+    resolved.run(resolved.command, ["-delstore", "-user", "Root", normalized], commandOptions);
+
+    return storeContainsFingerprint(normalized, resolved)
+      ? { removed: false, error: "certutil could not remove the portless CA from Root" }
+      : { removed: true };
+  } catch (error: unknown) {
+    return { removed: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /** Remove the certificate from the Windows user Root store. */
 export function untrustWindowsCA(
   caCertPath: string,
   options: WindowsCAStoreOptions = {}
 ): { removed: boolean; error?: string } {
   try {
-    const resolved = storeOptions(options);
-    const fingerprint = certificateFingerprint(caCertPath);
-    if (!storeContainsFingerprint(fingerprint, resolved)) return { removed: true };
-
-    resolved.run(resolved.command, ["-delstore", "-user", "Root", fingerprint], commandOptions);
-
-    return storeContainsFingerprint(fingerprint, resolved)
-      ? { removed: false, error: "certutil could not remove the portless CA from Root" }
-      : { removed: true };
+    return untrustWindowsCAByFingerprint(certificateFingerprint(caCertPath), options);
   } catch (error: unknown) {
     return { removed: false, error: error instanceof Error ? error.message : String(error) };
   }

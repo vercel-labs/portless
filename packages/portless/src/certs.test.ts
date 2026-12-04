@@ -1893,7 +1893,8 @@ describe("macOS CA trust", () => {
 
     const first = JSON.parse(fs.readFileSync(historyPath, "utf-8"));
     expect(first).toHaveLength(1);
-    expect(first[0]).toMatch(/^[0-9A-F]{64}$/);
+    expect(first[0].sha256).toMatch(/^[0-9A-F]{64}$/);
+    expect(first[0].sha1).toMatch(/^[0-9a-f]{40}$/);
     if (process.platform !== "win32") {
       expect(fs.statSync(historyPath).mode & 0o777).toBe(0o600);
     }
@@ -1911,7 +1912,66 @@ describe("macOS CA trust", () => {
 
     const entries = JSON.parse(fs.readFileSync(historyPath, "utf-8"));
     expect(entries).toHaveLength(1);
-    expect(entries[0]).toMatch(/^[0-9A-F]{64}$/);
+    expect(entries[0].sha256).toMatch(/^[0-9A-F]{64}$/);
+    expect(entries[0].sha1).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it("removes replaced Windows roots on ensureTrust and untrustCA, retaining history on failure", () => {
+    const first = readCert(ensureCerts(tmpDir).caPath);
+    const firstSha1 = sha1(first).toLowerCase();
+    const second = readCert(replaceCA(tmpDir).caPath);
+    const secondSha1 = sha1(second).toLowerCase();
+
+    const store = new Set<string>([firstSha1]);
+    let failDelete = false;
+    const windows = {
+      command: "certutil",
+      run: vi.fn((_cmd: string, args: string[]) => {
+        if (args[0] === "-store") {
+          return [...store].map((fp) => `Cert Hash(sha1): ${fp}`).join("\n");
+        }
+        if (args[0] === "-addstore") {
+          store.add(sha1(readCert(args[3])).toLowerCase());
+          return "";
+        }
+        if (args[0] === "-delstore") {
+          if (!failDelete) store.delete(args[3].toLowerCase());
+          return "";
+        }
+        return "";
+      }),
+    };
+
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      // Rotation + ensureTrust installs the new root AND deletes the replaced root.
+      const res = ensureTrust(tmpDir, { windows });
+      expect(res.state).toBe("installed");
+      expect(res.hint).toBeUndefined();
+      expect([...store]).toEqual([secondSha1]);
+      expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(false);
+
+      // Rotate again, then simulate clean failing to remove the replaced root: history must stay.
+      const third = readCert(replaceCA(tmpDir).caPath);
+      const thirdSha1 = sha1(third).toLowerCase();
+      store.add(thirdSha1);
+      failDelete = true;
+      const failedClean = untrustCA(tmpDir, { windows });
+      expect(failedClean.removed).toBe(false);
+      expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(true);
+      expect(hasRemainingCATrust(tmpDir, { windows })).toBe(true);
+
+      // Once deletion succeeds, clean removes both current and replaced roots and clears history.
+      failDelete = false;
+      const clean = untrustCA(tmpDir, { windows });
+      expect(clean.removed).toBe(true);
+      expect([...store]).toEqual([]);
+      expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(false);
+      expect(hasRemainingCATrust(tmpDir, { windows })).toBe(false);
+    } finally {
+      Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+    }
   });
 
   it("bounds the replaced CA history", () => {
