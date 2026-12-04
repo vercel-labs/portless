@@ -1786,11 +1786,11 @@ describe("macOS CA trust", () => {
 
   it.each([
     { currentTrusted: false, staleInSystem: false, state: "installed" },
-    { currentTrusted: false, staleInSystem: true, state: "needs-elevation" },
+    { currentTrusted: false, staleInSystem: true, state: "installed" },
     { currentTrusted: true, staleInSystem: false, state: "trusted" },
-    { currentTrusted: true, staleInSystem: true, state: "needs-elevation" },
+    { currentTrusted: true, staleInSystem: true, state: "trusted" },
   ])(
-    "prunes stale login CAs without root (current trusted: $currentTrusted, stale System CA: $staleInSystem)",
+    "prunes replaced login CAs without root (current trusted: $currentTrusted, stale System CA: $staleInSystem)",
     ({ currentTrusted, staleInSystem, state }) => {
       const { caPath } = ensureCerts(tmpDir);
       const stale = readCert(caPath);
@@ -1801,32 +1801,140 @@ describe("macOS CA trust", () => {
       if (currentTrusted) keychain.seed(loginKeychain, current);
       if (staleInSystem) keychain.seed(systemKeychain, stale);
 
-      expect(withDarwin(() => ensureTrust(tmpDir, { macos })).state).toBe(state);
+      const result = withDarwin(() => ensureTrust(tmpDir, { macos }));
 
-      const shouldInstall = !currentTrusted && !staleInSystem;
-      expect(keychain.fingerprints(loginKeychain)).toEqual(
-        currentTrusted || shouldInstall ? [sha1(current)] : []
-      );
+      expect(result.state).toBe(state);
+      if (staleInSystem) {
+        expect(result.error).toBeUndefined();
+        expect(result.hint).toContain("Earlier portless CAs remain in the System keychain");
+        expect(result.hint).toContain("sudo portless trust");
+      }
+
+      const shouldInstall = !currentTrusted;
+      expect(keychain.fingerprints(loginKeychain)).toEqual([sha1(current)]);
       expect(keychain.fingerprints(systemKeychain)).toEqual(staleInSystem ? [sha1(stale)] : []);
       const changes = keychain.exec.mock.calls
         .map(([command, args]) => args[command === "sudo" ? 3 : 0])
         .filter((action) => action === "delete-certificate" || action === "add-trusted-cert");
       expect(changes).toEqual(
-        shouldInstall ? ["delete-certificate", "add-trusted-cert"] : ["delete-certificate"]
+        shouldInstall ? ["add-trusted-cert", "delete-certificate"] : ["delete-certificate"]
       );
     }
   );
 
+  it("keeps the current CA trusted when an earlier System copy needs root", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const replaced = readCert(caPath);
+    const current = readCert(replaceCA(tmpDir).caPath);
+    const keychain = simulateKeychain(false);
+    const { loginKeychain, systemKeychain } = keychain;
+    keychain.seed(loginKeychain, current);
+    keychain.seed(systemKeychain, replaced);
+
+    const result = withDarwin(() => ensureTrust(tmpDir, { macos: keychain.macos }));
+
+    expect(result).toEqual({
+      state: "trusted",
+      stores: { system: "trusted", browser: "not-applicable" },
+      hint: "Earlier portless CAs remain in the System keychain; run: sudo portless trust",
+    });
+    expect(keychain.fingerprints(loginKeychain)).toEqual([sha1(current)]);
+    expect(keychain.fingerprints(systemKeychain)).toEqual([sha1(replaced)]);
+    expect(keychain.callsFor("add-trusted-cert")).toEqual([]);
+  });
+
+  it("prunes only the CAs this state directory replaced", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const replaced = readCert(caPath);
+    const current = readCert(replaceCA(tmpDir).caPath);
+    const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-other-ca-"));
+    try {
+      const other = readCert(ensureCerts(otherDir).caPath);
+      const keychain = simulateKeychain(false);
+      keychain.seed(keychain.loginKeychain, replaced);
+      keychain.seed(keychain.loginKeychain, current);
+      keychain.seed(keychain.loginKeychain, other);
+
+      const result = withDarwin(() => ensureTrust(tmpDir, { macos: keychain.macos }));
+
+      expect(result.state).toBe("trusted");
+      expect(result.hint).toBeUndefined();
+      expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(current), sha1(other)]);
+      expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(false);
+    } finally {
+      fs.rmSync(otherDir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves another state directory's CA trusted after pruning", () => {
+    const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-other-ca-"));
+    try {
+      const other = readCert(ensureCerts(otherDir).caPath);
+      const current = readCert(ensureCerts(tmpDir).caPath);
+      const keychain = simulateKeychain(true);
+      keychain.seed(keychain.loginKeychain, current);
+      keychain.seed(keychain.loginKeychain, other);
+
+      expect(withDarwin(() => ensureTrust(tmpDir, { macos: keychain.macos })).state).toBe(
+        "trusted"
+      );
+
+      expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(current), sha1(other)]);
+      expect(keychain.callsFor("delete-certificate")).toEqual([]);
+    } finally {
+      fs.rmSync(otherDir, { recursive: true, force: true });
+    }
+  });
+
+  it("records each replaced CA fingerprint in a private history file", () => {
+    ensureCerts(tmpDir);
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    replaceCA(tmpDir);
+
+    const first = JSON.parse(fs.readFileSync(historyPath, "utf-8"));
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatch(/^[0-9A-F]{64}$/);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(historyPath).mode & 0o777).toBe(0o600);
+    }
+
+    replaceCA(tmpDir);
+    expect(JSON.parse(fs.readFileSync(historyPath, "utf-8"))).toHaveLength(2);
+  });
+
+  it("replaces the CA when the history file is corrupt", () => {
+    ensureCerts(tmpDir);
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    fs.writeFileSync(historyPath, "{not json", { mode: 0o600 });
+
+    expect(() => replaceCA(tmpDir)).not.toThrow();
+
+    const entries = JSON.parse(fs.readFileSync(historyPath, "utf-8"));
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatch(/^[0-9A-F]{64}$/);
+  });
+
+  it("bounds the replaced CA history", () => {
+    ensureCerts(tmpDir);
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    const many = Array.from({ length: 40 }, (_value, index) =>
+      index.toString(16).toUpperCase().padStart(64, "0")
+    );
+    fs.writeFileSync(historyPath, JSON.stringify(many), { mode: 0o600 });
+
+    replaceCA(tmpDir);
+
+    expect(JSON.parse(fs.readFileSync(historyPath, "utf-8"))).toHaveLength(16);
+  });
+
   it("installs the new CA if it rotates after the initial macOS trust check", () => {
     const { caPath } = ensureCerts(tmpDir);
     const first = readCert(caPath);
-    const rotated = ensureCerts(fs.mkdtempSync(path.join(tmpDir, "rotated-ca-")));
-    const second = readCert(rotated.caPath);
     const keychain = simulateKeychain(false);
     const { exec, loginKeychain, macos, trust } = keychain;
     keychain.seed(loginKeychain, first);
     const firstHash = sha1(first);
-    const secondHash = sha1(second);
+    let secondHash = "";
     const actions: string[] = [];
     const run = exec.getMockImplementation()!;
     exec.mockImplementation((command, args, options) => {
@@ -1840,7 +1948,7 @@ describe("macOS CA trust", () => {
           throw error;
         }
         actions.push(`trusted:${fingerprint}`);
-        if (fingerprint === firstHash) fs.copyFileSync(rotated.caPath, caPath);
+        if (fingerprint === firstHash) secondHash = sha1(readCert(replaceCA(tmpDir).caPath));
         return output;
       }
       if (args[0] === "delete-certificate") actions.push(`delete:${args[2]}`);
@@ -1851,6 +1959,7 @@ describe("macOS CA trust", () => {
     const result = withDarwin(() => ensureTrust(tmpDir, { macos }));
 
     expect(result.state).toBe("installed");
+    expect(secondHash).not.toBe(firstHash);
     expect(actions).toEqual([
       `trusted:${firstHash}`,
       `delete:${firstHash}`,
@@ -1862,8 +1971,67 @@ describe("macOS CA trust", () => {
     expect([...trust.alice]).toEqual([secondHash]);
   });
 
-  it("does not install trust when Keychain enumeration reports an invalid keychain file", () => {
+  it("skips macOS keychain enumeration completely when no rotated CA history exists", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const keychain = simulateKeychain(false);
+
+    // Initial install: zero find-certificate calls when ca.history.json is absent.
+    const installed = withDarwin(() => ensureTrust(tmpDir, { macos: keychain.macos }));
+    expect(installed.state).toBe("installed");
+    expect(keychain.callsFor("find-certificate")).toEqual([]);
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(current)]);
+
+    // Already-trusted check: still zero find-certificate calls.
+    const trusted = withDarwin(() => ensureTrust(tmpDir, { macos: keychain.macos }));
+    expect(trusted.state).toBe("trusted");
+    expect(keychain.callsFor("find-certificate")).toEqual([]);
+  });
+
+  it("installs and trusts the new CA even when a replaced CA remains in the System keychain", () => {
+    const first = readCert(ensureCerts(tmpDir).caPath);
+    const second = readCert(replaceCA(tmpDir).caPath);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.systemKeychain, first);
+
+    const result = withDarwin(() => ensureTrust(tmpDir, { macos: keychain.macos }));
+
+    expect(result.state).toBe("installed");
+    expect(result.hint).toContain("sudo portless trust");
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(second)]);
+    expect(keychain.fingerprints(keychain.systemKeychain)).toEqual([sha1(first)]);
+    // History retains the unpruned System keychain fingerprint.
+    expect(JSON.parse(fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8"))).toHaveLength(
+      1
+    );
+  });
+
+  it("ignores symlinked ca.history.json and does not prune unowned CAs", () => {
+    const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-symlink-hist-"));
+    try {
+      const other = readCert(ensureCerts(otherDir).caPath);
+      const current = readCert(ensureCerts(tmpDir).caPath);
+      const otherSha256 = other.fingerprint256.replaceAll(":", "");
+      const target = path.join(otherDir, "target.json");
+      fs.writeFileSync(target, JSON.stringify([otherSha256]), { mode: 0o600 });
+      fs.symlinkSync(target, path.join(tmpDir, "ca.history.json"));
+
+      const keychain = simulateKeychain(false);
+      keychain.seed(keychain.loginKeychain, current);
+      keychain.seed(keychain.loginKeychain, other);
+
+      const result = withDarwin(() => ensureTrust(tmpDir, { macos: keychain.macos }));
+      expect(result.state).toBe("trusted");
+      expect(keychain.callsFor("find-certificate")).toEqual([]);
+      expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(current), sha1(other)]);
+    } finally {
+      fs.rmSync(otherDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains history and installs trust with a hint when keychain enumeration fails after rotation", () => {
     ensureCerts(tmpDir);
+    replaceCA(tmpDir);
     const keychain = simulateKeychain(false);
     const { exec, systemKeychain, macos } = keychain;
     const run = exec.getMockImplementation()!;
@@ -1879,9 +2047,12 @@ describe("macOS CA trust", () => {
 
     const result = withDarwin(() => ensureTrust(tmpDir, { macos }));
 
-    expect(result.state).toBe("unavailable");
-    expect(result.error).toContain("not a valid keychain file");
-    expect(keychain.callsFor("add-trusted-cert")).toEqual([]);
+    expect(result.state).toBe("installed");
+    expect(result.hint).toContain("not a valid keychain file");
+    expect(keychain.callsFor("add-trusted-cert")).toHaveLength(1);
+    expect(JSON.parse(fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8"))).toHaveLength(
+      1
+    );
   });
 
   it.each([false, true])("installs only the current CA as root (rotate: %s)", (rotate) => {
