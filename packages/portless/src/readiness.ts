@@ -162,7 +162,64 @@ function probeHttpThroughProxy(
       resolve({ kind: "network_error", errorMessage: "aborted" });
       return;
     }
+    let req: http.ClientRequest;
     let settled = false;
+    try {
+      req = (target.tls ? https.request : http.request)(
+        {
+          hostname: "127.0.0.1",
+          port: target.proxyPort,
+          path: probePath,
+          method: "GET",
+          headers: {
+            Host: target.hostname,
+            Accept: "application/json, text/plain, */*",
+            Connection: "close",
+          },
+          ...(target.tls ? { servername: target.hostname, rejectUnauthorized: false } : {}),
+        },
+        (res) => {
+          if (res.headers[PORTLESS_HEADER.toLowerCase()] !== "1") {
+            res.resume();
+            finish({ kind: "not_proxy" });
+            return;
+          }
+          const status = res.statusCode ?? 0;
+          const json = String(res.headers["content-type"] ?? "")
+            .toLowerCase()
+            .includes("application/json");
+          if (status < 400 || !json) {
+            res.resume();
+            finish({ kind: "response", status });
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          const finishBody = () =>
+            finish({ kind: "response", status, proxyError: parseProxyError(chunks) });
+          res.on("data", (chunk: Buffer) => {
+            const room = MAX_ERROR_BODY_BYTES - total;
+            if (room <= 0) return;
+            chunks.push(chunk.subarray(0, room));
+            total += Math.min(chunk.length, room);
+            if (total >= MAX_ERROR_BODY_BYTES) {
+              res.destroy();
+              finishBody();
+            }
+          });
+          res.on("end", finishBody);
+          res.on("error", (error) =>
+            finish({ kind: "network_error", errorMessage: error.message })
+          );
+        }
+      );
+    } catch (error) {
+      resolve({
+        kind: "network_error",
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
     const finish = (outcome: HttpProbeOutcome) => {
       if (settled) return;
       settled = true;
@@ -178,52 +235,6 @@ function probeHttpThroughProxy(
       req.destroy();
       finish({ kind: "network_error", errorMessage: `probe timed out after ${timeoutMs}ms` });
     }, timeoutMs);
-    const req = (target.tls ? https.request : http.request)(
-      {
-        hostname: "127.0.0.1",
-        port: target.proxyPort,
-        path: probePath,
-        method: "GET",
-        headers: {
-          Host: target.hostname,
-          Accept: "application/json, text/plain, */*",
-          Connection: "close",
-        },
-        ...(target.tls ? { servername: target.hostname, rejectUnauthorized: false } : {}),
-      },
-      (res) => {
-        if (res.headers[PORTLESS_HEADER.toLowerCase()] !== "1") {
-          res.resume();
-          finish({ kind: "not_proxy" });
-          return;
-        }
-        const status = res.statusCode ?? 0;
-        const json = String(res.headers["content-type"] ?? "")
-          .toLowerCase()
-          .includes("application/json");
-        if (status < 400 || !json) {
-          res.resume();
-          finish({ kind: "response", status });
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let total = 0;
-        const finishBody = () =>
-          finish({ kind: "response", status, proxyError: parseProxyError(chunks) });
-        res.on("data", (chunk: Buffer) => {
-          const room = MAX_ERROR_BODY_BYTES - total;
-          if (room <= 0) return;
-          chunks.push(chunk.subarray(0, room));
-          total += Math.min(chunk.length, room);
-          if (total >= MAX_ERROR_BODY_BYTES) {
-            res.destroy();
-            finishBody();
-          }
-        });
-        res.on("end", finishBody);
-        res.on("error", (error) => finish({ kind: "network_error", errorMessage: error.message }));
-      }
-    );
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted) {
       onAbort();
