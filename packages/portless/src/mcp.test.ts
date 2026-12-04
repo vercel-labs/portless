@@ -161,7 +161,9 @@ async function withCliEntry<T>(run: () => Promise<T>): Promise<T> {
 }
 
 function tamperRequestState(state: string): string {
-  return `${state.slice(0, -1)}${state.endsWith("A") ? "B" : "A"}`;
+  const [payload, signature] = state.split(".");
+  const first = signature[0] === "A" ? "B" : "A";
+  return `${payload}.${first}${signature.slice(1)}`;
 }
 
 async function registerAlias(dir: string, name: string): Promise<void> {
@@ -1007,6 +1009,46 @@ describe("elicitation over MCP", () => {
       isError: true,
       structuredContent: { elicitation: { decision: "unsupported" } },
     });
+
+    const prevLan = process.env.PORTLESS_LAN;
+    process.env.PORTLESS_LAN = "1";
+    try {
+      const netModern = createServer(["proxy"], {
+        elicitCategories: new Set<ElicitationCategory>(["network"]),
+        requireElicitation: true,
+      });
+      const inheritedModern = await request(netModern, "tools/call", {
+        _meta: modernPlainMeta,
+        name: "proxy_start",
+        arguments: {},
+      });
+      expect(inheritedModern!.error?.code).toBe(-32021);
+
+      const netLegacy = createServer(["proxy"], {
+        elicitCategories: new Set<ElicitationCategory>(["network"]),
+        requireElicitation: true,
+      });
+      await request(netLegacy, "initialize", { protocolVersion: "2025-11-25" });
+      const inheritedLegacy = await request(netLegacy, "tools/call", {
+        name: "proxy_start",
+        arguments: {},
+      });
+      expect(inheritedLegacy!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "unsupported" } },
+      });
+
+      const forbidden = await request(netModern, "tools/call", {
+        _meta: modernElicitMeta,
+        name: "proxy_start",
+        arguments: { extraArgs: ["--lan-ip-auto", "192.168.1.5"] },
+      });
+      expect(forbidden!.result.isError).toBe(true);
+      expect(forbidden!.result.content[0].text).toContain("--lan-ip-auto");
+    } finally {
+      if (prevLan === undefined) delete process.env.PORTLESS_LAN;
+      else process.env.PORTLESS_LAN = prevLan;
+    }
   });
 
   it("answers legacy elicitation/create over stdio for decline and accept", async () => {

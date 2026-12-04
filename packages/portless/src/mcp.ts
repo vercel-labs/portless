@@ -30,6 +30,7 @@ import {
   DEFAULT_ELICIT_CATEGORIES,
   ELICIT_CATEGORY_VALUES,
   ElicitationProtocolError,
+  hasForbiddenInternalFlag,
   missingElicitationCapabilityData,
   parseElicitCategories,
   parseElicitDecision,
@@ -669,6 +670,10 @@ function validateShared(args: Record<string, unknown>): string[] {
 /** Build the CLI argv (without node/script path, without cwd/timeoutMs) for a child-run tool. */
 export function buildArgv(toolName: string, args: Record<string, unknown>): string[] {
   const extraArgs = validateShared(args);
+  const forbiddenFlag = hasForbiddenInternalFlag(extraArgs);
+  if (forbiddenFlag) {
+    fail(`extraArgs must not include internal CLI flag ${forbiddenFlag}`);
+  }
   const argv: string[] = [];
 
   switch (toolName) {
