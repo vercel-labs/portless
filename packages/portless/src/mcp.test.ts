@@ -506,7 +506,8 @@ describe("skills over MCP", () => {
   const skillUri = (name: string) => `skill://${name}/SKILL.md`;
   function checkout(name: string) {
     const text = fs.readFileSync(path.join(SKILLS_DIR, name, "SKILL.md"), "utf8");
-    const frontmatter = parseYaml(text.slice(4, text.indexOf("\n---", 4))) as {
+    const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+    const frontmatter = parseYaml(match![1]) as {
       name: string;
       description: string;
     };
