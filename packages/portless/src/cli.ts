@@ -217,6 +217,7 @@ import {
 import {
   DEFAULT_APP_PORT_RANGE,
   loadConfig,
+  loadEffectiveAppConfig,
   resolveAppAllocation,
   resolveAppConfig,
   resolveScriptCommand,
@@ -2822,7 +2823,7 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless proxy start")}             Start the proxy
   ${colors.cyan("portless proxy status [--json]")}   Show whether the proxy is running and its settings
   ${colors.cyan("portless proxy stop")}              Stop the proxy
-  ${colors.cyan("portless mcp [--tools <profiles>]")} Start the stdio MCP server with tools and skills
+  ${colors.cyan("portless mcp [--tools <profiles>] [--task-grace-ms <ms>]")} Start the stdio MCP server with tools, skills, and tasks
   ${colors.cyan("portless service install")}         Start proxy automatically when the OS starts
   ${colors.cyan("portless get <name>")}              Print URL for a service
   ${colors.cyan("portless env [name...]")}           Print shell exports for sibling processes
@@ -5380,35 +5381,7 @@ function loadAppConfig(
   options?: { throwOnInvalid?: boolean }
 ): AppConfigWithSource | null {
   try {
-    const loaded = loadConfig(cwd);
-    const root = findWorkspaceRoot(cwd);
-    const rootConfig = root && root !== cwd ? loadConfig(root) : null;
-    const rootApp = rootConfig
-      ? resolveAppConfig(rootConfig.config, rootConfig.configDir, cwd)
-      : null;
-    const rootWorktree = mergeWorktreeConfig(rootApp?.worktree);
-    const rootStrategy = rootApp?.appPortStrategy;
-    const rootRange = rootApp?.appPortRange;
-    if (!loaded) {
-      if (!rootConfig) return null;
-      const inherited: AppConfig = {
-        ...(rootWorktree ? { worktree: rootWorktree } : {}),
-        ...(rootStrategy === undefined ? {} : { appPortStrategy: rootStrategy }),
-        ...(rootRange === undefined ? {} : { appPortRange: rootRange }),
-      };
-      return Object.keys(inherited).length > 0 ? { ...inherited, source: rootConfig.source } : null;
-    }
-    const local = resolveAppConfig(loaded.config, loaded.configDir, cwd);
-    const merged: AppConfig = { ...local };
-    const mergedWorktree = mergeWorktreeConfig(rootWorktree, local.worktree);
-    if (mergedWorktree) merged.worktree = mergedWorktree;
-    if (local.appPort === undefined && local.appPortStrategy === undefined && rootStrategy) {
-      merged.appPortStrategy = rootStrategy;
-    }
-    if (local.appPortRange === undefined && rootRange !== undefined) {
-      merged.appPortRange = rootRange;
-    }
-    return { ...merged, source: loaded.source };
+    return loadEffectiveAppConfig(cwd);
   } catch (err) {
     if (err instanceof ConfigValidationError) {
       if (options?.throwOnInvalid) throw err;

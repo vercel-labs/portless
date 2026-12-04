@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isReservedEnvVarName, isValidEnvVarName } from "./child-env.js";
+import { findWorkspaceRoot } from "./workspace.js";
 
 export class ConfigValidationError extends Error {
   constructor(message: string) {
@@ -50,6 +51,46 @@ export interface LoadedConfig {
   config: PortlessConfig;
   configDir: string;
   source: "portless.json" | ".config/portless.json" | "package.json";
+}
+
+export interface EffectiveAppConfig extends AppConfig {
+  source: LoadedConfig["source"];
+}
+
+/**
+ * Load effective app config for `cwd`, inheriting worktree and app port
+ * defaults from the workspace root when present.
+ */
+export function loadEffectiveAppConfig(cwd: string = process.cwd()): EffectiveAppConfig | null {
+  const loaded = loadConfig(cwd);
+  const root = findWorkspaceRoot(cwd);
+  const rootConfig = root && root !== cwd ? loadConfig(root) : null;
+  const rootApp = rootConfig
+    ? resolveAppConfig(rootConfig.config, rootConfig.configDir, cwd)
+    : null;
+  const rootWorktree = mergeWorktreeConfig(rootApp?.worktree);
+  const rootStrategy = rootApp?.appPortStrategy;
+  const rootRange = rootApp?.appPortRange;
+  if (!loaded) {
+    if (!rootConfig) return null;
+    const inherited: AppConfig = {
+      ...(rootWorktree ? { worktree: rootWorktree } : {}),
+      ...(rootStrategy === undefined ? {} : { appPortStrategy: rootStrategy }),
+      ...(rootRange === undefined ? {} : { appPortRange: rootRange }),
+    };
+    return Object.keys(inherited).length > 0 ? { ...inherited, source: rootConfig.source } : null;
+  }
+  const local = resolveAppConfig(loaded.config, loaded.configDir, cwd);
+  const merged: AppConfig = { ...local };
+  const mergedWorktree = mergeWorktreeConfig(rootWorktree, local.worktree);
+  if (mergedWorktree) merged.worktree = mergedWorktree;
+  if (local.appPort === undefined && local.appPortStrategy === undefined && rootStrategy) {
+    merged.appPortStrategy = rootStrategy;
+  }
+  if (local.appPortRange === undefined && rootRange !== undefined) {
+    merged.appPortRange = rootRange;
+  }
+  return { ...merged, source: loaded.source };
 }
 
 /** Load config from cwd in order: `portless.json`, `.config/portless.json`, then `package.json`'s `portless` key. Does not walk up. */
