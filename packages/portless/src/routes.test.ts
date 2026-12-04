@@ -10,9 +10,11 @@ import {
   RouteConflictError,
   RoutesFileError,
   classifyRoute,
+  isPortFree,
   portCandidates,
   type RouteMapping,
 } from "./routes.js";
+import { DEFAULT_APP_PORT_RANGE } from "./config.js";
 import { ensureStateDir } from "./utils.js";
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -1047,6 +1049,19 @@ describe("RouteStore", () => {
     };
     const retiredRoute = { ...normalizedStaleRoute, retired: true as const };
 
+    async function freeAppPort(): Promise<number> {
+      const [min, max] = DEFAULT_APP_PORT_RANGE;
+      for (let port = min; port <= max; port++) {
+        if (await isPortFree(port)) return port;
+      }
+      throw new Error(`No free port in ${min}-${max}`);
+    }
+
+    function randomForPort(port: number): number {
+      const [min, max] = DEFAULT_APP_PORT_RANGE;
+      return (port - min + 0.5) / (max - min + 1);
+    }
+
     const writeRoutes = (routes: unknown[]) =>
       fs.writeFileSync(path.join(tmpDir, "routes.json"), JSON.stringify(routes));
     const readRaw = () =>
@@ -1132,15 +1147,17 @@ describe("RouteStore", () => {
 
     it("can reuse a Tailscale backend port after its stale record is removed", async () => {
       store.ensureDir();
-      writeRoutes([staleRoute]);
-      expect(store.removeStaleRoute(staleRoute.hostname, deadPid)).toBe(true);
-      const random = vi.spyOn(Math, "random").mockReturnValue(0.3105);
+      const port = await freeAppPort();
+      const stale = { ...staleRoute, port };
+      writeRoutes([stale]);
+      expect(store.removeStaleRoute(stale.hostname, deadPid)).toBe(true);
+      const random = vi.spyOn(Math, "random").mockReturnValue(randomForPort(port));
       try {
-        const { port } = await store.register({
+        const { port: allocated } = await store.register({
           hostnames: ["private.localhost"],
           pid: process.pid,
         });
-        expect(port).toBe(staleRoute.port);
+        expect(allocated).toBe(port);
       } finally {
         random.mockRestore();
       }
@@ -1148,15 +1165,16 @@ describe("RouteStore", () => {
 
     it("can auto-allocate a stale port without Tailscale forwarding", async () => {
       store.ensureDir();
-      const { tailscaleHttpsPort: _, ...unshared } = staleRoute;
+      const port = await freeAppPort();
+      const { tailscaleHttpsPort: _, ...unshared } = { ...staleRoute, port };
       writeRoutes([unshared]);
-      const random = vi.spyOn(Math, "random").mockReturnValue(0.3105);
+      const random = vi.spyOn(Math, "random").mockReturnValue(randomForPort(port));
       try {
-        const { port } = await store.register({
+        const { port: allocated } = await store.register({
           hostnames: ["private.localhost"],
           pid: process.pid,
         });
-        expect(port).toBe(unshared.port);
+        expect(allocated).toBe(unshared.port);
       } finally {
         random.mockRestore();
       }
