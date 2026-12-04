@@ -15,16 +15,34 @@
 
 declare const __VERSION__: string;
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
 import colors from "./colors.js";
 import { isWindows, killTree } from "./cli-utils.js";
 import {
+  buildElicitationDecisionRefusal,
+  buildElicitationRefusal,
+  buildModernInputRequiredResult,
+  createRequestStateSigner,
+  decideElicitationGate,
+  DEFAULT_ELICIT_CATEGORIES,
+  ELICIT_CATEGORY_VALUES,
+  ElicitationProtocolError,
+  hasForbiddenInternalFlag,
+  missingElicitationCapabilityData,
+  parseElicitCategories,
+  parseElicitDecision,
+  resolveEffectiveStateDir,
+  type ConfirmationPrompt,
+  type ElicitationCategory,
+} from "./mcp-elicitation.js";
+import {
   createTaskManager,
   DEFAULT_TASK_GRACE_MS,
   ERROR_MISSING_CLIENT_CAPABILITY,
+  META_RELATED_TASK,
   TASKS_EXTENSION_ID,
   TaskProtocolError,
 } from "./mcp-tasks.js";
@@ -63,6 +81,7 @@ const LEGACY_TASKS_CAPABILITY = {
 };
 const MAX_TASK_GRACE_MS = 60_000;
 const PROGRESS_INTERVAL_MS = 500;
+const DEFAULT_ELICITATION_TIMEOUT_MS = 60_000;
 const MAX_QUEUED_CANCELLATIONS = 256;
 const SHUTDOWN_DRAIN_TIMEOUT_MS = 2_000;
 
@@ -652,6 +671,10 @@ function validateShared(args: Record<string, unknown>): string[] {
 /** Build the CLI argv (without node/script path, without cwd/timeoutMs) for a child-run tool. */
 export function buildArgv(toolName: string, args: Record<string, unknown>): string[] {
   const extraArgs = validateShared(args);
+  const forbiddenFlag = hasForbiddenInternalFlag(extraArgs);
+  if (forbiddenFlag) {
+    fail(`extraArgs must not include internal CLI flag ${forbiddenFlag}`);
+  }
   const argv: string[] = [];
 
   switch (toolName) {
@@ -728,6 +751,17 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       break;
     }
     case "proxy_stop": {
+      if (
+        extraArgs.some(
+          (token) =>
+            token === "--port" ||
+            token === "-p" ||
+            token.startsWith("--port=") ||
+            token.startsWith("-p=")
+        )
+      ) {
+        fail("extraArgs must not include --port or -p; pass the port argument instead");
+      }
       const port = readPort(args, "port", false);
       argv.push("proxy", "stop");
       if (port !== undefined) argv.push("-p", String(port));
@@ -837,6 +871,9 @@ function runChild(
     }
 
     const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
+    if (process.env.PORTLESS_STATE_DIR) {
+      env.PORTLESS_STATE_DIR = resolveEffectiveStateDir(cwd);
+    }
     delete env.FORCE_COLOR;
     delete env.PORTLESS;
 
@@ -1089,6 +1126,9 @@ function buildInstructions(profiles: string[], enabled: Set<string>): string {
 /** Options for configuring an MCP server instance. */
 export interface CreateServerOptions {
   taskGraceMs?: number;
+  elicitCategories?: ReadonlySet<ElicitationCategory>;
+  requireElicitation?: boolean;
+  elicitationTimeoutMs?: number;
   emit?: (message: Record<string, unknown>) => void;
 }
 
@@ -1104,12 +1144,92 @@ export function createServer(
   const skills = buildSkillCatalog();
   const emit = options.emit ?? (() => {});
   const taskGraceMs = options.taskGraceMs ?? DEFAULT_TASK_GRACE_MS;
+  const elicitCategories = options.elicitCategories ?? new Set(DEFAULT_ELICIT_CATEGORIES);
+  const requireElicitation = options.requireElicitation === true;
+  const elicitationTimeoutMs = options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS;
+  const requestStateSigner = createRequestStateSigner(elicitationTimeoutMs);
   const tasks = createTaskManager({ emit });
   const inFlight = new Map<string, AbortController>();
   const cancelledQueued = new Set<string>();
+  const pendingClientRequests = new Map<
+    string,
+    {
+      resolve: (message: Record<string, unknown>) => void;
+      cancel: () => void;
+      reject: (error: Error) => void;
+    }
+  >();
+  let nextServerRequestId = 0;
   let legacyClientCapabilities: Record<string, unknown> = {};
   let legacyProtocolVersion: string = LEGACY_PROTOCOL_VERSIONS[0];
   let shutdown = false;
+
+  async function requestLegacyElicitation(
+    prompt: ConfirmationPrompt,
+    context: { taskId?: string; signal?: AbortSignal } = {}
+  ): Promise<"approve" | "decline" | "cancel" | "aborted"> {
+    if (context.signal?.aborted) return "aborted";
+    const srvId = `srv-${++nextServerRequestId}`;
+    const key = requestIdKey(srvId);
+    if (context.taskId) {
+      tasks.setLegacyInputRequired(context.taskId, true, prompt.message);
+    }
+    try {
+      const response = await new Promise<
+        Record<string, unknown> | "timeout" | "cancelled" | "aborted"
+      >((resolve) => {
+        let settled = false;
+        const finish = (value: Record<string, unknown> | "timeout" | "cancelled" | "aborted") => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          pendingClientRequests.delete(key);
+          context.signal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        };
+        const onAbort = () => finish("aborted");
+        context.signal?.addEventListener("abort", onAbort, { once: true });
+        const timer = setTimeout(() => finish("timeout"), elicitationTimeoutMs);
+        timer.unref?.();
+        pendingClientRequests.set(key, {
+          resolve: (message) => finish(message),
+          cancel: () => finish("cancelled"),
+          reject: () => finish("aborted"),
+        });
+        emit({
+          jsonrpc: "2.0",
+          id: srvId,
+          method: "elicitation/create",
+          params: {
+            ...(legacyProtocolVersion === "2025-11-25" ? { mode: "form" } : {}),
+            message: prompt.message,
+            requestedSchema: prompt.requestedSchema,
+            ...(context.taskId
+              ? { _meta: { [META_RELATED_TASK]: { taskId: context.taskId } } }
+              : {}),
+          },
+        });
+      });
+      if (response === "aborted") return "aborted";
+      if (
+        response === "cancelled" ||
+        response === "timeout" ||
+        "error" in response ||
+        !isObject(response.result)
+      ) {
+        return "cancel";
+      }
+      try {
+        return parseElicitDecision(response.result);
+      } catch {
+        return "cancel";
+      }
+    } finally {
+      if (context.taskId) {
+        tasks.setLegacyInputRequired(context.taskId, false);
+      }
+    }
+  }
   const enabled = new Set<string>();
   for (const profileName of profiles) {
     const profile = PROFILES[profileName];
@@ -1225,6 +1345,11 @@ export function createServer(
     if (!isObject(params) || !isRequestId(params.requestId)) return;
     const targetId = params.requestId;
     const key = requestIdKey(targetId);
+    const pendingClient = pendingClientRequests.get(key);
+    if (pendingClient) {
+      pendingClient.cancel();
+      return;
+    }
     const controller = inFlight.get(key);
     if (controller) {
       controller.abort();
@@ -1512,13 +1637,23 @@ export function createServer(
             );
           }
 
-          const validateToolInputs = () => {
+          const validateToolInputs = (): string[] | undefined => {
             if (toolName === "wait_ready") {
               parseWaitReadyArgs(args);
-            } else if (toolName !== "tools_profiles") {
-              buildArgv(toolName, args);
+              return undefined;
             }
+            if (toolName !== "tools_profiles") {
+              return buildArgv(toolName, args);
+            }
+            return undefined;
           };
+
+          const effectiveClientCapabilities =
+            era.kind === "legacy" &&
+            legacyProtocolVersion !== "2025-11-25" &&
+            legacyProtocolVersion !== "2025-06-18"
+              ? {}
+              : era.clientCapabilities;
 
           const legacyTaskRequest =
             era.kind === "legacy" &&
@@ -1546,13 +1681,75 @@ export function createServer(
             legacyTaskTtl = rawTtl;
           }
 
+          const validatedArgv = validateToolInputs();
+
+          const gate = decideElicitationGate({
+            toolName,
+            args,
+            argv: validatedArgv,
+            categories: elicitCategories,
+            clientCapabilities: effectiveClientCapabilities,
+            requireElicitation,
+          });
+
+          if (gate.kind === "unsupported_blocked") {
+            if (era.kind === "modern") {
+              return errorResponse(
+                id,
+                ERROR_MISSING_CLIENT_CAPABILITY,
+                "Missing required client capability",
+                missingElicitationCapabilityData()
+              );
+            }
+            return resultResponse(id, buildElicitationRefusal("unsupported", gate.message));
+          }
+
+          let legacyPrompt: ConfirmationPrompt | undefined;
+          if (gate.kind === "needs_confirmation") {
+            if (era.kind === "modern") {
+              if (params.requestState !== undefined) {
+                if (typeof params.requestState !== "string") {
+                  return errorResponse(id, -32602, "params.requestState must be a string");
+                }
+                const { key } = requestStateSigner.verifyAndConsume(params.requestState, {
+                  toolName,
+                  args,
+                });
+                const inputResponses = params.inputResponses;
+                if (!isObject(inputResponses) || !(key in inputResponses)) {
+                  const freshKey = `confirm_${randomUUID()}`;
+                  const freshState = requestStateSigner.issue({ key: freshKey, toolName, args });
+                  return resultResponse(
+                    id,
+                    formatResult(era, buildModernInputRequiredResult(freshKey, gate, freshState))
+                  );
+                }
+                const decision = parseElicitDecision(inputResponses[key]);
+                if (decision === "decline" || decision === "cancel") {
+                  return resultResponse(
+                    id,
+                    formatResult(era, buildElicitationDecisionRefusal(decision, gate.message))
+                  );
+                }
+              } else {
+                const key = `confirm_${randomUUID()}`;
+                const requestState = requestStateSigner.issue({ key, toolName, args });
+                return resultResponse(
+                  id,
+                  formatResult(era, buildModernInputRequiredResult(key, gate, requestState))
+                );
+              }
+            } else {
+              legacyPrompt = gate;
+            }
+          }
+
           const modernTaskRequest =
             era.kind === "modern" &&
             clientSupportsModernTasks(era) &&
             TASK_ELIGIBLE_TOOLS.has(toolName);
 
           if (legacyTaskRequest || modernTaskRequest) {
-            validateToolInputs();
             const taskOutcome = await tasks.runToolTask({
               era: era.kind,
               ttlMs: legacyTaskTtl,
@@ -1561,6 +1758,17 @@ export function createServer(
               statusMessage: `Running ${toolName}`,
               formatModernResult: (result) => formatResult(era, result),
               run: async (ctx) => {
+                if (legacyPrompt) {
+                  await Promise.resolve();
+                  const decision = await requestLegacyElicitation(legacyPrompt, {
+                    taskId: ctx.taskId,
+                    signal: ctx.signal,
+                  });
+                  if (decision === "aborted") return {};
+                  if (decision === "decline" || decision === "cancel") {
+                    return buildElicitationDecisionRefusal(decision, legacyPrompt.message);
+                  }
+                }
                 try {
                   const outcome = await executeTool(toolName, args, ctx);
                   return "cancelled" in outcome ? {} : outcome.result;
@@ -1586,6 +1794,19 @@ export function createServer(
               taskOutcome.error.message,
               taskOutcome.error.data
             );
+          }
+
+          if (legacyPrompt) {
+            const decision = await requestLegacyElicitation(legacyPrompt, {
+              signal: requestController?.signal,
+            });
+            if (decision === "aborted" || requestController?.signal.aborted) return null;
+            if (decision === "decline" || decision === "cancel") {
+              return resultResponse(
+                id,
+                buildElicitationDecisionRefusal(decision, legacyPrompt.message)
+              );
+            }
           }
 
           const progressToken = readProgressToken(objectParams);
@@ -1624,6 +1845,10 @@ export function createServer(
         }
         case "shutdown": {
           shutdown = true;
+          for (const pending of pendingClientRequests.values()) {
+            pending.reject(new Error("Server shutting down"));
+          }
+          pendingClientRequests.clear();
           tasks.shutdown();
           return resultResponse(id, formatResult(era, {}));
         }
@@ -1632,6 +1857,9 @@ export function createServer(
       }
     } catch (error) {
       if (requestController?.signal.aborted) return null;
+      if (error instanceof ElicitationProtocolError) {
+        return errorResponse(id, error.code, error.message);
+      }
       if (error instanceof TaskProtocolError) {
         return errorResponse(id, error.code, error.message, error.data);
       }
@@ -1678,10 +1906,25 @@ export function createServer(
         return responses.length > 0 ? JSON.stringify(responses) : null;
       }
       if (!isObject(message)) return null;
+      if (
+        Object.prototype.hasOwnProperty.call(message, "id") &&
+        !Object.prototype.hasOwnProperty.call(message, "method") &&
+        ("result" in message || "error" in message)
+      ) {
+        if (isRequestId(message.id)) {
+          const pending = pendingClientRequests.get(requestIdKey(message.id));
+          if (pending) pending.resolve(message);
+        }
+        return null;
+      }
       const response = await handleRequest(message);
       return response === null ? null : JSON.stringify(response);
     },
     close(): void {
+      for (const pending of pendingClientRequests.values()) {
+        pending.reject(new Error("Server closed"));
+      }
+      pendingClientRequests.clear();
       for (const controller of inFlight.values()) controller.abort();
       inFlight.clear();
       tasks.shutdown();
@@ -1695,21 +1938,25 @@ export function createServer(
 export function printMcpHelp(): void {
   process.stdout.write(
     [
-      "Usage: portless mcp [--tools <profiles>] [--task-grace-ms <ms>]",
+      "Usage: portless mcp [--tools <profiles>] [--task-grace-ms <ms>] [--elicit <categories>] [--require-elicitation]",
       "",
       "Start a Model Context Protocol server over stdio. The client launches this",
       "process and exchanges newline-delimited JSON-RPC messages on stdin/stdout;",
       "stdout carries only protocol messages and diagnostics go to stderr.",
       "Supports MCP 2026-07-28 (server/discover, per-request _meta, Tasks, Skills,",
-      "and subscriptions/listen) as well as legacy initialize revisions 2025-11-25",
-      "through 2024-11-05 (including 2025-03-26 batches and 2025-11-25 tasks).",
+      "MRTR form elicitation, and subscriptions/listen) as well as legacy initialize",
+      "revisions 2025-11-25 through 2024-11-05 (including 2025-03-26 batches,",
+      "2025-11-25 tasks, and 2025-11-25/2025-06-18 form elicitation).",
       "",
       "Every profile serves the portless and oauth skills over MCP.",
       "Long-running tools (wait_ready, proxy_start, doctor, prune) support MCP Tasks.",
+      "Destructive tools ask for form confirmation when the client supports elicitation.",
       "",
       "Options:",
       "  --tools <profiles>      Comma separated tool profiles (default: core).",
       `  --task-grace-ms <ms>    Wait up to <ms> before returning a 2026-07-28 task (default: ${DEFAULT_TASK_GRACE_MS}).`,
+      `  --elicit <categories>   Confirmation categories: ${ELICIT_CATEGORY_VALUES} (default: destructive).`,
+      "  --require-elicitation   Refuse gated tools when the client lacks form elicitation.",
       "",
       "Profiles:",
       ...Object.entries(PROFILES).map(
@@ -1751,7 +1998,9 @@ export function printMcpHelp(): void {
       "  PORTLESS_BIND_ALL           Listen on every interface and accept non-loopback peers (1 enables, 0 disables).",
       "  PORTLESS_HTTP_REDIRECT      Serve the HTTP-to-HTTPS redirect listener (1 enables, 0 disables).",
       "  PORTLESS_REDIRECT_PORT      Port for the HTTP-to-HTTPS redirect listener instead of 80.",
-      `  PORTLESS_MCP_TASK_GRACE_MS  Default value for --task-grace-ms (default: ${DEFAULT_TASK_GRACE_MS}).`,
+      `  PORTLESS_MCP_TASK_GRACE_MS         Default value for --task-grace-ms (default: ${DEFAULT_TASK_GRACE_MS}).`,
+      "  PORTLESS_MCP_ELICIT                Default value for --elicit (default: destructive).",
+      "  PORTLESS_MCP_REQUIRE_ELICITATION   Refuse gated tools without form elicitation (1 enables, 0 disables).",
       "",
       "Client config:",
       '  {"mcpServers":{"portless":{"command":"portless","args":["mcp"]}}}',
@@ -1768,9 +2017,19 @@ function classifyStdioLine(line: string): "tool" | "detached" | "shutdown" | "in
       if (parsed.some((item) => isObject(item) && item.method === "tools/call")) return "tool";
       return "inline";
     }
-    if (!isObject(parsed) || typeof parsed.method !== "string") return "inline";
+    if (!isObject(parsed)) return "inline";
+    if (
+      !Object.prototype.hasOwnProperty.call(parsed, "method") &&
+      Object.prototype.hasOwnProperty.call(parsed, "id") &&
+      ("result" in parsed || "error" in parsed)
+    ) {
+      return "detached";
+    }
+    if (typeof parsed.method !== "string") return "inline";
     if (parsed.method === "tools/call") return "tool";
-    if (parsed.method === "tasks/result") return "detached";
+    if (parsed.method === "tasks/result" || parsed.method === "notifications/cancelled") {
+      return "detached";
+    }
     if (parsed.method === "shutdown") return "shutdown";
     return "inline";
   } catch {
@@ -1781,10 +2040,14 @@ function classifyStdioLine(line: string): "tool" | "detached" | "shutdown" | "in
 export async function runMcp(args: string[]): Promise<void> {
   let toolsValue: string | undefined;
   let taskGraceValue: string | undefined;
+  let elicitValue: string | undefined;
+  let requireElicitationFlag = false;
 
   const usageError = (message: string): void => {
     console.error(colors.red(`Error: ${message}`));
-    console.error("Usage: portless mcp [--tools <profiles>] [--task-grace-ms <ms>]");
+    console.error(
+      "Usage: portless mcp [--tools <profiles>] [--task-grace-ms <ms>] [--elicit <categories>] [--require-elicitation]"
+    );
     process.exit(2);
   };
 
@@ -1814,11 +2077,26 @@ export async function runMcp(args: string[]): Promise<void> {
       taskGraceValue = arg.slice("--task-grace-ms=".length);
       continue;
     }
+    if (arg === "--elicit") {
+      if (index + 1 >= args.length) usageError("--elicit requires a value");
+      elicitValue = args[index + 1];
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--elicit=")) {
+      elicitValue = arg.slice("--elicit=".length);
+      continue;
+    }
+    if (arg === "--require-elicitation") {
+      requireElicitationFlag = true;
+      continue;
+    }
     usageError(`Unknown argument: ${arg}`);
   }
 
   let profiles: string[];
   let taskGraceMs: number;
+  let elicitCategories: Set<ElicitationCategory>;
   try {
     profiles = toolsValue === undefined ? ["core"] : parseToolsFlag(toolsValue);
     const envGrace = process.env.PORTLESS_MCP_TASK_GRACE_MS;
@@ -1828,10 +2106,21 @@ export async function runMcp(args: string[]): Promise<void> {
         : envGrace !== undefined && envGrace.trim().length > 0
           ? parseTaskGraceMs(envGrace, "PORTLESS_MCP_TASK_GRACE_MS")
           : DEFAULT_TASK_GRACE_MS;
+    const envElicit = process.env.PORTLESS_MCP_ELICIT;
+    elicitCategories =
+      elicitValue !== undefined
+        ? parseElicitCategories(elicitValue, "--elicit")
+        : envElicit !== undefined && envElicit.trim().length > 0
+          ? parseElicitCategories(envElicit, "PORTLESS_MCP_ELICIT")
+          : parseElicitCategories(undefined);
   } catch (error) {
     usageError((error as Error).message);
     return;
   }
+
+  const rawRequireEnv = process.env.PORTLESS_MCP_REQUIRE_ELICITATION?.trim().toLowerCase();
+  const requireElicitation =
+    requireElicitationFlag || rawRequireEnv === "1" || rawRequireEnv === "true";
 
   let streamClosed = false;
   const writeSerialized = (text: string): void => {
@@ -1845,6 +2134,8 @@ export async function runMcp(args: string[]): Promise<void> {
 
   const server = createServer(profiles, {
     taskGraceMs,
+    elicitCategories,
+    requireElicitation,
     emit: (message) => writeSerialized(JSON.stringify(message)),
   });
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });

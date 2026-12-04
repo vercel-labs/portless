@@ -2823,7 +2823,7 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless proxy start")}             Start the proxy
   ${colors.cyan("portless proxy status [--json]")}   Show whether the proxy is running and its settings
   ${colors.cyan("portless proxy stop")}              Stop the proxy
-  ${colors.cyan("portless mcp [--tools <profiles>] [--task-grace-ms <ms>]")} Start the stdio MCP server with tools, skills, and tasks
+  ${colors.cyan("portless mcp [--tools <profiles>] [--task-grace-ms <ms>] [--elicit <categories>] [--require-elicitation]")} Start the stdio MCP server with tools, skills, tasks, and elicitation
   ${colors.cyan("portless service install")}         Start proxy automatically when the OS starts
   ${colors.cyan("portless get <name>")}              Print URL for a service
   ${colors.cyan("portless env [name...]")}           Print shell exports for sibling processes
