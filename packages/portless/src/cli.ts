@@ -174,6 +174,7 @@ import {
   reportHostsSync,
   syncHostsWithWarning,
   waitForProxy,
+  type HostsSyncTrigger,
   type ProxyInspection,
 } from "./cli-utils.js";
 import {
@@ -862,10 +863,16 @@ function reportHostsSyncHere(
   hostnames: string[],
   port: number,
   tls: boolean,
-  lanMode: boolean
+  lanMode: boolean,
+  trigger?: (port: number, tls: boolean) => Promise<HostsSyncTrigger>
 ): Promise<void> {
-  return reportHostsSync(hostnames, port, tls, lanMode, (message) =>
-    console.warn(colors.yellow(message))
+  return reportHostsSync(
+    hostnames,
+    port,
+    tls,
+    lanMode,
+    (message) => console.warn(colors.yellow(message)),
+    trigger
   );
 }
 
@@ -4083,8 +4090,10 @@ async function handleAlias(args: string[]): Promise<void> {
     upstream,
   });
   console.log(colors.green(`Alias registered: ${hostnames.join(", ")} -> 127.0.0.1:${port}`));
+  const trigger =
+    new ProxyState(dir).readPort() === null ? async () => "absent" as const : undefined;
   // Awaited: this command exits, and a warning printed after exit reaches nobody.
-  await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
+  await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode, trigger);
 }
 
 function printHostsHelp(): void {
