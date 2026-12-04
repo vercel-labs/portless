@@ -1340,17 +1340,20 @@ describe("events over MCP", () => {
           jsonrpc: "2.0",
           id: 9,
           method: "events/stream",
-          params: { ...modern, name: "route_changed", cursor: "evt_0" },
+          params: { ...modern, name: "route_changed", cursor: null },
         })
       );
       expect(reply).toBeNull();
-      const active = emitted.find((message) => message.method === "notifications/events/active");
+      const active = emitted.find((message) => message.method === "notifications/events/active") as
+        | { params: { cursor: string } }
+        | undefined;
       expect(active).toMatchObject({
         params: {
-          cursor: "evt_0",
+          cursor: expect.any(String),
           _meta: { "io.modelcontextprotocol/subscriptionId": 9 },
         },
       });
+      const initialCursor = active!.params.cursor;
 
       await new RouteStore(dir).register({
         hostnames: ["app.localhost"],
@@ -1382,7 +1385,7 @@ describe("events over MCP", () => {
       const after = await request(server, "events/poll", {
         ...modern,
         name: "route_changed",
-        cursor: "evt_0",
+        cursor: initialCursor,
       });
       expect(after!.result.events).toContainEqual(
         expect.objectContaining({
