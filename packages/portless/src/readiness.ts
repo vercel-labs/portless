@@ -163,6 +163,7 @@ function probeHttpThroughProxy(
       return;
     }
     let req: http.ClientRequest;
+    let activeRes: http.IncomingMessage | undefined;
     let settled = false;
     try {
       req = (target.tls ? https.request : http.request)(
@@ -171,6 +172,7 @@ function probeHttpThroughProxy(
           port: target.proxyPort,
           path: probePath,
           method: "GET",
+          agent: false,
           headers: {
             Host: target.hostname,
             Accept: "application/json, text/plain, */*",
@@ -179,8 +181,11 @@ function probeHttpThroughProxy(
           ...(target.tls ? { servername: target.hostname, rejectUnauthorized: false } : {}),
         },
         (res) => {
+          activeRes = res;
+          res.on("error", (error) =>
+            finish({ kind: "network_error", errorMessage: error.message })
+          );
           if (res.headers[PORTLESS_HEADER.toLowerCase()] !== "1") {
-            res.resume();
             finish({ kind: "not_proxy" });
             return;
           }
@@ -189,7 +194,6 @@ function probeHttpThroughProxy(
             .toLowerCase()
             .includes("application/json");
           if (status < 400 || !json) {
-            res.resume();
             finish({ kind: "response", status });
             return;
           }
@@ -203,14 +207,10 @@ function probeHttpThroughProxy(
             chunks.push(chunk.subarray(0, room));
             total += Math.min(chunk.length, room);
             if (total >= MAX_ERROR_BODY_BYTES) {
-              res.destroy();
               finishBody();
             }
           });
           res.on("end", finishBody);
-          res.on("error", (error) =>
-            finish({ kind: "network_error", errorMessage: error.message })
-          );
         }
       );
     } catch (error) {
@@ -225,14 +225,14 @@ function probeHttpThroughProxy(
       settled = true;
       clearTimeout(deadlineTimer);
       signal?.removeEventListener("abort", onAbort);
+      activeRes?.destroy();
+      req.destroy();
       resolve(outcome);
     };
     const onAbort = () => {
-      req.destroy();
       finish({ kind: "network_error", errorMessage: "aborted" });
     };
     const deadlineTimer = setTimeout(() => {
-      req.destroy();
       finish({ kind: "network_error", errorMessage: `probe timed out after ${timeoutMs}ms` });
     }, timeoutMs);
     signal?.addEventListener("abort", onAbort, { once: true });

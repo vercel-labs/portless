@@ -5,7 +5,12 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createProxyServer } from "./proxy.js";
-import { waitForAppReadiness, type ReadinessPhase } from "./readiness.js";
+import {
+  probeAppReadiness,
+  resolveAppTarget,
+  waitForAppReadiness,
+  type ReadinessPhase,
+} from "./readiness.js";
 import { RouteStore } from "./routes.js";
 
 const servers: net.Server[] = [];
@@ -149,6 +154,43 @@ describe("waitForAppReadiness", () => {
 
     expect(result).toMatchObject({ ready: false, timedOut: true, phase: "waiting_for_http" });
     expect(Date.now() - startedAt).toBeLessThan(1_500);
+  });
+
+  it("closes streaming SSE probe sockets immediately after reading status", async () => {
+    const openSockets = new Set<net.Socket>();
+    const backend = http.createServer((_request, response) => {
+      response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      response.write("data: open\n\n");
+    });
+    backend.on("connection", (socket) => {
+      openSockets.add(socket);
+      socket.on("close", () => openSockets.delete(socket));
+    });
+    const backendPort = await listen(backend);
+    const proxy = createProxyServer({
+      getRoutes: () => [{ hostname: "app.localhost", port: backendPort }],
+      proxyPort: 0,
+      onError: () => {},
+    });
+    const proxyPort = await listen(proxy);
+    process.env.PORTLESS_PORT = String(proxyPort);
+    await new RouteStore(stateDir).register({
+      hostnames: ["app.localhost"],
+      pid: process.pid,
+      port: backendPort,
+    });
+
+    const target = await resolveAppTarget({ name: "app", noWorktree: true });
+    for (let i = 0; i < 5; i += 1) {
+      const snapshot = await probeAppReadiness(target, { path: "/events" });
+      expect(snapshot).toMatchObject({ ready: true, phase: "ready", httpStatus: 200 });
+    }
+
+    const deadline = Date.now() + 2_000;
+    while (openSockets.size > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(openSockets.size).toBe(0);
   });
 
   it("aborts without stopping the app server", async () => {
