@@ -88,7 +88,7 @@ it("gates inherited and persisted LAN mode", () => {
 it("finds forbidden internal flags", () => {
   expect(hasForbiddenInternalFlag(["--lan-ip-auto", "1.2.3.4"])).toBe("--lan-ip-auto");
   expect(hasForbiddenInternalFlag(["--lan-ip-auto=1.2.3.4"])).toBe("--lan-ip-auto=1.2.3.4");
-  expect(hasForbiddenInternalFlag(["--lan", "--", "--lan-ip-auto"])).toBeNull();
+  expect(hasForbiddenInternalFlag(["--lan", "--", "--lan-ip-auto"])).toBe("--lan-ip-auto");
 });
 
 it("reads elicitation capabilities", () => {

@@ -750,6 +750,17 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       break;
     }
     case "proxy_stop": {
+      if (
+        extraArgs.some(
+          (token) =>
+            token === "--port" ||
+            token === "-p" ||
+            token.startsWith("--port=") ||
+            token.startsWith("-p=")
+        )
+      ) {
+        fail("extraArgs must not include --port or -p; pass the port argument instead");
+      }
       const port = readPort(args, "port", false);
       argv.push("proxy", "stop");
       if (port !== undefined) argv.push("-p", String(port));

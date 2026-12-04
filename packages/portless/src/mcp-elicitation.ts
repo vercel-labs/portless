@@ -63,10 +63,12 @@ function flagValue(tokens: readonly string[], flag: string): string | undefined 
   return tokens[index] === flag ? tokens[index + 1] : tokens[index]?.slice(flag.length + 1);
 }
 
-/** Return the internal-only flag found in `tokens`, so callers can refuse it. */
+/** Return the internal-only flag found anywhere in `tokens`, so callers can refuse it. */
 export function hasForbiddenInternalFlag(tokens: readonly string[]): string | null {
-  const index = flagAt(tokens, INTERNAL_LAN_IP_FLAG);
-  return index < 0 ? null : tokens[index];
+  const found = tokens.find(
+    (token) => token === INTERNAL_LAN_IP_FLAG || token.startsWith(`${INTERNAL_LAN_IP_FLAG}=`)
+  );
+  return found ?? null;
 }
 
 function tokensFor(args: Json, argv?: readonly string[]): readonly string[] {
@@ -94,6 +96,7 @@ function proxyStartExposesNetwork(args: Json, tokens: readonly string[]): boolea
     const argsIp = typeof args.ip === "string" && args.ip.length > 0 ? args.ip : undefined;
     const ip = argsIp ?? flagValue(tokens, "--ip") ?? flagValue(tokens, INTERNAL_LAN_IP_FLAG);
     if (ip) Object.assign(request, { lanIp: ip, lanMode: true });
+    if (hasForbiddenInternalFlag(tokens) !== null) request.lanMode = true;
     return resolveProxyMode(request, persisted).peers === "any";
   } catch {
     return true;

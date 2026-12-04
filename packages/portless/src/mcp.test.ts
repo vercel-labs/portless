@@ -1041,10 +1041,18 @@ describe("elicitation over MCP", () => {
       const forbidden = await request(netModern, "tools/call", {
         _meta: modernElicitMeta,
         name: "proxy_start",
-        arguments: { extraArgs: ["--lan-ip-auto", "192.168.1.5"] },
+        arguments: { extraArgs: ["--", "--lan-ip-auto", "192.168.1.5"] },
       });
       expect(forbidden!.result.isError).toBe(true);
       expect(forbidden!.result.content[0].text).toContain("--lan-ip-auto");
+
+      const portOverride = await request(netModern, "tools/call", {
+        _meta: modernElicitMeta,
+        name: "proxy_stop",
+        arguments: { port: 9999, extraArgs: ["--port", "1355"] },
+      });
+      expect(portOverride!.result.isError).toBe(true);
+      expect(portOverride!.result.content[0].text).toContain("--port");
     } finally {
       if (prevLan === undefined) delete process.env.PORTLESS_LAN;
       else process.env.PORTLESS_LAN = prevLan;
