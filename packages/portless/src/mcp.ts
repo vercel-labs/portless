@@ -1155,6 +1155,7 @@ export function createServer(
     string,
     {
       resolve: (message: Record<string, unknown>) => void;
+      cancel: () => void;
       reject: (error: Error) => void;
     }
   >();
@@ -1174,42 +1175,48 @@ export function createServer(
       tasks.setLegacyInputRequired(context.taskId, true, prompt.message);
     }
     try {
-      const response = await new Promise<Record<string, unknown> | "timeout" | "aborted">(
-        (resolve) => {
-          let settled = false;
-          const finish = (value: Record<string, unknown> | "timeout" | "aborted") => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            pendingClientRequests.delete(key);
-            context.signal?.removeEventListener("abort", onAbort);
-            resolve(value);
-          };
-          const onAbort = () => finish("aborted");
-          context.signal?.addEventListener("abort", onAbort, { once: true });
-          const timer = setTimeout(() => finish("timeout"), elicitationTimeoutMs);
-          timer.unref?.();
-          pendingClientRequests.set(key, {
-            resolve: (message) => finish(message),
-            reject: () => finish("aborted"),
-          });
-          emit({
-            jsonrpc: "2.0",
-            id: srvId,
-            method: "elicitation/create",
-            params: {
-              ...(legacyProtocolVersion === "2025-11-25" ? { mode: "form" } : {}),
-              message: prompt.message,
-              requestedSchema: prompt.requestedSchema,
-              ...(context.taskId
-                ? { _meta: { [META_RELATED_TASK]: { taskId: context.taskId } } }
-                : {}),
-            },
-          });
-        }
-      );
+      const response = await new Promise<
+        Record<string, unknown> | "timeout" | "cancelled" | "aborted"
+      >((resolve) => {
+        let settled = false;
+        const finish = (value: Record<string, unknown> | "timeout" | "cancelled" | "aborted") => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          pendingClientRequests.delete(key);
+          context.signal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        };
+        const onAbort = () => finish("aborted");
+        context.signal?.addEventListener("abort", onAbort, { once: true });
+        const timer = setTimeout(() => finish("timeout"), elicitationTimeoutMs);
+        timer.unref?.();
+        pendingClientRequests.set(key, {
+          resolve: (message) => finish(message),
+          cancel: () => finish("cancelled"),
+          reject: () => finish("aborted"),
+        });
+        emit({
+          jsonrpc: "2.0",
+          id: srvId,
+          method: "elicitation/create",
+          params: {
+            ...(legacyProtocolVersion === "2025-11-25" ? { mode: "form" } : {}),
+            message: prompt.message,
+            requestedSchema: prompt.requestedSchema,
+            ...(context.taskId
+              ? { _meta: { [META_RELATED_TASK]: { taskId: context.taskId } } }
+              : {}),
+          },
+        });
+      });
       if (response === "aborted") return "aborted";
-      if (response === "timeout" || "error" in response || !isObject(response.result)) {
+      if (
+        response === "cancelled" ||
+        response === "timeout" ||
+        "error" in response ||
+        !isObject(response.result)
+      ) {
         return "cancel";
       }
       try {
@@ -1338,6 +1345,11 @@ export function createServer(
     if (!isObject(params) || !isRequestId(params.requestId)) return;
     const targetId = params.requestId;
     const key = requestIdKey(targetId);
+    const pendingClient = pendingClientRequests.get(key);
+    if (pendingClient) {
+      pendingClient.cancel();
+      return;
+    }
     const controller = inFlight.get(key);
     if (controller) {
       controller.abort();
@@ -2015,7 +2027,9 @@ function classifyStdioLine(line: string): "tool" | "detached" | "shutdown" | "in
     }
     if (typeof parsed.method !== "string") return "inline";
     if (parsed.method === "tools/call") return "tool";
-    if (parsed.method === "tasks/result") return "detached";
+    if (parsed.method === "tasks/result" || parsed.method === "notifications/cancelled") {
+      return "detached";
+    }
     if (parsed.method === "shutdown") return "shutdown";
     return "inline";
   } catch {

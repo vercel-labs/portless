@@ -1151,6 +1151,73 @@ describe("elicitation over MCP", () => {
     });
   });
 
+  it("cancels pending elicitation/create immediately on notifications/cancelled", async () => {
+    await withStateDir(async (dir) => {
+      await new RouteStore(dir).register({ hostnames: ["db.localhost"], port: 5432, pid: 0 });
+      const emitted: Record<string, unknown>[] = [];
+      const server = createServer(["all"], {
+        elicitationTimeoutMs: 30_000,
+        emit: (message) => emitted.push(message),
+      });
+      await request(server, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: legacyCapabilities,
+      });
+
+      const startedAt = Date.now();
+      const pendingCall = request(server, "tools/call", {
+        name: "alias_remove",
+        arguments: { name: "db" },
+      });
+      await waitUntil(() => emitted.some((message) => message.method === "elicitation/create"));
+      const directAsk = emitted.find((message) => message.method === "elicitation/create") as {
+        id: string;
+      };
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: directAsk.id },
+        })
+      );
+      const cancelledDirect = await pendingCall;
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(cancelledDirect!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "cancel" } },
+      });
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      emitted.length = 0;
+      const taskStartedAt = Date.now();
+      const created = await request(server, "tools/call", {
+        name: "prune",
+        arguments: {},
+        task: { ttl: 30_000 },
+      });
+      const taskId = created!.result.task.taskId;
+      await waitUntil(() => emitted.some((message) => message.method === "elicitation/create"));
+      const taskAsk = emitted.find((message) => message.method === "elicitation/create") as {
+        id: string;
+      };
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: taskAsk.id },
+        })
+      );
+      const taskDone = await waitForTask(server, taskId);
+      expect(Date.now() - taskStartedAt).toBeLessThan(2_000);
+      expect(taskDone.result.status).toBe("failed");
+      const taskResult = await request(server, "tasks/result", { taskId });
+      expect(taskResult!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "cancel" } },
+      });
+    });
+  });
+
   it("does not elicit non-gated calls or empty categories", async () => {
     await withStateDir(async (dir) => {
       await withCliEntry(async () => {
