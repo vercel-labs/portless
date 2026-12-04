@@ -15,6 +15,7 @@
 
 declare const __VERSION__: string;
 
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
@@ -36,6 +37,29 @@ const TOOLS_CACHE_TTL_MS = 300_000;
 const SERVER_INFO = { name: "portless", title: "Portless", version: VERSION };
 const DEFAULT_TIMEOUT_MS = 120000;
 const PAGE_SIZE = 64;
+
+declare const __PORTLESS_SKILLS__: {
+  frontmatter: { name: string; description: string; [key: string]: unknown };
+  text: string;
+}[];
+
+const SKILLS_EXTENSION = { "io.modelcontextprotocol/skills": { directoryRead: true } };
+function buildSkillCatalog() {
+  return __PORTLESS_SKILLS__.map(({ frontmatter, text }) => {
+    const directory = `skill://${frontmatter.name}`;
+    const uri = `${directory}/SKILL.md`;
+    const size = Buffer.byteLength(text);
+    const digest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
+    const resource = { uri, mimeType: "text/markdown", size };
+    return {
+      directory,
+      manifest: { uri, frontmatter, resources: [{ uri, size, digest }] },
+      resource: { ...resource, name: frontmatter.name, description: frontmatter.description },
+      child: { ...resource, name: "SKILL.md" },
+      contents: [{ uri, mimeType: resource.mimeType, text }],
+    };
+  });
+}
 
 const SHARED_PROPERTIES: Record<string, unknown> = {
   cwd: {
@@ -863,6 +887,7 @@ function buildInstructions(profiles: string[], enabled: Set<string>): string {
   return [
     `Portless MCP server. Active profiles: ${profiles.join(", ")}.`,
     lookup.length > 0 ? `Use ${lookup.join(", ")}.` : "",
+    "Read the bundled portless and oauth skills for setup guidance.",
     "Start dev servers with `portless run <cmd>` in a shell; value flags accept `--flag <value>` or `--flag=<value>`. MCP does not run them.",
     enabled.has("tools_profiles") ? "Call the tools_profiles tool to see other tool profiles." : "",
   ]
@@ -875,6 +900,7 @@ export function createServer(profiles: string[]): {
   handleLine(line: string): Promise<string | null>;
   readonly shutdown: boolean;
 } {
+  const skills = buildSkillCatalog();
   let shutdown = false;
   const enabled = new Set<string>();
   for (const profileName of profiles) {
@@ -902,13 +928,46 @@ export function createServer(profiles: string[]): {
     if (era.kind === "error") return era.response;
     const objectParams = isObject(params) ? params : undefined;
 
+    const catalogResult = (payload: Record<string, unknown>) => {
+      const extensionMethod =
+        method === "skills/list" ||
+        method === "skills/get" ||
+        method === "resources/directory/read";
+      const cacheable = era.kind === "modern" || extensionMethod;
+      return resultResponse(
+        id,
+        formatResult(era, {
+          ...payload,
+          ...(cacheable
+            ? { resultType: "complete", ttlMs: TOOLS_CACHE_TTL_MS, cacheScope: "public" }
+            : {}),
+        })
+      );
+    };
+
+    function listResult(key: string, items: unknown[]) {
+      const cursor = objectParams?.cursor;
+      if (
+        cursor != null &&
+        (typeof cursor !== "string" || !/^\d+$/.test(cursor) || Number(cursor) > items.length)
+      ) {
+        return errorResponse(id, -32602, `Invalid ${method} cursor`);
+      }
+      const start = Number(cursor ?? 0);
+      const end = start + PAGE_SIZE;
+      return catalogResult({
+        [key]: items.slice(start, end),
+        ...(end < items.length ? { nextCursor: String(end) } : {}),
+      });
+    }
+
     switch (method) {
       case "server/discover":
         return resultResponse(
           id,
           formatResult(era, {
             supportedVersions: [...MODERN_PROTOCOL_VERSIONS],
-            capabilities: { tools: {} },
+            capabilities: { tools: {}, resources: {}, extensions: SKILLS_EXTENSION },
             instructions: buildInstructions(profiles, enabled),
             ttlMs: DISCOVER_CACHE_TTL_MS,
             cacheScope: "public",
@@ -927,7 +986,11 @@ export function createServer(profiles: string[]): {
             : LEGACY_PROTOCOL_VERSIONS[0];
         return resultResponse(id, {
           protocolVersion: version,
-          capabilities: { tools: {} },
+          capabilities: {
+            tools: {},
+            resources: {},
+            ...(version === "2025-11-25" ? { extensions: SKILLS_EXTENSION } : {}),
+          },
           serverInfo: SERVER_INFO,
           instructions: buildInstructions(profiles, enabled),
         });
@@ -936,30 +999,38 @@ export function createServer(profiles: string[]): {
         return era.kind === "modern"
           ? errorResponse(id, -32601, "Method not found: ping")
           : resultResponse(id, {});
-      case "tools/list": {
-        const cursor = objectParams?.cursor;
-        const page = TOOLS.filter((def) => enabled.has(def.name));
-        let start = 0;
-        if (cursor !== undefined && cursor !== null) {
-          if (typeof cursor !== "string" || !/^\d+$/.test(cursor)) {
-            return errorResponse(id, -32602, "Invalid tools/list cursor");
-          }
-          start = Number(cursor);
-          if (start > page.length) {
-            return errorResponse(id, -32602, "Invalid tools/list cursor");
-          }
-        }
-        const slice = page.slice(start, start + PAGE_SIZE);
-        const nextCursor = start + PAGE_SIZE < page.length ? String(start + PAGE_SIZE) : undefined;
-        return resultResponse(
-          id,
-          formatResult(era, {
-            tools: slice,
-            ...(nextCursor ? { nextCursor } : {}),
-            ...(era.kind === "modern" ? { ttlMs: TOOLS_CACHE_TTL_MS, cacheScope: "public" } : {}),
-          })
+      case "skills/get":
+      case "resources/read": {
+        const uri = objectParams?.uri;
+        if (typeof uri !== "string") return errorResponse(id, -32602, `${method} requires a URI`);
+        const skill = skills.find((entry) => entry.manifest.uri === uri);
+        if (!skill) return errorResponse(id, -32602, `Unknown URI: ${uri}`);
+        return catalogResult(
+          method === "skills/get" ? { skill: skill.manifest } : { contents: skill.contents }
         );
       }
+      case "skills/list":
+        return listResult(
+          "skills",
+          skills.map((entry) => entry.manifest)
+        );
+      case "resources/list":
+        return listResult(
+          "resources",
+          skills.map((entry) => entry.resource)
+        );
+      case "resources/templates/list":
+        return listResult("resourceTemplates", []);
+      case "resources/directory/read": {
+        const skill = skills.find((entry) => entry.directory === objectParams?.uri);
+        if (!skill) return errorResponse(id, -32602, "Unknown skill directory URI");
+        return listResult("resources", [skill.child]);
+      }
+      case "tools/list":
+        return listResult(
+          "tools",
+          TOOLS.filter((def) => enabled.has(def.name))
+        );
       case "tools/call": {
         if (!isObject(params)) {
           return errorResponse(id, -32602, "params must be an object");
@@ -1112,6 +1183,8 @@ export function printMcpHelp(): void {
       "stdout carries only protocol messages and diagnostics go to stderr.",
       "Supports MCP 2026-07-28 (server/discover and per-request _meta) as well as",
       "legacy initialize revisions 2025-11-25 through 2024-11-05 (including 2025-03-26 batches).",
+      "",
+      "Every profile serves the portless and oauth skills over MCP.",
       "",
       "Profiles:",
       ...Object.entries(PROFILES).map(

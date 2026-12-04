@@ -698,6 +698,10 @@ Starts a stdio MCP server using line-delimited JSON-RPC. It supports MCP `2026-0
 
 Tools accept shared `cwd`, `extraArgs`, and `timeoutMs` arguments, except `tools_profiles`. Bad arguments (unknown or wrong type) and calls to a tool that is not enabled return a tool result with `isError: true` that explains the fix, so the model can correct its call; unknown arguments list the tool's own arguments. The server does not run dev servers; use `portless run <cmd>` in a shell.
 
+Every profile serves the `portless` and `oauth` skills. Clients that support [Skills over MCP](https://modelcontextprotocol.io/extensions/skills/overview) can discover them with `skills/list`, fetch a manifest with `skills/get`, and read the instructions with `resources/read`. Each skill directory also supports `resources/directory/read`.
+
+The server advertises the extension in `server/discover` and in `initialize` for revision `2025-11-25`. Older clients can use `resources/list` and `resources/read` to read `skill://portless/SKILL.md` and `skill://oauth/SKILL.md` as Markdown.
+
 ```json
 { "mcpServers": { "portless": { "command": "portless", "args": ["mcp"] } } }
 ```

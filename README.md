@@ -73,6 +73,8 @@ Add the [MCP server](https://portless.sh/commands#mcp-server) to let a client li
 { "mcpServers": { "portless": { "command": "portless", "args": ["mcp"] } } }
 ```
 
+Clients that support [Skills over MCP](https://modelcontextprotocol.io/extensions/skills/overview) can load the bundled `portless` and `oauth` skills from the MCP server in every tool profile.
+
 ## Documentation
 
 - [Getting started](https://portless.sh) and [why use named URLs](https://portless.sh/why)
