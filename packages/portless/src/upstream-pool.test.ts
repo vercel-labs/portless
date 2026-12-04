@@ -511,7 +511,7 @@ describe("UpstreamPool", () => {
         finiteProxyRes.readableLength > 0
     );
     expect(finiteBackpressure).toBe(true);
-    await vi.advanceTimersByTimeAsync(30_001);
+    vi.advanceTimersByTime(30_001);
     await waitFor(() => finiteProxyClosed && finiteBackendClosed);
     expect(finiteProxyClosed).toBe(true);
     expect(finiteBackendClosed).toBe(true);
