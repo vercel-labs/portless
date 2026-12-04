@@ -101,6 +101,8 @@ export const SIGNAL_CODES: Record<string, number> = {
 const COMMAND_SHUTDOWN_GRACE_MS = 5000;
 const COMMAND_SHUTDOWN_FORCE_MS = 10_000;
 const COMMAND_SHUTDOWN_POLL_MS = 50;
+/** How long exit cleanup may run before the CLI exits anyway. */
+const COMMAND_CLEANUP_TIMEOUT_MS = 5000;
 
 /** How long (ms) to wait for a signaled process group to exit before reporting it as surviving. */
 const PROCESS_GROUP_EXIT_TIMEOUT_MS = 2000;
@@ -2072,7 +2074,7 @@ export function spawnCommand(
   options?: {
     env?: NodeJS.ProcessEnv;
     noStdin?: boolean;
-    onCleanup?: () => void;
+    onCleanup?: () => void | Promise<void>;
     /** Awaited after the command exits on its own, before cleanup runs. */
     onExit?: (childPid: number | undefined, code: number | null) => Promise<void>;
     /** Called with the child's PID, which is also its process group on Unix. */
@@ -2091,21 +2093,41 @@ export function spawnCommand(
   let forceTimer: NodeJS.Timeout | undefined;
   let shutdownPoll: NodeJS.Timeout | undefined;
 
-  const cleanup = () => {
+  const cleanup = async (): Promise<void> => {
     if (graceTimer) clearTimeout(graceTimer);
     if (forceTimer) clearTimeout(forceTimer);
     if (shutdownPoll) clearInterval(shutdownPoll);
-    process.removeListener("SIGINT", onSigInt);
-    process.removeListener("SIGTERM", onSigTerm);
-    process.removeListener("SIGHUP", onSigHup);
-    options?.onCleanup?.();
+    const onCleanup = options?.onCleanup;
+    if (!onCleanup) return;
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      // Bounded so a stuck cleanup hook cannot keep the CLI from exiting.
+      await Promise.race([
+        Promise.resolve().then(() => onCleanup()),
+        new Promise<void>((resolve) => {
+          timeout = setTimeout(resolve, COMMAND_CLEANUP_TIMEOUT_MS);
+        }),
+      ]);
+    } catch {
+      // Exit cleanup is best-effort.
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
   };
 
   const finish = (code: number) => {
     if (exiting) return;
     exiting = true;
-    cleanup();
-    process.exit(code);
+    // The signal listeners stay installed while cleanup runs, so a repeated
+    // SIGINT, SIGTERM, or SIGHUP during cleanup is absorbed by `handleSignal`
+    // instead of reaching Node's default disposition and killing the process
+    // midway through route removal.
+    void cleanup().then(() => {
+      process.removeListener("SIGINT", onSigInt);
+      process.removeListener("SIGTERM", onSigTerm);
+      process.removeListener("SIGHUP", onSigHup);
+      process.exit(code);
+    });
   };
 
   const finishShutdownIfComplete = () => {
@@ -2114,6 +2136,9 @@ export function spawnCommand(
   };
 
   const handleSignal = (signal: NodeJS.Signals) => {
+    // Exit cleanup is already running: wait for it to finish instead of
+    // signalling the tracked processes again or exiting early.
+    if (exiting) return;
     if (shutdownSignal) {
       if (child.pid) trackProcessTree(child.pid, trackedProcesses);
       signalTrackedProcesses(trackedProcesses, signal);
