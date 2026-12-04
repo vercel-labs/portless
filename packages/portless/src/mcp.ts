@@ -1520,11 +1520,12 @@ export function createServer(
             }
           };
 
-          if (
+          const legacyTaskRequest =
             era.kind === "legacy" &&
             legacyProtocolVersion === "2025-11-25" &&
-            params.task !== undefined
-          ) {
+            params.task !== undefined;
+          let legacyTaskTtl: number | undefined;
+          if (legacyTaskRequest) {
             if (!isObject(params.task)) {
               return errorResponse(id, -32602, "params.task must be an object");
             }
@@ -1542,164 +1543,49 @@ export function createServer(
                 `Task execution not supported for tool: ${toolName}`
               );
             }
-
-            validateToolInputs();
-
-            const taskAbort = new AbortController();
-            const { taskId, createPayload } = tasks.createTask({
-              era: "legacy",
-              ttlMs: rawTtl,
-              statusMessage: `Running ${toolName}`,
-              onCancel: () => taskAbort.abort(),
-            });
-
-            void executeTool(toolName, args, {
-              signal: taskAbort.signal,
-              onStatus: (statusMessage) => tasks.setStatusMessage(taskId, statusMessage),
-            })
-              .then((outcome) => {
-                if ("cancelled" in outcome) return;
-                const firstText =
-                  Array.isArray(outcome.result.content) &&
-                  isObject(outcome.result.content[0]) &&
-                  typeof outcome.result.content[0].text === "string"
-                    ? outcome.result.content[0].text
-                    : undefined;
-                tasks.completeTask(taskId, outcome.result, {
-                  isToolError: outcome.result.isError === true,
-                  statusMessage: firstText,
-                });
-              })
-              .catch((error: unknown) => {
-                if (error instanceof McpError) {
-                  tasks.failTask(taskId, { code: error.code, message: error.message });
-                } else {
-                  tasks.failTask(taskId, {
-                    code: -32603,
-                    message: `Failed to run portless: ${(error as Error).message}`,
-                  });
-                }
-              });
-
-            return resultResponse(id, createPayload);
+            legacyTaskTtl = rawTtl;
           }
 
-          if (
+          const modernTaskRequest =
             era.kind === "modern" &&
             clientSupportsModernTasks(era) &&
-            TASK_ELIGIBLE_TOOLS.has(toolName)
-          ) {
+            TASK_ELIGIBLE_TOOLS.has(toolName);
+
+          if (legacyTaskRequest || modernTaskRequest) {
             validateToolInputs();
-
-            const taskAbort = new AbortController();
-            const { taskId, createPayload } = tasks.createTask({
-              era: "modern",
+            const taskOutcome = await tasks.runToolTask({
+              era: era.kind,
+              ttlMs: legacyTaskTtl,
+              graceMs: taskGraceMs,
+              signal: requestController?.signal,
               statusMessage: `Running ${toolName}`,
-              onCancel: () => taskAbort.abort(),
-            });
-
-            type RunOutcome =
-              | { kind: "done"; result: Record<string, unknown> }
-              | { kind: "cancelled" }
-              | { kind: "error"; code: number; message: string };
-
-            const runPromise: Promise<RunOutcome> = executeTool(toolName, args, {
-              signal: taskAbort.signal,
-              onStatus: (statusMessage) => tasks.setStatusMessage(taskId, statusMessage),
-            }).then(
-              (outcome): RunOutcome => {
-                if ("cancelled" in outcome) return { kind: "cancelled" };
-                return { kind: "done", result: outcome.result };
+              formatModernResult: (result) => formatResult(era, result),
+              run: async (ctx) => {
+                try {
+                  const outcome = await executeTool(toolName, args, ctx);
+                  return "cancelled" in outcome ? {} : outcome.result;
+                } catch (error) {
+                  if (error instanceof McpError && error.code === -32602) {
+                    return toolErrorResult(error.message);
+                  }
+                  if (error instanceof McpError) {
+                    throw new TaskProtocolError(error.code, error.message);
+                  }
+                  throw error;
+                }
               },
-              (error: unknown): RunOutcome => {
-                if (error instanceof McpError && error.code === -32602) {
-                  return { kind: "done", result: toolErrorResult(error.message) };
-                }
-                if (error instanceof McpError) {
-                  return { kind: "error", code: error.code, message: error.message };
-                }
-                return {
-                  kind: "error",
-                  code: -32603,
-                  message: `Failed to run portless: ${(error as Error).message}`,
-                };
-              }
+            });
+            if (!taskOutcome) return null;
+            if (taskOutcome.kind === "task") {
+              return resultResponse(id, formatResult(era, taskOutcome.payload));
+            }
+            if (taskOutcome.kind === "result") return resultResponse(id, taskOutcome.result);
+            return errorResponse(
+              id,
+              taskOutcome.error.code,
+              taskOutcome.error.message,
+              taskOutcome.error.data
             );
-
-            const completeModernTask = (outcome: RunOutcome) => {
-              if (outcome.kind === "cancelled") return;
-              if (outcome.kind === "done") {
-                const firstText =
-                  Array.isArray(outcome.result.content) &&
-                  isObject(outcome.result.content[0]) &&
-                  typeof outcome.result.content[0].text === "string"
-                    ? outcome.result.content[0].text
-                    : undefined;
-                tasks.completeTask(taskId, outcome.result, {
-                  isToolError: outcome.result.isError === true,
-                  statusMessage: firstText,
-                });
-              } else {
-                tasks.failTask(taskId, { code: outcome.code, message: outcome.message });
-              }
-            };
-
-            let unexposed = true;
-            void runPromise.then((outcome) => {
-              if (!unexposed) completeModernTask(outcome);
-            });
-
-            const graceOutcome = await new Promise<
-              | { kind: "finished"; outcome: RunOutcome }
-              | { kind: "grace_expired" }
-              | { kind: "aborted" }
-            >((resolve) => {
-              if (requestController?.signal.aborted) {
-                resolve({ kind: "aborted" });
-                return;
-              }
-              if (taskGraceMs === 0) {
-                resolve({ kind: "grace_expired" });
-                return;
-              }
-              let settled = false;
-              const finish = (
-                value:
-                  | { kind: "finished"; outcome: RunOutcome }
-                  | { kind: "grace_expired" }
-                  | { kind: "aborted" }
-              ) => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timer);
-                requestController?.signal.removeEventListener("abort", onAbort);
-                resolve(value);
-              };
-              const onAbort = () => finish({ kind: "aborted" });
-              requestController?.signal.addEventListener("abort", onAbort, { once: true });
-              const timer = setTimeout(() => finish({ kind: "grace_expired" }), taskGraceMs);
-              void runPromise.then((outcome) => finish({ kind: "finished", outcome }));
-            });
-
-            if (graceOutcome.kind === "aborted") {
-              taskAbort.abort();
-              tasks.deleteUnexposedTask(taskId);
-              return null;
-            }
-
-            if (graceOutcome.kind === "finished") {
-              tasks.deleteUnexposedTask(taskId);
-              const { outcome } = graceOutcome;
-              if (outcome.kind === "cancelled") return null;
-              if (outcome.kind === "error") {
-                return errorResponse(id, outcome.code, outcome.message);
-              }
-              return resultResponse(id, formatResult(era, outcome.result));
-            }
-
-            unexposed = false;
-            void runPromise.then(completeModernTask);
-            return resultResponse(id, formatResult(era, createPayload));
           }
 
           const progressToken = readProgressToken(objectParams);

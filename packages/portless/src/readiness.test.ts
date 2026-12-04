@@ -9,42 +9,29 @@ import { waitForAppReadiness, type ReadinessPhase } from "./readiness.js";
 import { RouteStore } from "./routes.js";
 
 const servers: net.Server[] = [];
+const savedEnv = { ...process.env };
 let stateDir: string;
-let previousEnv: {
-  state: string | undefined;
-  port: string | undefined;
-  tld: string | undefined;
-};
 
 beforeEach(() => {
   stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-readiness-"));
-  previousEnv = {
-    state: process.env.PORTLESS_STATE_DIR,
-    port: process.env.PORTLESS_PORT,
-    tld: process.env.PORTLESS_TLD,
-  };
   process.env.PORTLESS_STATE_DIR = stateDir;
   delete process.env.PORTLESS_PORT;
   delete process.env.PORTLESS_TLD;
 });
 
 afterEach(async () => {
-  await Promise.all(servers.splice(0).map((server) => close(server)));
-  if (previousEnv.state === undefined) delete process.env.PORTLESS_STATE_DIR;
-  else process.env.PORTLESS_STATE_DIR = previousEnv.state;
-  if (previousEnv.port === undefined) delete process.env.PORTLESS_PORT;
-  else process.env.PORTLESS_PORT = previousEnv.port;
-  if (previousEnv.tld === undefined) delete process.env.PORTLESS_TLD;
-  else process.env.PORTLESS_TLD = previousEnv.tld;
+  await Promise.all(servers.splice(0).map(close));
+  for (const key of ["PORTLESS_STATE_DIR", "PORTLESS_PORT", "PORTLESS_TLD"]) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
   fs.rmSync(stateDir, { recursive: true, force: true });
 });
 
 async function close(server: net.Server): Promise<void> {
   if (!server.listening) return;
-  await new Promise<void>((resolve) => {
-    server.close(() => resolve());
-    (server as http.Server).closeAllConnections?.();
-  });
+  (server as http.Server).closeAllConnections?.();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
 async function listen(server: net.Server, port = 0): Promise<number> {
@@ -88,28 +75,24 @@ describe("waitForAppReadiness", () => {
       port,
     });
     await waitForValue(phases, "waiting_for_listener");
+    await listen(net.createServer(), port);
 
-    const backend = net.createServer();
-    await listen(backend, port);
     const result = await waiting;
-
     expect(result).toMatchObject({ phase: "listening", ready: true, timedOut: false, port });
     expect(phases).toEqual(["waiting_for_route", "waiting_for_listener", "listening"]);
   });
 
   it("waits for /health through the proxy from 503 to 200", async () => {
     let status = 503;
-    const backend = http.createServer((_req, res) => {
-      res.writeHead(status, { "content-type": "text/plain" });
-      res.end(String(status));
-    });
-    const backendPort = await listen(backend);
-    const proxy = createProxyServer({
-      getRoutes: () => [{ hostname: "app.localhost", port: backendPort }],
-      proxyPort: 1355,
-      onError: () => {},
-    }) as http.Server;
-    const proxyPort = await listen(proxy);
+    const backendPort = await listen(
+      http.createServer((_request, response) => {
+        response.writeHead(status, { "content-type": "text/plain" });
+        response.end(String(status));
+      })
+    );
+    const proxyPort = await freePort();
+    const getRoutes = () => [{ hostname: "app.localhost", port: backendPort }];
+    await listen(createProxyServer({ getRoutes, proxyPort }) as http.Server, proxyPort);
     process.env.PORTLESS_PORT = String(proxyPort);
     await new RouteStore(stateDir).register({
       hostnames: ["app.localhost"],
@@ -131,19 +114,45 @@ describe("waitForAppReadiness", () => {
     await waitForValue(phases, "waiting_for_http:503");
     status = 200;
     const result = await waiting;
+    expect(result).toMatchObject({ phase: "ready", ready: true, httpStatus: 200, timedOut: false });
+  });
 
-    expect(result).toMatchObject({
-      phase: "ready",
-      ready: true,
-      httpStatus: 200,
-      timedOut: false,
+  it("cuts off a streaming JSON error at timeoutMs", async () => {
+    const backendPort = await listen(net.createServer());
+    const proxy = http.createServer((request, response) => {
+      response.writeHead(503, { "content-type": "application/json", "x-portless": "1" });
+      if (request.method === "HEAD") {
+        response.end();
+        return;
+      }
+      response.write('{"error":"not_ready","message":"');
+      const timer = setInterval(() => response.write("x".repeat(256)), 5);
+      response.on("close", () => clearInterval(timer));
     });
-    expect(phases).toContain("waiting_for_http:503");
+    const proxyPort = await listen(proxy);
+    process.env.PORTLESS_PORT = String(proxyPort);
+    await new RouteStore(stateDir).register({
+      hostnames: ["app.localhost"],
+      pid: process.pid,
+      port: backendPort,
+    });
+
+    const startedAt = Date.now();
+    const result = await waitForAppReadiness({
+      name: "app",
+      noWorktree: true,
+      path: "/health",
+      expectedStatus: 200,
+      timeoutMs: 300,
+      pollIntervalMs: 25,
+    });
+
+    expect(result).toMatchObject({ ready: false, timedOut: true, phase: "waiting_for_http" });
+    expect(Date.now() - startedAt).toBeLessThan(1_500);
   });
 
   it("aborts without stopping the app server", async () => {
-    const backend = http.createServer((_req, res) => res.end("ok"));
-    const port = await listen(backend);
+    const port = await listen(http.createServer((_request, response) => response.end("ok")));
     const controller = new AbortController();
     const phases: ReadinessPhase[] = [];
     const waiting = waitForAppReadiness({
@@ -161,10 +170,10 @@ describe("waitForAppReadiness", () => {
 
     const body = await new Promise<string>((resolve, reject) => {
       http
-        .get({ host: "127.0.0.1", port }, (res) => {
+        .get({ host: "127.0.0.1", port }, (response) => {
           let text = "";
-          res.on("data", (chunk) => (text += chunk));
-          res.on("end", () => resolve(text));
+          response.on("data", (chunk) => (text += chunk));
+          response.on("end", () => resolve(text));
         })
         .on("error", reject);
     });

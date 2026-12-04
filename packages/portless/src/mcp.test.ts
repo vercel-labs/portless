@@ -661,7 +661,10 @@ describe("MCP tasks", () => {
       expect(working!.result.status).toBe("working");
 
       const done = await waitForTask(server, taskId, { _meta: tasksMeta });
-      expect(done.result).toMatchObject({ status: "completed", result: { isError: true } });
+      expect(done.result).toMatchObject({
+        status: "completed",
+        result: { resultType: "complete", isError: true },
+      });
       expect(done.result.result?.content?.[0].text).toContain("waiting_for_route");
     });
   });

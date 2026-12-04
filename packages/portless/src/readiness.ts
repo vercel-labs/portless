@@ -1,6 +1,6 @@
 /**
- * Explicit app readiness state machine reusing Portless's route store,
- * proxy discovery, loopback port probing, and hostname resolution.
+ * Explicit app readiness state machine over Portless's route store, proxy
+ * discovery, loopback port probes, and hostname resolution.
  */
 
 import * as fs from "node:fs";
@@ -38,7 +38,6 @@ export interface AppTarget {
 /** Point-in-time observation from the readiness state machine. */
 export interface ReadinessSnapshot {
   phase: ReadinessPhase;
-  ready: boolean;
   name: string;
   hostname: string;
   url: string;
@@ -49,6 +48,7 @@ export interface ReadinessSnapshot {
   pid?: number;
   routeState?: RouteState;
   httpStatus?: number;
+  ready: boolean;
   detail: string;
 }
 
@@ -73,11 +73,11 @@ export interface ReadinessOptions {
 
 /** Default maximum time to wait for an app to become ready (ms). */
 export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
-const DEFAULT_POLL_INTERVAL_MS = 250;
-const HTTP_PROBE_TIMEOUT_MS = 2_000;
-const MAX_ERROR_BODY_BYTES = 2048;
+const DEFAULT_POLL_INTERVAL_MS = 250,
+  HTTP_PROBE_TIMEOUT_MS = 2_000,
+  MAX_ERROR_BODY_BYTES = 2048;
 
-function requestedTldsFromEnv(): string[] | undefined {
+function requestedTlds(): string[] | undefined {
   const raw = process.env.PORTLESS_TLD?.trim();
   if (!raw) return undefined;
   try {
@@ -87,8 +87,19 @@ function requestedTldsFromEnv(): string[] | undefined {
   }
 }
 
-function isValidTcpPort(port: number): boolean {
-  return Number.isInteger(port) && port >= 1 && port <= 65535;
+function abortError(): Error {
+  const error = new Error("Readiness wait cancelled");
+  error.name = "AbortError";
+  return error;
+}
+
+function pendingSnapshot(target: AppTarget): ReadinessSnapshot {
+  return {
+    ...target,
+    phase: "waiting_for_route",
+    ready: false,
+    detail: `Waiting for ${target.hostname}.`,
+  };
 }
 
 /** Resolve an app name to its active Portless hostname, URL, and proxy settings. */
@@ -98,21 +109,16 @@ export async function resolveAppTarget(options: {
   noWorktree?: boolean;
 }): Promise<AppTarget> {
   const cwd = options.cwd ?? process.cwd();
-  const skipWorktree = options.noWorktree === true;
-  const appConfig = skipWorktree ? null : loadEffectiveAppConfig(cwd);
+  const appConfig = options.noWorktree ? null : loadEffectiveAppConfig(cwd);
   const worktree = resolveWorktreeNaming({
     cwd,
     config: appConfig?.worktree,
-    override: skipWorktree ? null : undefined,
+    override: options.noWorktree ? null : undefined,
   });
   const state = await discoverState();
-  const appTlds = selectAppTlds(state.tlds, requestedTldsFromEnv());
-  const normalizedTlds = normalizeTlds(appTlds);
-  const composed = composeHostname(
-    stripTld(options.name, [...normalizedTlds, DEFAULT_TLD]),
-    worktree
-  );
-  const hostname = parseHostnames(composed, normalizedTlds)[0]!;
+  const tlds = normalizeTlds(selectAppTlds(state.tlds, requestedTlds()));
+  const base = composeHostname(stripTld(options.name, [...tlds, DEFAULT_TLD]), worktree);
+  const hostname = parseHostnames(base, tlds)[0]!;
   return {
     name: options.name,
     hostname,
@@ -130,10 +136,26 @@ interface HttpProbeOutcome {
   errorMessage?: string;
 }
 
+function parseProxyError(chunks: Buffer[]): string | undefined {
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+      error?: unknown;
+      message?: unknown;
+    };
+    if (typeof parsed.error !== "string") return undefined;
+    return typeof parsed.message === "string" && parsed.message.length > 0
+      ? `${parsed.error}: ${parsed.message}`
+      : parsed.error;
+  } catch {
+    return undefined;
+  }
+}
+
 function probeHttpThroughProxy(
   target: AppTarget,
   probePath: string,
-  signal?: AbortSignal
+  signal: AbortSignal | undefined,
+  timeoutMs: number
 ): Promise<HttpProbeOutcome> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
@@ -144,18 +166,24 @@ function probeHttpThroughProxy(
     const finish = (outcome: HttpProbeOutcome) => {
       if (settled) return;
       settled = true;
+      clearTimeout(deadlineTimer);
       signal?.removeEventListener("abort", onAbort);
       resolve(outcome);
     };
-
-    const requestFn = target.tls ? https.request : http.request;
-    const req = requestFn(
+    const onAbort = () => {
+      req.destroy();
+      finish({ kind: "network_error", errorMessage: "aborted" });
+    };
+    const deadlineTimer = setTimeout(() => {
+      req.destroy();
+      finish({ kind: "network_error", errorMessage: `probe timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    const req = (target.tls ? https.request : http.request)(
       {
         hostname: "127.0.0.1",
         port: target.proxyPort,
         path: probePath,
         method: "GET",
-        timeout: HTTP_PROBE_TIMEOUT_MS,
         headers: {
           Host: target.hostname,
           Accept: "application/json, text/plain, */*",
@@ -170,198 +198,126 @@ function probeHttpThroughProxy(
           return;
         }
         const status = res.statusCode ?? 0;
-        const contentType = String(res.headers["content-type"] ?? "").toLowerCase();
-        if (status >= 400 && contentType.includes("application/json")) {
-          const chunks: Buffer[] = [];
-          let total = 0;
-          res.on("data", (chunk: Buffer) => {
-            if (total < MAX_ERROR_BODY_BYTES) {
-              chunks.push(chunk.subarray(0, MAX_ERROR_BODY_BYTES - total));
-              total += chunk.length;
-            }
-          });
-          res.on("end", () => {
-            let proxyError: string | undefined;
-            try {
-              const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-                error?: unknown;
-                message?: unknown;
-              };
-              if (typeof parsed.error === "string") {
-                proxyError =
-                  typeof parsed.message === "string" && parsed.message.length > 0
-                    ? `${parsed.error}: ${parsed.message}`
-                    : parsed.error;
-              }
-            } catch {
-              proxyError = undefined;
-            }
-            finish({ kind: "response", status, proxyError });
-          });
-          res.on("error", (err) => finish({ kind: "network_error", errorMessage: err.message }));
+        const json = String(res.headers["content-type"] ?? "")
+          .toLowerCase()
+          .includes("application/json");
+        if (status < 400 || !json) {
+          res.resume();
+          finish({ kind: "response", status });
           return;
         }
-        res.resume();
-        finish({ kind: "response", status });
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const finishBody = () =>
+          finish({ kind: "response", status, proxyError: parseProxyError(chunks) });
+        res.on("data", (chunk: Buffer) => {
+          const room = MAX_ERROR_BODY_BYTES - total;
+          if (room <= 0) return;
+          chunks.push(chunk.subarray(0, room));
+          total += Math.min(chunk.length, room);
+          if (total >= MAX_ERROR_BODY_BYTES) {
+            res.destroy();
+            finishBody();
+          }
+        });
+        res.on("end", finishBody);
+        res.on("error", (error) => finish({ kind: "network_error", errorMessage: error.message }));
       }
     );
-
-    const onAbort = () => {
-      req.destroy();
-      finish({ kind: "network_error", errorMessage: "aborted" });
-    };
     signal?.addEventListener("abort", onAbort, { once: true });
-
-    req.on("timeout", () => {
-      req.destroy();
-      finish({
-        kind: "network_error",
-        errorMessage: `probe timed out after ${HTTP_PROBE_TIMEOUT_MS}ms`,
-      });
-    });
-    req.on("error", (err) => {
-      finish({ kind: "network_error", errorMessage: err.message });
-    });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    req.on("error", (error) => finish({ kind: "network_error", errorMessage: error.message }));
     req.end();
   });
-}
-
-function statusMatches(status: number, expectedStatus?: number): boolean {
-  if (expectedStatus !== undefined) return status === expectedStatus;
-  return status >= 200 && status < 400;
 }
 
 /** Evaluate a single readiness snapshot using the explicit readiness state machine. */
 export async function probeAppReadiness(
   target: AppTarget,
-  options: { path?: string; expectedStatus?: number; signal?: AbortSignal } = {}
+  options: { path?: string; expectedStatus?: number; signal?: AbortSignal; timeoutMs?: number } = {}
 ): Promise<ReadinessSnapshot> {
-  const base = {
-    name: target.name,
-    hostname: target.hostname,
-    url: target.url,
-    stateDir: target.stateDir,
-    proxyPort: target.proxyPort,
-    tls: target.tls,
-  };
-
+  const base = pendingSnapshot(target);
   const opened = openTrustedStateDir(target.stateDir);
-  if (opened.status === "missing") {
-    return {
-      ...base,
-      phase: "waiting_for_route",
-      ready: false,
-      detail: `No active route for ${target.hostname}.`,
-    };
-  }
+  if (opened.status === "missing")
+    return { ...base, detail: `No active route for ${target.hostname}.` };
   if (opened.status !== "ok") {
     throw new Error(`Cannot use state directory ${target.stateDir}: ${opened.error}`);
   }
   opened.handle.close();
 
   const route = new RouteStore(target.stateDir).findActiveRoute(target.hostname);
-  if (!route) {
-    return {
-      ...base,
-      phase: "waiting_for_route",
-      ready: false,
-      detail: `No active route for ${target.hostname}.`,
-    };
+  if (!route) return { ...base, detail: `No active route for ${target.hostname}.` };
+  const info = { ...base, port: route.port, pid: route.pid, routeState: classifyRoute(route) };
+  const state = (phase: ReadinessPhase, detail: string, extra: Partial<ReadinessSnapshot> = {}) =>
+    ({ ...info, phase, detail, ...extra }) as ReadinessSnapshot;
+
+  const validPort = Number.isInteger(route.port) && route.port >= 1 && route.port <= 65535;
+  if (!validPort || !(await isPortListening(route.port))) {
+    const detail = `Route ${target.hostname} is registered on port ${route.port}, waiting for a listener.`;
+    return state("waiting_for_listener", detail);
   }
-
-  const routeState = classifyRoute(route);
-  const routeInfo = {
-    ...base,
-    port: route.port,
-    pid: route.pid,
-    routeState,
-  };
-
-  if (!isValidTcpPort(route.port) || !(await isPortListening(route.port))) {
-    return {
-      ...routeInfo,
-      phase: "waiting_for_listener",
-      ready: false,
-      detail: `Route ${target.hostname} is registered on port ${route.port}, waiting for a listener.`,
-    };
-  }
-
   if (options.path === undefined) {
-    return {
-      ...routeInfo,
-      phase: "listening",
+    return state("listening", `${target.hostname} is listening on port ${route.port}.`, {
       ready: true,
-      detail: `${target.hostname} is listening on port ${route.port}.`,
-    };
+    });
   }
 
-  const probe = await probeHttpThroughProxy(target, options.path, options.signal);
+  const probe = await probeHttpThroughProxy(
+    target,
+    options.path,
+    options.signal,
+    options.timeoutMs ?? HTTP_PROBE_TIMEOUT_MS
+  );
   if (probe.kind === "not_proxy") {
-    return {
-      ...routeInfo,
-      phase: "waiting_for_proxy",
-      ready: false,
-      detail: `Portless proxy is not responding on port ${target.proxyPort}.`,
-    };
+    return state(
+      "waiting_for_proxy",
+      `Portless proxy is not responding on port ${target.proxyPort}.`
+    );
   }
   if (probe.kind === "network_error") {
-    const proxyUp = await isProxyRunning(target.proxyPort, target.tls);
-    if (!proxyUp) {
-      return {
-        ...routeInfo,
-        phase: "waiting_for_proxy",
-        ready: false,
-        detail: `Portless proxy is not running on port ${target.proxyPort}.`,
-      };
+    const cutShort =
+      probe.errorMessage === "aborted" || probe.errorMessage?.startsWith("probe timed out");
+    if (!cutShort && !(await isProxyRunning(target.proxyPort, target.tls))) {
+      return state(
+        "waiting_for_proxy",
+        `Portless proxy is not running on port ${target.proxyPort}.`
+      );
     }
-    return {
-      ...routeInfo,
-      phase: "waiting_for_http",
-      ready: false,
-      detail: `GET ${options.path} failed: ${probe.errorMessage ?? "connection error"}.`,
-    };
+    return state(
+      "waiting_for_http",
+      `GET ${options.path} failed: ${probe.errorMessage ?? "connection error"}.`
+    );
   }
 
   const status = probe.status ?? 0;
-  if (statusMatches(status, options.expectedStatus)) {
-    return {
-      ...routeInfo,
-      phase: "ready",
-      ready: true,
-      httpStatus: status,
-      detail: `${target.hostname}${options.path} responded with HTTP ${status}.`,
-    };
+  const matched =
+    options.expectedStatus !== undefined
+      ? status === options.expectedStatus
+      : status >= 200 && status < 400;
+  if (matched) {
+    const detail = `${target.hostname}${options.path} responded with HTTP ${status}.`;
+    return state("ready", detail, { ready: true, httpStatus: status });
   }
-
-  const expectedLabel =
+  const expected =
     options.expectedStatus !== undefined ? String(options.expectedStatus) : "2xx/3xx";
   const reason = probe.proxyError ? ` (${probe.proxyError})` : "";
-  return {
-    ...routeInfo,
-    phase: "waiting_for_http",
-    ready: false,
-    httpStatus: status,
-    detail: `GET ${options.path} returned HTTP ${status}${reason}, expected ${expectedLabel}.`,
-  };
-}
-
-function snapshotKey(snapshot: ReadinessSnapshot): string {
-  return [
-    snapshot.phase,
-    snapshot.hostname,
-    snapshot.port ?? "",
-    snapshot.httpStatus ?? "",
-    snapshot.detail,
-  ].join("|");
+  return state(
+    "waiting_for_http",
+    `GET ${options.path} returned HTTP ${status}${reason}, expected ${expected}.`,
+    { httpStatus: status }
+  );
 }
 
 function sleepUntilWake(
   ms: number,
-  signal: AbortSignal | undefined,
+  signal: AbortSignal,
   registerWake: (wake: () => void) => () => void
 ): Promise<void> {
   return new Promise((resolve) => {
-    if (signal?.aborted || ms <= 0) {
+    if (signal.aborted || ms <= 0) {
       resolve();
       return;
     }
@@ -371,18 +327,18 @@ function sleepUntilWake(
       done = true;
       clearTimeout(timer);
       unregister();
-      signal?.removeEventListener("abort", finish);
+      signal.removeEventListener("abort", finish);
       resolve();
     };
     const unregister = registerWake(finish);
     const timer = setTimeout(finish, ms);
-    signal?.addEventListener("abort", finish, { once: true });
+    signal.addEventListener("abort", finish, { once: true });
   });
 }
 
 /**
  * Wait until a Portless app reaches `listening` (or `ready` when `path` is set),
- * timeout elapses, or `signal` aborts. Never alters or stops the app.
+ * the timeout elapses, or `signal` aborts. Never alters or stops the app.
  */
 export async function waitForAppReadiness(options: ReadinessOptions): Promise<ReadinessWaitResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
@@ -390,22 +346,27 @@ export async function waitForAppReadiness(options: ReadinessOptions): Promise<Re
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
 
+  const waitAbort = new AbortController();
+  let deadlineHit = false;
+  const deadlineTimer = setTimeout(() => {
+    deadlineHit = true;
+    waitAbort.abort();
+  }, timeoutMs);
+  const onAbort = () => waitAbort.abort();
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
   let watchedDir: string | null = null;
   let stopWatch: (() => void) | null = null;
   const waiters = new Set<() => void>();
-
   const wakeAll = () => {
     for (const wake of waiters) wake();
   };
-
   const closeWatcher = () => {
-    if (stopWatch) {
-      stopWatch();
-      stopWatch = null;
-      watchedDir = null;
-    }
+    if (!stopWatch) return;
+    stopWatch();
+    stopWatch = null;
+    watchedDir = null;
   };
-
   const syncWatcher = (stateDir: string) => {
     if (watchedDir === stateDir && stopWatch) return;
     closeWatcher();
@@ -422,64 +383,58 @@ export async function waitForAppReadiness(options: ReadinessOptions): Promise<Re
     }
   };
 
+  let lastSnapshot: ReadinessSnapshot | null = null;
   let lastKey: string | null = null;
+  const timeoutResult = (): ReadinessWaitResult => ({
+    ...lastSnapshot!,
+    ready: false,
+    elapsedMs: Date.now() - startedAt,
+    timedOut: true,
+  });
 
   try {
     for (;;) {
-      if (options.signal?.aborted) {
-        const err = new Error("Readiness wait cancelled");
-        err.name = "AbortError";
-        throw err;
-      }
-
+      if (options.signal?.aborted) throw abortError();
       const target = await resolveAppTarget({
         name: options.name,
         cwd: options.cwd,
         noWorktree: options.noWorktree,
       });
+      lastSnapshot ??= pendingSnapshot(target);
       syncWatcher(target.stateDir);
+
+      if (options.signal?.aborted) throw abortError();
+      if (deadlineHit || Date.now() > deadline) return timeoutResult();
 
       const snapshot = await probeAppReadiness(target, {
         path: options.path,
         expectedStatus: options.expectedStatus,
-        signal: options.signal,
+        signal: waitAbort.signal,
+        timeoutMs: Math.min(HTTP_PROBE_TIMEOUT_MS, Math.max(1, deadline - Date.now())),
       });
+      lastSnapshot = snapshot;
 
-      if (options.signal?.aborted) {
-        const err = new Error("Readiness wait cancelled");
-        err.name = "AbortError";
-        throw err;
-      }
+      if (options.signal?.aborted) throw abortError();
+      if (deadlineHit || Date.now() > deadline) return timeoutResult();
 
-      const key = snapshotKey(snapshot);
+      const key = JSON.stringify(snapshot);
       if (key !== lastKey) {
         lastKey = key;
         options.onStateChange?.(snapshot);
       }
-
-      if (snapshot.ready) {
-        return {
-          ...snapshot,
-          elapsedMs: Date.now() - startedAt,
-          timedOut: false,
-        };
-      }
+      if (snapshot.ready)
+        return { ...snapshot, elapsedMs: Date.now() - startedAt, timedOut: false };
 
       const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        return {
-          ...snapshot,
-          elapsedMs: Date.now() - startedAt,
-          timedOut: true,
-        };
-      }
-
-      await sleepUntilWake(Math.min(pollIntervalMs, remaining), options.signal, (wake) => {
+      if (remaining <= 0) return timeoutResult();
+      await sleepUntilWake(Math.min(pollIntervalMs, remaining), waitAbort.signal, (wake) => {
         waiters.add(wake);
         return () => waiters.delete(wake);
       });
     }
   } finally {
+    clearTimeout(deadlineTimer);
+    options.signal?.removeEventListener("abort", onAbort);
     closeWatcher();
     waiters.clear();
   }
