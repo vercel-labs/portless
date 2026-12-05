@@ -2,6 +2,28 @@
 title: "Changelog"
 ---
 
+## 0.19.1
+
+### New Features
+
+- **Localtunnel sharing**: `--localtunnel` shares a local app through Localtunnel. Localtunnel and NetBird now forward HTTP and WebSocket requests with the app's local hostname. Library callers using `RouteMapping` or `RouteMetadataPatch` must switch from per-provider URL and PID fields to the `tunnels` map. Portless still reads existing route files. (#660)
+- **Worktrees and app ports**: set `worktree.prefix` to `directory` to keep the same hostname when switching branches. `appPortStrategy` and `appPortRange` let you choose how Portless assigns ports. `portless get <name> --running` exits `1` if no route matches and `3` if it cannot read the route state. (#658)
+- **Proxy status and listeners**: `portless proxy status --json` reports whether the proxy is running and whether another process owns its port. Use `--bind-all` to listen beyond loopback without LAN mode, `--redirect-port` to move the HTTP redirect listener, or `--no-http-redirect` to turn it off. LAN mode now serves custom TLDs alongside `.local`. (#659)
+- **MCP skills**: clients can discover and read the bundled `portless` and `oauth` skills. Clients without skill discovery can read them as Markdown resources. (#665)
+- **MCP readiness and tasks**: `wait_ready` waits for a named app to listen or for an HTTP path to return the expected status. Clients can run it, `proxy_start`, `doctor`, and `prune` as background tasks without blocking other requests. (#666)
+- **MCP confirmations**: clients that support forms ask before destructive actions by default. Use `--elicit` to include network actions and `--require-elicitation` to refuse gated calls when a client cannot ask for confirmation. (#667)
+- **MCP events**: clients using protocol `2026-07-28` can poll or subscribe to `route_changed` and `app_readiness_changed` events instead of repeatedly listing routes or probing an app. (#668)
+
+### Bug Fixes
+
+- **Shutdown cleanup**: pressing Ctrl+C again during shutdown no longer interrupts route cleanup and leaves a stale route or lock behind. (#670)
+- **State directory safety**: Portless keeps a verified directory handle open while reading, writing, or removing state so that replacing a directory during an operation cannot redirect it on Linux. (#654)
+- **Device certificate verification**: `portless trust --device` explains how to check the certificate fingerprint against the terminal before trusting it and how to check that an iOS profile contains only the expected certificate. (#655)
+
+### Documentation
+
+- **Quick start**: the README shows how to give an existing dev script a named URL and links to the full command and configuration references. (#664)
+
 ## 0.19.0
 
 ### New Features

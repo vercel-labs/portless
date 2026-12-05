@@ -155,8 +155,8 @@
       "title": "Changelog | portless",
       "markdownTitle": "Changelog",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "a5a02c0c06d5d481dbad603e31e5333b04f1d2dec950bcc758d537c89a821c55",
-      "markdownBodySha256": "a5a02c0c06d5d481dbad603e31e5333b04f1d2dec950bcc758d537c89a821c55",
+      "mdxSha256": "5946eb026ba06d1cd2f22f62732424871f84e8ace0c4ab36ecb17e8b4cbae4af",
+      "markdownBodySha256": "5946eb026ba06d1cd2f22f62732424871f84e8ace0c4ab36ecb17e8b4cbae4af",
       "ssr": [
         "Agent-readable documentation",
         "Framework flags through package scripts",
