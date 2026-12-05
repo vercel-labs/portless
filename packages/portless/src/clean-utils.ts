@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { hasRemainingCATrust } from "./certs.js";
 import { LEGACY_SYSTEM_STATE_DIR, USER_STATE_DIR } from "./cli-utils.js";
 import { openTrustedStateDir, type TrustedStateDir } from "./state-dir.js";
 import { explainUnsafeStateDir, isCleanableStateDir } from "./utils.js";
@@ -113,10 +114,16 @@ function inspectTrackedCATrust(handle: TrustedStateDir): TrackedCATrustInspectio
   return { needed };
 }
 
-/** Attempt CA trust removal wherever cleanup finds a CA certificate or tracked CA trust. */
+/**
+ * Attempt CA trust removal wherever cleanup finds a CA certificate, tracked CA
+ * trust, or OS trust that can outlive a deleted ca.pem. Linux distro sources
+ * and compiled bundles keep trusting the CA without any marker file, so a
+ * missing ca.pem still dispatches removal when trust may remain.
+ */
 export function attemptCATrustRemovalForCleanup(
   stateDirs: string[],
-  untrust: (stateDir: string) => CATrustRemovalResult
+  untrust: (stateDir: string) => CATrustRemovalResult,
+  trustMayRemain: (stateDir: string) => boolean = hasRemainingCATrust
 ): Map<string, CATrustRemovalResult> {
   const results = new Map<string, CATrustRemovalResult>();
   for (const stateDir of stateDirs) {
@@ -130,6 +137,7 @@ export function attemptCATrustRemovalForCleanup(
       continue;
     }
     let needsRemoval = false;
+    let caPresent = false;
     let inspectError: string | undefined;
     try {
       const caPath = opened.handle.entryPath("ca.pem");
@@ -137,7 +145,8 @@ export function attemptCATrustRemovalForCleanup(
         inspectError = "refusing symlinked ca.pem";
       } else {
         const tracked = inspectTrackedCATrust(opened.handle);
-        needsRemoval = opened.handle.readFile("ca.pem") !== null || tracked.needed;
+        caPresent = opened.handle.readFile("ca.pem") !== null;
+        needsRemoval = caPresent || tracked.needed;
         inspectError = tracked.error;
       }
     } catch (error) {
@@ -158,6 +167,7 @@ export function attemptCATrustRemovalForCleanup(
       });
       continue;
     }
+    if (!caPresent && !needsRemoval) needsRemoval = trustMayRemain(stateDir);
     if (needsRemoval) results.set(stateDir, untrust(stateDir));
   }
   return results;

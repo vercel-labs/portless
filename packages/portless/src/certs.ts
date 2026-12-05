@@ -103,6 +103,21 @@ function fileExists(filePath: string): boolean {
   }
 }
 
+/**
+ * Whether a Linux trust path exists. Only ENOENT and ENOTDIR mean absent, so an
+ * unreadable distro source or bundle is still inspected and fails closed rather
+ * than looking like it was already removed.
+ */
+function pathExists(filePath: string): boolean {
+  try {
+    fs.statSync(filePath);
+    return true;
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
 function waitForExistingCALock(stateDir: string): void {
   const opened = openTrustedStateDir(stateDir);
   if (opened.status !== "ok") return;
@@ -1051,14 +1066,14 @@ export interface LinuxCATrustConfig {
 
 export interface LinuxCATrustOptions {
   activeConfig?: LinuxCATrustConfig;
+  configs?: LinuxCATrustConfig[];
   runUpdate?: (command: string) => void;
   envPath?: string;
   osRelease?: string;
 }
 
-export interface LinuxCATrustRemovalOptions extends LinuxCATrustOptions {
-  configs?: LinuxCATrustConfig[];
-}
+/** Options for removing Linux CA trust, including every distro layout to inspect. */
+export type LinuxCATrustRemovalOptions = LinuxCATrustOptions;
 
 const LINUX_CA_TRUST_CONFIGS: Record<string, LinuxCATrustConfig> = {
   debian: {
@@ -1170,19 +1185,26 @@ function getLinuxCATrustConfig(osRelease?: string): LinuxCATrustConfig {
   return (distro ? LINUX_CA_TRUST_CONFIGS[distro] : undefined) ?? LINUX_CA_TRUST_CONFIGS.debian;
 }
 
+/** Every distinct compiled bundle path for the distro that exists on disk. */
+function linuxTrustBundlePaths(config: LinuxCATrustConfig): string[] {
+  return [...new Set(config.bundlePaths ?? LINUX_FALLBACK_BUNDLE_PATHS)].filter(pathExists);
+}
+
 /**
- * Verify the CA against the distro's compiled trust bundle with openssl.
- * A copied anchor alone does not prove the bundle was refreshed.
+ * Verify the CA against the distro's compiled trust bundles with openssl.
+ * A copied anchor alone does not prove a bundle was refreshed, and any bundle
+ * that still trusts the CA keeps it trusted system-wide, so every bundle is
+ * inspected instead of the first one found.
  */
 function verifyLinuxTrustBundle(caCertPem: string, config: LinuxCATrustConfig): boolean {
-  const bundlePath = (config.bundlePaths ?? LINUX_FALLBACK_BUNDLE_PATHS).find(fileExists);
-  if (!bundlePath) return false;
-  try {
-    openssl(["verify", "-no-CApath", "-CAfile", bundlePath], { input: caCertPem });
-    return true;
-  } catch {
-    return false;
-  }
+  return linuxTrustBundlePaths(config).some((bundlePath) => {
+    try {
+      openssl(["verify", "-no-CApath", "-CAfile", bundlePath], { input: caCertPem });
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** Check whether the Linux system trust bundle trusts the CA. */
@@ -1206,17 +1228,219 @@ function isPortlessLocalCAPem(pem: string): boolean {
   }
 }
 
-function linuxTrustSourceMatches(config: LinuxCATrustConfig, caCertPem: string | null): boolean {
-  const dest = path.join(config.certDir, "portless-ca.crt");
+const PEM_CERTIFICATE_PATTERN =
+  /-----BEGIN CERTIFICATE-----(?:(?!-----BEGIN CERTIFICATE-----)[\s\S])*?-----END CERTIFICATE-----/g;
+
+/** Decides whether a certificate in a Linux trust store belongs to a state directory. */
+type LinuxTrustOwner = (pem: string) => boolean;
+
+/** Ownership of the CA in Linux trust stores, or why it cannot be established. */
+type LinuxTrustOwnership = { ok: true; owns: LinuxTrustOwner } | { ok: false; error: string };
+
+type LinuxCAKeyInspection =
+  | { state: "missing" }
+  | { state: "valid"; spki: Buffer }
+  | { state: "invalid"; error: string };
+
+function publicKeySpkiBytes(publicKey: crypto.KeyObject): Buffer | null {
   try {
-    if (!fileExists(dest)) return false;
-    const installed = fs.readFileSync(dest, "utf-8").trim();
-    return (
-      isPortlessLocalCAPem(installed) || (caCertPem !== null && installed === caCertPem.trim())
-    );
+    const der = publicKey.export({ type: "spki", format: "der" });
+    return Buffer.isBuffer(der) ? der : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function certificateSpkiBytes(pem: string): Buffer | null {
+  try {
+    return publicKeySpkiBytes(new crypto.X509Certificate(pem).publicKey);
+  } catch {
+    return null;
+  }
+}
+
+function privateKeySpkiBytes(pem: string): Buffer | null {
+  try {
+    return publicKeySpkiBytes(crypto.createPublicKey(crypto.createPrivateKey(pem)));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect ca-key.pem through a trusted state directory reader so symlinks,
+ * FIFOs, oversized files, and unreadable entries are refused instead of
+ * followed, read, or silently treated as absent.
+ */
+function inspectLinuxCAKey(read: () => Buffer | null): LinuxCAKeyInspection {
+  let key: Buffer | null;
+  try {
+    key = read();
+  } catch (error: unknown) {
+    return { state: "invalid", error: trustErrorDetail(error) };
+  }
+  if (key === null) return { state: "missing" };
+  const spki = privateKeySpkiBytes(key.toString("utf-8"));
+  return spki === null
+    ? { state: "invalid", error: `${CA_KEY_FILE} is not a usable private key` }
+    : { state: "valid", spki };
+}
+
+/** Read ca-key.pem for read-only trust checks without following links. */
+function inspectStateDirCAKey(stateDir: string): LinuxCAKeyInspection {
+  const opened = openTrustedStateDir(stateDir, { followSymlinks: false });
+  if (opened.status === "missing") return { state: "missing" };
+  if (opened.status !== "ok") {
+    return { state: "invalid", error: `Could not inspect ${CA_KEY_FILE}: ${opened.error}` };
+  }
+  try {
+    return inspectLinuxCAKey(() => opened.handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES));
+  } finally {
+    opened.handle.close();
+  }
+}
+
+/**
+ * Ownership predicate for Linux trust stores. A certificate belongs to this
+ * directory when it is the current ca.pem, a CA recorded in ca.history.json, or
+ * a certificate whose public key matches ca-key.pem. Removal needs proof: with
+ * ca-key.pem present only its public key and history identify the CA, and
+ * without it the portless subject identifies this directory's orphan only when
+ * history is empty and a pending refresh marker shows the directory started a
+ * removal. An empty profile therefore never claims another directory's CA.
+ */
+function linuxTrustOwner(
+  stateDir: string,
+  caCertPem: string | null,
+  key: LinuxCAKeyInspection,
+  refreshPending: boolean
+): LinuxTrustOwnership {
+  if (key.state === "invalid") return { ok: false, error: key.error };
+  const history = inspectReplacedCAHistory(stateDir);
+  if (!history.ok) return { ok: false, error: history.error };
+  const fingerprints = new Set(history.entries.map((entry) => entry.sha256));
+  if (caCertPem !== null) {
+    try {
+      fingerprints.add(canonicalFingerprint(new crypto.X509Certificate(caCertPem).fingerprint256));
+    } catch {
+      // An unparsable ca.pem identifies nothing; ca-key.pem and history still do.
+    }
+  }
+  const currentPem = caCertPem?.trim();
+  const keySpki = key.state === "valid" ? key.spki : null;
+  const orphanSubjectAllowed =
+    caCertPem === null && keySpki === null && history.entries.length === 0 && refreshPending;
+  return {
+    ok: true,
+    owns(pem: string): boolean {
+      if (currentPem !== undefined && pem.trim() === currentPem) return true;
+      let cert: crypto.X509Certificate;
+      try {
+        cert = new crypto.X509Certificate(pem);
+      } catch {
+        return false;
+      }
+      if (fingerprints.has(canonicalFingerprint(cert.fingerprint256))) return true;
+      if (keySpki !== null) {
+        const certSpki = certificateSpkiBytes(pem);
+        return certSpki !== null && certSpki.equals(keySpki);
+      }
+      return orphanSubjectAllowed && hasPortlessCACommonName(cert);
+    },
+  };
+}
+
+type LinuxTrustSourceInspection =
+  | { state: "owned" }
+  | { state: "absent_or_other" }
+  | { state: "unknown"; error: string };
+
+/**
+ * Inspect a distro CA source without following links or blocking on special
+ * files. A source that cannot be read stays unknown so callers never unlink
+ * what they could not identify.
+ */
+function inspectLinuxTrustSource(
+  config: LinuxCATrustConfig,
+  owns: LinuxTrustOwner
+): LinuxTrustSourceInspection {
+  const dest = path.join(config.certDir, "portless-ca.crt");
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(dest);
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { state: "absent_or_other" };
+    return { state: "unknown", error: `Could not inspect ${dest}: ${trustErrorDetail(error)}` };
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { state: "unknown", error: `Refusing non-regular CA source: ${dest}` };
+  }
+  const installed = readRegularFileBoundedNoFollow(dest, MAX_CA_CERT_BYTES);
+  if (installed === undefined) return { state: "unknown", error: `Could not read ${dest}` };
+  return owns(installed) ? { state: "owned" } : { state: "absent_or_other" };
+}
+
+/** Split distro CA sources into owned ones and ones this directory cannot inspect. */
+function inspectLinuxTrustSources(
+  configs: readonly LinuxCATrustConfig[],
+  owns: LinuxTrustOwner
+): { owned: LinuxCATrustConfig[]; unknown: string[] } {
+  const owned: LinuxCATrustConfig[] = [];
+  const unknown: string[] = [];
+  for (const config of configs) {
+    const source = inspectLinuxTrustSource(config, owns);
+    if (source.state === "owned") owned.push(config);
+    else if (source.state === "unknown") unknown.push(source.error);
+  }
+  return { owned, unknown };
+}
+
+/**
+ * Whether a compiled distro bundle still carries a CA this state directory
+ * owns, including a rotated root recorded in ca.history.json. It runs with or
+ * without ca.pem because an anchor file cannot prove the bundle dropped the CA,
+ * and an unreadable bundle fails closed so a removal is never reported blind.
+ */
+function linuxTrustBundleHasPortlessCA(config: LinuxCATrustConfig, owns: LinuxTrustOwner): boolean {
+  for (const bundlePath of linuxTrustBundlePaths(config)) {
+    let bundle: string;
+    try {
+      bundle = fs.readFileSync(bundlePath, "utf-8");
+    } catch {
+      return true;
+    }
+    for (const match of bundle.matchAll(PEM_CERTIFICATE_PATTERN)) {
+      if (isPortlessLocalCAPem(match[0]) && owns(match[0])) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether Linux CA trust for this state directory is still installed: a distro
+ * CA source it owns, a compiled bundle that still carries it, or a source or
+ * bundle that cannot be inspected. Uses the same ownership and fail-closed
+ * rules as untrustCALinux so clean and sudo retries never report a removal the
+ * system did not complete.
+ */
+function linuxTrustRemains(
+  stateDir: string,
+  options: LinuxCATrustRemovalOptions | undefined,
+  caCertPem: string | null
+): boolean {
+  const owner = linuxTrustOwner(
+    stateDir,
+    caCertPem,
+    inspectStateDirCAKey(stateDir),
+    isCATrustRefreshPending(stateDir)
+  );
+  if (!owner.ok) return true;
+  const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
+  const sources = inspectLinuxTrustSources(configs, owner.owns);
+  if (sources.owned.length > 0 || sources.unknown.length > 0) return true;
+  const activeConfig = options?.activeConfig ?? getLinuxCATrustConfig(options?.osRelease);
+  return linuxTrustBundleHasPortlessCA(activeConfig, owner.owns);
 }
 
 function isDirectory(dirPath: string): boolean {
@@ -2466,9 +2690,7 @@ function clearReplacedCAHistory(stateDir: string): void {
 function parseMacOSKeychainCerts(output: string, keychain: string): MacOSKeychainCert[] {
   const certs: MacOSKeychainCert[] = [];
   let previousEnd = 0;
-  for (const match of output.matchAll(
-    /-----BEGIN CERTIFICATE-----(?:(?!-----BEGIN CERTIFICATE-----)[\s\S])*?-----END CERTIFICATE-----/g
-  )) {
+  for (const match of output.matchAll(PEM_CERTIFICATE_PATTERN)) {
     const pem = match[0];
     const metadata = output.slice(previousEnd, match.index);
     previousEnd = match.index + pem.length;
@@ -3098,12 +3320,15 @@ export function isCATrustRefreshPending(stateDir: string): boolean {
  * Check whether the current CA or a CA this state directory replaced remains in
  * a trust store. macOS keychain copies are matched against this directory's
  * history so another state directory's CA does not keep these identity files.
- * Uninspectable history fails closed so a failed cleanup keeps its identity files.
+ * On Linux the distro CA sources and compiled bundles are inspected so a
+ * deleted ca.pem does not hide installed trust, failing closed when they cannot
+ * be read. Uninspectable history fails closed so a failed cleanup keeps its
+ * identity files.
  */
 export function hasRemainingCATrust(
   stateDir: string,
   options?: {
-    linux?: LinuxCATrustOptions;
+    linux?: LinuxCATrustRemovalOptions;
     macos?: MacOSKeychainOptions;
     windows?: WindowsCAStoreOptions;
   }
@@ -3124,6 +3349,12 @@ export function hasRemainingCATrust(
     ) {
       return true;
     }
+  }
+  if (process.platform === "linux") {
+    const currentPem = hasCA
+      ? (readRegularFileBoundedNoFollow(caCertPath, MAX_CA_CERT_BYTES) ?? null)
+      : null;
+    if (linuxTrustRemains(stateDir, options?.linux, currentPem)) return true;
   }
   if (process.platform === "darwin") {
     const tracked = new Set(history.entries.map((entry) => entry.sha256));
@@ -3162,12 +3393,18 @@ export function hasRemainingCATrust(
 /**
  * Remove CA trust that outlives a deleted ca.pem without touching another state
  * directory's CA: macOS keychain certs and Windows roots are pruned only by the
- * fingerprints recorded in this state directory's history, and Linux only
- * retries a pending distro trust refresh. Call under `withCALock`.
+ * fingerprints recorded in this state directory's history, and Linux removes
+ * the distro CA source (with or without a refresh marker) so `clean` never
+ * reports the CA removed while the distro bundle still trusts it. Call under
+ * `withCALock`.
  */
 function removeCATrustWithoutCertUnlocked(
   stateDir: string,
-  options?: { macos?: MacOSKeychainOptions; windows?: WindowsCAStoreOptions }
+  options?: {
+    linux?: LinuxCATrustRemovalOptions;
+    macos?: MacOSKeychainOptions;
+    windows?: WindowsCAStoreOptions;
+  }
 ): { removed: boolean; error?: string } {
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) return { removed: false, error: history.error };
@@ -3178,9 +3415,7 @@ function removeCATrustWithoutCertUnlocked(
     }
     const runningInWSL = isWSL();
     if (process.platform === "linux") {
-      const linux: { removed: boolean; error?: string } = isCATrustRefreshPending(stateDir)
-        ? untrustCALinux(stateDir)
-        : { removed: true };
+      const linux = untrustCALinux(stateDir, options?.linux);
       if (!runningInWSL) return linux;
       const pruned = pruneStaleWindowsCAsUnlocked(
         stateDir,
@@ -3216,7 +3451,11 @@ function removeCATrustWithoutCertUnlocked(
 /** Remove the portless CA from the trust stores, including any previously rotated roots. */
 export function untrustCA(
   stateDir: string,
-  options?: { macos?: MacOSKeychainOptions; windows?: WindowsCAStoreOptions }
+  options?: {
+    linux?: LinuxCATrustRemovalOptions;
+    macos?: MacOSKeychainOptions;
+    windows?: WindowsCAStoreOptions;
+  }
 ): { removed: boolean; error?: string } {
   let canonicalStateDir = stateDir;
   try {
@@ -3379,9 +3618,17 @@ function untrustCALinuxWithHandle(
     ((command: string) => {
       execFileSync(command, [], { stdio: "pipe", timeout: 30_000 });
     });
+  const owner = linuxTrustOwner(
+    handle.canonical,
+    caCertPem,
+    inspectLinuxCAKey(() => handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES)),
+    handle.hasRegularFile(CA_TRUST_REFRESH_PENDING)
+  );
+  if (!owner.ok) return { removed: false, error: owner.error };
 
-  for (const config of configs) {
-    if (!linuxTrustSourceMatches(config, caCertPem)) continue;
+  const sources = inspectLinuxTrustSources(configs, owner.owns);
+  errors.push(...sources.unknown);
+  for (const config of sources.owned) {
     try {
       if (!refreshNeeded) {
         handle.writeAtomicFile(CA_TRUST_REFRESH_PENDING, "1\n");
@@ -3393,7 +3640,12 @@ function untrustCALinuxWithHandle(
     }
   }
 
-  const bundleTrustedBefore = caCertPem !== null && verifyLinuxTrustBundle(caCertPem, activeConfig);
+  // Every existing bundle is scanned for a CA this directory owns, including a
+  // rotated root from ca.history.json. An anchor file or a refreshed bundle
+  // never proves the CA is gone on its own, and an unreadable bundle fails
+  // closed, so removal is reported only when every bundle is clean.
+  const bundleTrusted = (): boolean => linuxTrustBundleHasPortlessCA(activeConfig, owner.owns);
+  const bundleTrustedBefore = bundleTrusted();
   if (bundleTrustedBefore && !refreshNeeded) {
     try {
       handle.writeAtomicFile(CA_TRUST_REFRESH_PENDING, "1\n");
@@ -3411,8 +3663,12 @@ function untrustCALinuxWithHandle(
     }
   }
 
-  const bundleStillTrusted = caCertPem !== null && verifyLinuxTrustBundle(caCertPem, activeConfig);
-  const sourceStillInstalled = configs.some((config) => linuxTrustSourceMatches(config, caCertPem));
+  const bundleStillTrusted = bundleTrusted();
+  const remainingSources = inspectLinuxTrustSources(configs, owner.owns);
+  for (const message of remainingSources.unknown) {
+    if (!errors.includes(message)) errors.push(message);
+  }
+  const sourceStillInstalled = remainingSources.owned.length > 0;
 
   if (errors.length > 0 || bundleStillTrusted || sourceStillInstalled) {
     return {

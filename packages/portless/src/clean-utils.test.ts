@@ -406,6 +406,42 @@ describe("attemptCATrustRemovalForCleanup", () => {
     }
   });
 
+  it("dispatches CA removal for a Linux CA that outlives ca.pem (#672)", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-orphan-"));
+    const untrust = vi.fn((_stateDir: string) => ({ removed: true }));
+    const trustMayRemain = vi.fn(() => true);
+
+    try {
+      fs.writeFileSync(path.join(tmpDir, "ca-key.pem"), "key");
+
+      const results = attemptCATrustRemovalForCleanup([tmpDir], untrust, trustMayRemain);
+
+      expect(trustMayRemain).toHaveBeenCalledWith(tmpDir);
+      expect(untrust).toHaveBeenCalledWith(tmpDir);
+      expect(results.get(tmpDir)).toEqual({ removed: true });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not dispatch CA removal for an empty profile with no trusted CA (#672)", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-empty-"));
+    const untrust = vi.fn((_stateDir: string) => ({ removed: true }));
+    const trustMayRemain = vi.fn(() => false);
+
+    try {
+      fs.writeFileSync(path.join(tmpDir, "routes.json"), "[]");
+
+      const results = attemptCATrustRemovalForCleanup([tmpDir], untrust, trustMayRemain);
+
+      expect(trustMayRemain).toHaveBeenCalledWith(tmpDir);
+      expect(untrust).not.toHaveBeenCalled();
+      expect(results.size).toBe(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("reports an lstat EACCES for the CA path without calling untrust", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-eacces-"));
     const untrust = vi.fn(() => ({ removed: true }));
