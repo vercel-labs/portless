@@ -1637,6 +1637,8 @@ function cliHelp(...args: string[]): string[] {
     timeout: 10_000,
     env,
   });
+  expect(res.error).toBeUndefined();
+  expect(res.status, res.stderr).toBe(0);
   return res.stdout.split("\n").map((line) => line.trim());
 }
 
@@ -1644,6 +1646,7 @@ describe("CLI coverage", () => {
   it("maps every command in portless --help to a tool or an omission", () => {
     const help = cliHelp();
     const start = help.indexOf("Usage:");
+    expect(start).toBeGreaterThanOrEqual(0);
     const tools = new Set(CHILD_TOOLS.map((t) => ["portless", ...commandOf(t)].join(" ")));
     for (const line of help.slice(start + 1, help.indexOf("", start))) {
       const command = ["portless", ...commandWords(line.split(/\s+/).slice(1))].join(" ");
@@ -1654,13 +1657,15 @@ describe("CLI coverage", () => {
     }
   });
 
-  it("types or deliberately rejects every flag a tool's --help lists", () => {
-    const pages = new Map<string, ToolDef[]>();
-    for (const tool of CHILD_TOOLS) {
-      const [page] = commandOf(tool);
-      if (!page.startsWith("-")) pages.set(page, [...(pages.get(page) ?? []), tool]);
-    }
-    for (const [page, tools] of pages) {
+  const pages = new Map<string, ToolDef[]>();
+  for (const tool of CHILD_TOOLS) {
+    const [page] = commandOf(tool);
+    if (!page.startsWith("-")) pages.set(page, [...(pages.get(page) ?? []), tool]);
+  }
+
+  it.each(Array.from(pages))(
+    "types or deliberately rejects every flag in %s --help",
+    (page, tools) => {
       for (const line of cliHelp(page)) {
         const words = line.startsWith("portless ") ? commandWords(line.split(/\s+/).slice(1)) : [];
         const owner = line.startsWith("-")
@@ -1687,7 +1692,7 @@ describe("CLI coverage", () => {
         }
       }
     }
-  });
+  );
 });
 
 describe("portless mcp end to end", () => {
