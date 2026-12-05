@@ -13,11 +13,14 @@ import {
 } from "./state-dir.js";
 import { fixOwnership, isCleanableStateDir, resolveUserHome } from "./utils.js";
 import {
+  inspectWindowsCAFingerprintTrust,
   inspectWindowsCATrust,
   isWSL,
   trustWindowsCA,
   untrustWindowsCA,
+  untrustWindowsCAByFingerprint,
   wslWindowsCAStoreOptions,
+  type WindowsCAStoreOptions,
 } from "./windows-ca.js";
 import { getPlatformCapabilities } from "./capabilities.js";
 
@@ -72,6 +75,18 @@ const SERVER_KEY_FILE = "server-key.pem";
 const SERVER_CERT_FILE = "server.pem";
 const CA_TRUST_MARKER = "ca.trusted";
 const CA_TRUST_REFRESH_PENDING = "ca.trust-refresh-pending";
+/** Fingerprints of CAs this state directory replaced, used to scope pruning. */
+const CA_HISTORY_FILE = "ca.history.json";
+const MAX_REPLACED_CA_FINGERPRINTS = 16;
+const MAX_CA_HISTORY_BYTES = 64 * 1024;
+const MAX_CA_CERT_BYTES = 64 * 1024;
+const CA_FINGERPRINT_PATTERN = /^[0-9A-F]{64}$/;
+const CA_SHA1_PATTERN = /^[0-9a-f]{40}$/;
+
+interface ReplacedCAEntry {
+  sha256: string;
+  sha1?: string;
+}
 /** Directory within state dir where per-hostname certs are cached. */
 const HOST_CERTS_DIR = "host-certs";
 
@@ -589,6 +604,48 @@ function isTldCoveredByPermitted(tld: string, permittedDns: readonly string[]): 
   return permittedDns.some((p) => tld === p || tld.endsWith(`.${p}`));
 }
 
+/** Read a small regular file without following symlinks; returns `undefined` if missing or unsafe. */
+function readRegularFileBoundedNoFollow(filePath: string, maxBytes: number): string | undefined {
+  let fd: number | undefined;
+  try {
+    // Reject symlinks on all platforms, including Windows where O_NOFOLLOW is unavailable.
+    const lstat = fs.lstatSync(filePath);
+    if (!lstat.isFile() || lstat.size > maxBytes) return undefined;
+    const flags =
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    fd = fs.openSync(filePath, flags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) return undefined;
+    const buf = Buffer.alloc(stat.size + 1);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (bytesRead > maxBytes) return undefined;
+    return buf.subarray(0, bytesRead).toString("utf-8");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+/** Name-constraint state of the local CA in a state directory, or `missing`. */
+export function caNameConstraints(stateDir: string): CANameConstraintsState["kind"] | "missing" {
+  const caCertPath = path.join(stateDir, CA_CERT_FILE);
+  try {
+    const stat = fs.lstatSync(caCertPath);
+    if (!stat.isFile() || stat.size > MAX_CA_CERT_BYTES) return "unknown";
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+    return "unknown";
+  }
+  return readCANameConstraints(caCertPath).kind;
+}
+
 function evaluateCAState(stateDir: string, requestedTlds: readonly string[]): CAValidityState {
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
   const caKeyPath = path.join(stateDir, CA_KEY_FILE);
@@ -624,6 +681,7 @@ function replaceCAUnlocked(
 ): Omit<ReplaceCAResult, "trust"> {
   const caKeyPath = path.join(stateDir, CA_KEY_FILE);
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
+  const previousCA = tryReadCertificateFingerprints(caCertPath);
   const id = crypto.randomUUID();
   const stagedKeyPath = path.join(stateDir, `ca-key.${process.pid}.${id}.tmp`);
   const stagedCertPath = path.join(stateDir, `ca.${process.pid}.${id}.tmp`);
@@ -695,6 +753,10 @@ function replaceCAUnlocked(
     withStagedServerCert(stateDir, stagedCertPath, stagedKeyPath, (server) => {
       fs.renameSync(stagedKeyPath, caKeyPath);
       fs.renameSync(stagedCertPath, caCertPath);
+      // Record the outgoing CA right after publishing the new CA so a failure
+      // before ca.pem changes leaves no history file, and a failure during
+      // server-cert publication still keeps the replaced root tracked.
+      if (previousCA) recordReplacedCAFingerprint(stateDir, previousCA);
       publishServerCert(stateDir, server, true);
     });
   } finally {
@@ -2148,6 +2210,259 @@ function readCertificateSha256(certPath: string): string {
   return canonicalFingerprint(cert.fingerprint256);
 }
 
+function tryReadCertificateFingerprints(certPath: string): ReplacedCAEntry | undefined {
+  const pem = readRegularFileBoundedNoFollow(certPath, MAX_CA_CERT_BYTES);
+  if (!pem) return undefined;
+  try {
+    const cert = new crypto.X509Certificate(pem);
+    const sha256 = canonicalFingerprint(cert.fingerprint256);
+    const sha1 = cert.fingerprint.replace(/:/g, "").toLowerCase();
+    return {
+      sha256,
+      ...(CA_SHA1_PATTERN.test(sha1) ? { sha1 } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Normalize parsed history JSON, or null when the payload is not an array. */
+function parseReplacedCAHistory(parsed: unknown): ReplacedCAEntry[] | null {
+  if (!Array.isArray(parsed)) return null;
+  const bySha256 = new Map<string, ReplacedCAEntry>();
+  for (const item of parsed) {
+    if (typeof item === "string" && CA_FINGERPRINT_PATTERN.test(item)) {
+      if (!bySha256.has(item)) bySha256.set(item, { sha256: item });
+      continue;
+    }
+    if (item && typeof item === "object") {
+      const record = item as { sha256?: unknown; sha1?: unknown };
+      if (typeof record.sha256 === "string" && CA_FINGERPRINT_PATTERN.test(record.sha256)) {
+        const sha1 =
+          typeof record.sha1 === "string" && CA_SHA1_PATTERN.test(record.sha1.toLowerCase())
+            ? record.sha1.toLowerCase()
+            : undefined;
+        bySha256.set(record.sha256, { sha256: record.sha256, ...(sha1 ? { sha1 } : {}) });
+      }
+    }
+  }
+  return [...bySha256.values()];
+}
+
+/**
+ * Normalize parsed history JSON for pruning, rejecting malformed entries with an
+ * error instead of dropping them. Legacy SHA-256 string entries are accepted.
+ */
+function parseStrictReplacedCAHistory(parsed: unknown): ReplacedCAEntry[] | string {
+  if (!Array.isArray(parsed)) return `${CA_HISTORY_FILE} is not a JSON array`;
+  const bySha256 = new Map<string, ReplacedCAEntry>();
+  for (const item of parsed) {
+    if (typeof item === "string") {
+      if (!CA_FINGERPRINT_PATTERN.test(item)) {
+        return `${CA_HISTORY_FILE} contains an invalid SHA-256 fingerprint`;
+      }
+      if (!bySha256.has(item)) bySha256.set(item, { sha256: item });
+      continue;
+    }
+    if (item && typeof item === "object") {
+      const record = item as { sha256?: unknown; sha1?: unknown };
+      if (typeof record.sha256 !== "string" || !CA_FINGERPRINT_PATTERN.test(record.sha256)) {
+        return `${CA_HISTORY_FILE} contains an entry without a valid SHA-256 fingerprint`;
+      }
+      let sha1: string | undefined;
+      if (record.sha1 !== undefined) {
+        if (typeof record.sha1 !== "string" || !CA_SHA1_PATTERN.test(record.sha1.toLowerCase())) {
+          return `${CA_HISTORY_FILE} contains an entry with an invalid SHA-1 fingerprint`;
+        }
+        sha1 = record.sha1.toLowerCase();
+      }
+      bySha256.set(record.sha256, { sha256: record.sha256, ...(sha1 ? { sha1 } : {}) });
+      continue;
+    }
+    return `${CA_HISTORY_FILE} contains an invalid entry`;
+  }
+  return [...bySha256.values()];
+}
+
+/** Fingerprints of CAs this state directory replaced. Unreadable, symlinked, or oversized history reads as empty. */
+function readReplacedCAHistory(stateDir: string): ReplacedCAEntry[] {
+  const raw = readRegularFileBoundedNoFollow(
+    path.join(stateDir, CA_HISTORY_FILE),
+    MAX_CA_HISTORY_BYTES
+  );
+  if (!raw) return [];
+  try {
+    return parseReplacedCAHistory(JSON.parse(raw)) ?? [];
+  } catch {
+    return [];
+  }
+}
+
+type ReplacedCAHistoryInspection =
+  | { ok: true; entries: ReplacedCAEntry[] }
+  | { ok: false; error: string };
+
+/**
+ * Read replaced CA history for pruning. Absent history is empty; corrupt,
+ * unreadable, or symlinked history fails closed so tracked roots are not lost.
+ */
+function inspectReplacedCAHistory(stateDir: string): ReplacedCAHistoryInspection {
+  const historyPath = path.join(stateDir, CA_HISTORY_FILE);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(historyPath);
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, entries: [] };
+    return { ok: false, error: `Could not inspect ${CA_HISTORY_FILE}: ${trustErrorDetail(error)}` };
+  }
+  if (stat.isSymbolicLink()) return { ok: false, error: `${CA_HISTORY_FILE} is a symlink` };
+  if (!stat.isFile()) return { ok: false, error: `${CA_HISTORY_FILE} is not a regular file` };
+  const raw = readRegularFileBoundedNoFollow(historyPath, MAX_CA_HISTORY_BYTES);
+  if (raw === undefined) return { ok: false, error: `Could not read ${CA_HISTORY_FILE}` };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, error: `${CA_HISTORY_FILE} is not valid JSON` };
+  }
+  const entries = parseStrictReplacedCAHistory(parsed);
+  if (typeof entries === "string") return { ok: false, error: entries };
+  return { ok: true, entries };
+}
+
+/** Replace the history file atomically with exclusive creation and fd-scoped permissions; an empty list removes it. */
+function writeReplacedCAHistory(stateDir: string, entries: readonly ReplacedCAEntry[]): void {
+  const target = path.join(stateDir, CA_HISTORY_FILE);
+  if (entries.length === 0) {
+    fs.rmSync(target, { force: true });
+    return;
+  }
+  const tempPath = path.join(
+    stateDir,
+    `.${CA_HISTORY_FILE}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`
+  );
+  let fd: number | undefined;
+  try {
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    fd = fs.openSync(tempPath, flags, 0o600);
+    fs.writeFileSync(fd, `${JSON.stringify(entries, null, 2)}\n`, "utf-8");
+    if (process.platform !== "win32") {
+      fs.fchmodSync(fd, 0o600);
+    }
+    fs.closeSync(fd);
+    fd = undefined;
+    fixOwnership(tempPath);
+    fs.renameSync(tempPath, target);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    removeTempFiles(tempPath);
+  }
+}
+
+/** Record a replaced CA fingerprint. Rotation must succeed even if history cannot be written. */
+function recordReplacedCAFingerprint(stateDir: string, entry: ReplacedCAEntry): void {
+  const sha256 = canonicalFingerprint(entry.sha256);
+  if (!CA_FINGERPRINT_PATTERN.test(sha256)) return;
+  const sha1 =
+    entry.sha1 && CA_SHA1_PATTERN.test(entry.sha1.toLowerCase())
+      ? entry.sha1.toLowerCase()
+      : undefined;
+  const normalized: ReplacedCAEntry = { sha256, ...(sha1 ? { sha1 } : {}) };
+  const previous = readReplacedCAHistory(stateDir).filter((item) => item.sha256 !== sha256);
+  const next = [...previous, normalized].slice(-MAX_REPLACED_CA_FINGERPRINTS);
+  try {
+    writeReplacedCAHistory(stateDir, next);
+  } catch {
+    // Best effort: the CA itself was replaced successfully.
+  }
+}
+
+/** Keep only recorded macOS fingerprints that are still installed somewhere. */
+function retainReplacedMacOSCAs(
+  stateDir: string,
+  recorded: readonly ReplacedCAEntry[],
+  present: readonly MacOSKeychainCert[]
+): void {
+  const remaining = recorded.filter((entry) =>
+    present.some((cert) => cert.sha256 === entry.sha256)
+  );
+  if (remaining.length === recorded.length) return;
+  try {
+    writeReplacedCAHistory(stateDir, remaining);
+  } catch {
+    // Best effort: pruning already removed what it could.
+  }
+}
+
+/** Remove previously replaced CAs from the Windows user Root store (native Windows or WSL). */
+function pruneStaleWindowsCAs(
+  stateDir: string,
+  currentCaCertPath: string | null,
+  options?: WindowsCAStoreOptions
+): { removed: boolean; errors: string[] } {
+  return withCALock(stateDir, () =>
+    pruneStaleWindowsCAsUnlocked(stateDir, currentCaCertPath, options)
+  );
+}
+
+function pruneStaleWindowsCAsUnlocked(
+  stateDir: string,
+  currentCaCertPath: string | null,
+  options?: WindowsCAStoreOptions
+): { removed: boolean; errors: string[] } {
+  const history = inspectReplacedCAHistory(stateDir);
+  if (!history.ok) return { removed: false, errors: [history.error] };
+  const current = currentCaCertPath ? tryReadCertificateFingerprints(currentCaCertPath) : undefined;
+  const recorded = history.entries.filter(
+    (entry) =>
+      (!current || entry.sha256 !== current.sha256) &&
+      (!current?.sha1 || entry.sha1 !== current.sha1)
+  );
+  const withSha1 = recorded.filter((entry): entry is ReplacedCAEntry & { sha1: string } =>
+    Boolean(entry.sha1)
+  );
+  if (withSha1.length === 0) return { removed: true, errors: [] };
+
+  const errors: string[] = [];
+  const stillPresent = new Set<string>();
+  for (const entry of withSha1) {
+    const res = untrustWindowsCAByFingerprint(entry.sha1, options);
+    if (!res.removed) {
+      stillPresent.add(entry.sha256);
+      errors.push(
+        res.error ?? `Could not remove previous CA ${entry.sha1} from Windows Root store`
+      );
+    }
+  }
+  const remaining = recorded.filter((entry) => !entry.sha1 || stillPresent.has(entry.sha256));
+  if (remaining.length !== recorded.length) {
+    try {
+      writeReplacedCAHistory(stateDir, remaining);
+    } catch {
+      // Best effort: root store pruning already succeeded for removed entries.
+    }
+  }
+  return { removed: errors.length === 0, errors };
+}
+
+function clearReplacedCAHistory(stateDir: string): void {
+  try {
+    fs.rmSync(path.join(stateDir, CA_HISTORY_FILE), { force: true });
+  } catch {
+    // History may not exist; ignore.
+  }
+}
+
 function parseMacOSKeychainCerts(output: string, keychain: string): MacOSKeychainCert[] {
   const certs: MacOSKeychainCert[] = [];
   let previousEnd = 0;
@@ -2267,18 +2582,30 @@ function removeMacOSKeychainCerts(
 
 function pruneStaleMacOSCAs(
   stateDir: string,
-  caCertPath: string,
+  caCertPath: string | null,
   options?: MacOSKeychainOptions
 ): void {
-  withCALock(stateDir, () => pruneStaleMacOSCAsUnlocked(caCertPath, options));
+  withCALock(stateDir, () => pruneStaleMacOSCAsUnlocked(stateDir, caCertPath, options));
 }
 
-function pruneStaleMacOSCAsUnlocked(caCertPath: string, options?: MacOSKeychainOptions): void {
-  const currentSha256 = readCertificateSha256(caCertPath);
+function pruneStaleMacOSCAsUnlocked(
+  stateDir: string,
+  caCertPath: string | null,
+  options?: MacOSKeychainOptions
+): void {
+  const history = inspectReplacedCAHistory(stateDir);
+  if (!history.ok) throw new Error(history.error);
+  const currentSha256 = caCertPath ? readCertificateSha256(caCertPath) : undefined;
+  const recorded = history.entries.filter((entry) => entry.sha256 !== currentSha256);
+  if (recorded.length === 0) return;
   const initial = listMacOSKeychainCAs(options);
   if (initial.errors.length > 0) throw new Error(initial.errors.join("; "));
-  const stale = initial.certs.filter((cert) => cert.sha256 !== currentSha256);
-  if (stale.length === 0) return;
+  const replaced = new Set(recorded.map((entry) => entry.sha256));
+  const stale = initial.certs.filter((cert) => replaced.has(cert.sha256));
+  if (stale.length === 0) {
+    retainReplacedMacOSCAs(stateDir, recorded, initial.certs);
+    return;
+  }
 
   const isRoot = isMacOSRoot(options);
   const systemKeychain = options?.systemKeychain ?? SYSTEM_KEYCHAIN_PATH;
@@ -2290,13 +2617,13 @@ function pruneStaleMacOSCAsUnlocked(caCertPath: string, options?: MacOSKeychainO
     isRoot ? stale : stale.filter((cert) => cert.keychain !== systemKeychain),
     options
   );
-  if (!isRoot && stale.some((cert) => cert.keychain === systemKeychain)) {
-    throw elevationError(errors);
-  }
 
   const after = listMacOSKeychainCAs(options);
   errors.push(...after.errors);
-  const remaining = after.certs.filter((cert) => cert.sha256 !== currentSha256);
+  if (after.errors.length === 0) {
+    retainReplacedMacOSCAs(stateDir, recorded, after.certs);
+  }
+  const remaining = after.certs.filter((cert) => replaced.has(cert.sha256));
   if (!isRoot && remaining.some((cert) => cert.keychain === systemKeychain)) {
     throw elevationError(errors);
   }
@@ -2315,8 +2642,7 @@ function addCATrustedMacOS(
   stateDir: string,
   caCertPath: string,
   options?: MacOSKeychainOptions
-): void {
-  pruneStaleMacOSCAs(stateDir, caCertPath, options);
+): { cleanupHint?: string } {
   const isRoot = isMacOSRoot(options);
   const keychain = isRoot
     ? (options?.systemKeychain ?? SYSTEM_KEYCHAIN_PATH)
@@ -2337,6 +2663,12 @@ function addCATrustedMacOS(
     isRoot ? MACOS_SECURITY_ROOT_TIMEOUT_MS : MACOS_SECURITY_AUTH_TIMEOUT_MS,
     options
   );
+  try {
+    pruneStaleMacOSCAs(stateDir, caCertPath, options);
+  } catch (err: unknown) {
+    return { cleanupHint: staleCACleanupHint(err) };
+  }
+  return {};
 }
 
 function unsupportedTrustResult(): {
@@ -2362,7 +2694,11 @@ function unsupportedTrustResult(): {
  */
 export function inspectTrust(
   stateDir: string,
-  options?: { linux?: LinuxCATrustOptions; macos?: MacOSKeychainOptions }
+  options?: {
+    linux?: LinuxCATrustOptions;
+    macos?: MacOSKeychainOptions;
+    windows?: WindowsCAStoreOptions;
+  }
 ): TrustInspection {
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
   const missingCA = {
@@ -2393,13 +2729,18 @@ export function inspectTrust(
     }
     if (caCert === null) return missingCA;
     if (process.platform === "linux") {
-      return inspectTrustWithCA(caCertPath, {
-        caCertPem: caCert.toString("utf-8"),
-        refreshPending: opened.handle.hasRegularFile(CA_TRUST_REFRESH_PENDING),
-        linux: options?.linux,
-      });
+      return inspectTrustWithCA(
+        caCertPath,
+        {
+          caCertPem: caCert.toString("utf-8"),
+          refreshPending: opened.handle.hasRegularFile(CA_TRUST_REFRESH_PENDING),
+          linux: options?.linux,
+        },
+        undefined,
+        options?.windows
+      );
     }
-    return inspectTrustWithCA(caCertPath, undefined, options?.macos);
+    return inspectTrustWithCA(caCertPath, undefined, options?.macos, options?.windows);
   } finally {
     opened.handle.close();
   }
@@ -2408,7 +2749,8 @@ export function inspectTrust(
 function inspectTrustWithCA(
   caCertPath: string,
   linuxCA?: { caCertPem: string; refreshPending: boolean; linux?: LinuxCATrustOptions },
-  macos?: MacOSKeychainOptions
+  macos?: MacOSKeychainOptions,
+  windowsOptions?: WindowsCAStoreOptions
 ): TrustInspection {
   if (process.platform === "darwin") {
     const trusted = isCATrustedMacOS(caCertPath, macos);
@@ -2452,7 +2794,7 @@ function inspectTrustWithCA(
     if (isWSL()) {
       let windows: ReturnType<typeof inspectWindowsCATrust>;
       try {
-        windows = inspectWindowsCATrust(caCertPath, wslWindowsCAStoreOptions());
+        windows = inspectWindowsCATrust(caCertPath, windowsOptions ?? wslWindowsCAStoreOptions());
       } catch (error: unknown) {
         windows = {
           state: "unavailable",
@@ -2480,7 +2822,7 @@ function inspectTrustWithCA(
   }
 
   if (process.platform === "win32") {
-    const windows = inspectWindowsCATrust(caCertPath);
+    const windows = inspectWindowsCATrust(caCertPath, windowsOptions);
     return {
       state: windows.state,
       stores: { system: windows.state, browser: "not-applicable" },
@@ -2490,6 +2832,16 @@ function inspectTrustWithCA(
   }
 
   return unsupportedTrustResult();
+}
+
+/** Informational hint when earlier CAs could not be cleaned up but the current CA is trusted. */
+function staleCACleanupHint(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  const detail = trustErrorDetail(err);
+  if (code === "EACCES" || code === "EPERM" || isTrustPermissionErrorDetail(detail)) {
+    return "Earlier portless CAs remain in the System keychain; run: sudo portless trust";
+  }
+  return `Could not remove earlier portless CAs: ${detail}`;
 }
 
 function trustInstallFailure(
@@ -2533,7 +2885,11 @@ function trustInstallFailure(
  */
 export function ensureTrust(
   configuredStateDir: string,
-  options?: { linux?: LinuxCATrustOptions; macos?: MacOSKeychainOptions }
+  options?: {
+    linux?: LinuxCATrustOptions;
+    macos?: MacOSKeychainOptions;
+    windows?: WindowsCAStoreOptions;
+  }
 ): EnsureTrustResult {
   const missingCA = {
     state: "unavailable",
@@ -2569,21 +2925,46 @@ export function ensureTrust(
 function ensureTrustWithCA(
   handle: TrustedStateDir,
   caCertPem: string,
-  options?: { linux?: LinuxCATrustOptions; macos?: MacOSKeychainOptions }
+  options?: {
+    linux?: LinuxCATrustOptions;
+    macos?: MacOSKeychainOptions;
+    windows?: WindowsCAStoreOptions;
+  }
 ): EnsureTrustResult {
   const stateDir = handle.canonical;
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
   const linux = options?.linux;
   const macos = options?.macos;
+  const windows = options?.windows;
   const initial = inspectTrustWithCA(
     caCertPath,
     process.platform === "linux"
       ? { caCertPem, refreshPending: handle.hasRegularFile(CA_TRUST_REFRESH_PENDING), linux }
       : undefined,
-    macos
+    macos,
+    windows
   );
   let stores = { ...initial.stores };
   if (initial.state === "trusted") {
+    if (process.platform === "win32" || (process.platform === "linux" && isWSL())) {
+      let winCleanupHint: string | undefined;
+      try {
+        const winOpts =
+          windows ?? (process.platform === "linux" ? wslWindowsCAStoreOptions() : undefined);
+        const pruned = pruneStaleWindowsCAs(stateDir, caCertPath, winOpts);
+        if (!pruned.removed) {
+          winCleanupHint = `Could not remove earlier portless CAs from the Windows Root store: ${pruned.errors.join("; ")}`;
+        }
+      } catch (err: unknown) {
+        winCleanupHint = `Could not remove earlier portless CAs from the Windows Root store: ${trustErrorDetail(err)}`;
+      }
+      const combinedHint = [initial.hint, winCleanupHint].filter(Boolean).join(" ");
+      return {
+        state: "trusted",
+        stores: initial.stores,
+        ...(combinedHint ? { hint: combinedHint } : {}),
+      };
+    }
     if (process.platform !== "darwin") {
       return {
         state: "trusted",
@@ -2591,13 +2972,16 @@ function ensureTrustWithCA(
         ...(initial.hint ? { hint: initial.hint } : {}),
       };
     }
+    let cleanupHint: string | undefined;
     try {
       pruneStaleMacOSCAs(stateDir, caCertPath, macos);
     } catch (err: unknown) {
-      return trustInstallFailure(err, initial.stores, macos);
+      cleanupHint = staleCACleanupHint(err);
     }
     if (isCATrustedMacOS(caCertPath, macos)) {
-      return { state: "trusted", stores: initial.stores };
+      return cleanupHint
+        ? { state: "trusted", stores: initial.stores, hint: cleanupHint }
+        : { state: "trusted", stores: initial.stores };
     }
     stores.system = "untrusted";
   }
@@ -2616,7 +3000,7 @@ function ensureTrustWithCA(
   if (stores.system === "untrusted") {
     try {
       if (process.platform === "darwin") {
-        addCATrustedMacOS(stateDir, caCertPath, macos);
+        const added = addCATrustedMacOS(stateDir, caCertPath, macos);
         if (!isCATrustedMacOS(caCertPath, macos)) {
           return {
             state: "unavailable",
@@ -2625,6 +3009,7 @@ function ensureTrustWithCA(
               "The macOS security command finished but the CA is still not trusted. Run: sudo portless trust",
           };
         }
+        if (added.cleanupHint) hint = added.cleanupHint;
       } else if (process.platform === "linux") {
         const config = linux?.activeConfig ?? getLinuxCATrustConfig(linux?.osRelease);
         const resolvedCommand = linux?.runUpdate
@@ -2638,7 +3023,7 @@ function ensureTrustWithCA(
           });
         trustCALinux(handle, caCertPem, config, updateCommand, runUpdate);
         if (isWSL()) {
-          const windowsOptions = wslWindowsCAStoreOptions();
+          const windowsOptions = windows ?? wslWindowsCAStoreOptions();
           const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-wsl-ca-"));
           const stagedCert = path.join(stageDir, CA_CERT_FILE);
           try {
@@ -2646,23 +3031,31 @@ function ensureTrustWithCA(
             fs.writeFileSync(stagedCert, caCertPem, { mode: 0o644 });
             fs.chmodSync(stagedCert, 0o644);
             trustWindowsCA(stagedCert, windowsOptions);
-            const windows = inspectWindowsCATrust(stagedCert, windowsOptions);
-            if (windows.state !== "trusted") {
+            const wslWin = inspectWindowsCATrust(stagedCert, windowsOptions);
+            if (wslWin.state !== "trusted") {
               throw new Error(
-                windows.error ?? "certutil did not add the portless CA to the Windows Root store"
+                wslWin.error ?? "certutil did not add the portless CA to the Windows Root store"
               );
             }
           } finally {
             fs.rmSync(stageDir, { recursive: true, force: true });
           }
+          const pruned = pruneStaleWindowsCAs(stateDir, caCertPath, windowsOptions);
+          if (!pruned.removed) {
+            hint = `Could not remove earlier portless CAs from the Windows Root store: ${pruned.errors.join("; ")}`;
+          }
         }
       } else if (process.platform === "win32") {
-        trustWindowsCA(caCertPath);
-        const windows = inspectWindowsCATrust(caCertPath);
-        if (windows.state !== "trusted") {
+        trustWindowsCA(caCertPath, windows);
+        const winTrust = inspectWindowsCATrust(caCertPath, windows);
+        if (winTrust.state !== "trusted") {
           throw new Error(
-            windows.error ?? "certutil did not add the portless CA to the Windows Root store"
+            winTrust.error ?? "certutil did not add the portless CA to the Windows Root store"
           );
+        }
+        const pruned = pruneStaleWindowsCAs(stateDir, caCertPath, windows);
+        if (!pruned.removed) {
+          hint = `Could not remove earlier portless CAs from the Windows Root store: ${pruned.errors.join("; ")}`;
         }
       } else {
         return unsupportedTrustResult();
@@ -2701,34 +3094,129 @@ export function isCATrustRefreshPending(stateDir: string): boolean {
   return hasRegularTrustRefreshPending(path.join(stateDir, CA_TRUST_REFRESH_PENDING));
 }
 
-/** Check whether the current CA or any previous macOS CA remains in a trust store. */
+/**
+ * Check whether the current CA or a CA this state directory replaced remains in
+ * a trust store. macOS keychain copies are matched against this directory's
+ * history so another state directory's CA does not keep these identity files.
+ * Uninspectable history fails closed so a failed cleanup keeps its identity files.
+ */
 export function hasRemainingCATrust(
   stateDir: string,
-  options?: { linux?: LinuxCATrustOptions; macos?: MacOSKeychainOptions }
+  options?: {
+    linux?: LinuxCATrustOptions;
+    macos?: MacOSKeychainOptions;
+    windows?: WindowsCAStoreOptions;
+  }
 ): boolean {
   if (isCATrustRefreshPending(stateDir)) return true;
-  if (!fileExists(path.join(stateDir, CA_CERT_FILE))) return false;
+  const history = inspectReplacedCAHistory(stateDir);
+  if (!history.ok) return true;
+  const caCertPath = path.join(stateDir, CA_CERT_FILE);
+  const hasCA = fileExists(caCertPath);
 
-  const { stores } = inspectTrust(stateDir, options);
-  if (
-    stores.system === "trusted" ||
-    stores.system === "unavailable" ||
-    stores.browser === "trusted" ||
-    stores.browser === "unavailable"
-  ) {
-    return true;
+  if (hasCA) {
+    const { stores } = inspectTrust(stateDir, options);
+    if (
+      stores.system === "trusted" ||
+      stores.system === "unavailable" ||
+      stores.browser === "trusted" ||
+      stores.browser === "unavailable"
+    ) {
+      return true;
+    }
   }
   if (process.platform === "darwin") {
+    const tracked = new Set(history.entries.map((entry) => entry.sha256));
+    if (hasCA) {
+      const current = tryReadCertificateFingerprints(caCertPath);
+      if (!current) return true;
+      tracked.add(current.sha256);
+    }
+    if (tracked.size === 0) return false;
     const { certs, errors } = listMacOSKeychainCAs(options?.macos);
-    return errors.length > 0 || certs.length > 0;
+    if (errors.length > 0) return true;
+    return certs.some((cert) => tracked.has(cert.sha256));
+  }
+  if (process.platform === "win32" || (process.platform === "linux" && isWSL())) {
+    const recorded = history.entries.filter((entry) => Boolean(entry.sha1));
+    if (recorded.length > 0) {
+      try {
+        const winOpts =
+          options?.windows ??
+          (process.platform === "linux" ? wslWindowsCAStoreOptions() : undefined);
+        if (
+          recorded.some(
+            (entry) => inspectWindowsCAFingerprintTrust(entry.sha1!, winOpts).state !== "untrusted"
+          )
+        ) {
+          return true;
+        }
+      } catch {
+        return true;
+      }
+    }
   }
   return false;
 }
 
-/** Remove the portless CA from the trust stores. On macOS, also remove previous portless CAs. */
+/**
+ * Remove CA trust that outlives a deleted ca.pem without touching another state
+ * directory's CA: macOS keychain certs and Windows roots are pruned only by the
+ * fingerprints recorded in this state directory's history, and Linux only
+ * retries a pending distro trust refresh. Call under `withCALock`.
+ */
+function removeCATrustWithoutCertUnlocked(
+  stateDir: string,
+  options?: { macos?: MacOSKeychainOptions; windows?: WindowsCAStoreOptions }
+): { removed: boolean; error?: string } {
+  const history = inspectReplacedCAHistory(stateDir);
+  if (!history.ok) return { removed: false, error: history.error };
+  try {
+    if (process.platform === "darwin") {
+      pruneStaleMacOSCAsUnlocked(stateDir, null, options?.macos);
+      return { removed: true };
+    }
+    const runningInWSL = isWSL();
+    if (process.platform === "linux") {
+      const linux: { removed: boolean; error?: string } = isCATrustRefreshPending(stateDir)
+        ? untrustCALinux(stateDir)
+        : { removed: true };
+      if (!runningInWSL) return linux;
+      const pruned = pruneStaleWindowsCAsUnlocked(
+        stateDir,
+        null,
+        options?.windows ?? wslWindowsCAStoreOptions()
+      );
+      const errors = [linux.error, ...pruned.errors].filter(Boolean);
+      return linux.removed && pruned.removed
+        ? { removed: true }
+        : {
+            removed: false,
+            error:
+              errors.join("; ") || "Could not remove the portless CA from every WSL trust store",
+          };
+    }
+    if (process.platform === "win32") {
+      const pruned = pruneStaleWindowsCAsUnlocked(stateDir, null, options?.windows);
+      return pruned.removed
+        ? { removed: true }
+        : {
+            removed: false,
+            error:
+              pruned.errors.join("; ") ||
+              "Could not remove the portless CA from Windows Root store",
+          };
+    }
+    return { removed: true };
+  } catch (err: unknown) {
+    return { removed: false, error: trustErrorDetail(err) };
+  }
+}
+
+/** Remove the portless CA from the trust stores, including any previously rotated roots. */
 export function untrustCA(
   stateDir: string,
-  options?: { macos?: MacOSKeychainOptions }
+  options?: { macos?: MacOSKeychainOptions; windows?: WindowsCAStoreOptions }
 ): { removed: boolean; error?: string } {
   let canonicalStateDir = stateDir;
   try {
@@ -2737,19 +3225,40 @@ export function untrustCA(
     canonicalStateDir = stateDir;
   }
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
+  const runningInWSL = isWSL();
   if (!fileExists(caCertPath)) {
-    clearTrustMarker(canonicalStateDir);
-    if (canonicalStateDir !== stateDir) clearTrustMarker(stateDir);
-    return { removed: true };
+    const runMissingCertRemoval = (): { removed: boolean; error?: string } => {
+      const result = removeCATrustWithoutCertUnlocked(canonicalStateDir, options);
+      if (!result.removed) return result;
+      clearTrustMarker(canonicalStateDir);
+      clearReplacedCAHistory(canonicalStateDir);
+      if (canonicalStateDir !== stateDir) {
+        clearTrustMarker(stateDir);
+        clearReplacedCAHistory(stateDir);
+      }
+      return { removed: true };
+    };
+    try {
+      if (!isCleanableStateDir(canonicalStateDir)) {
+        return {
+          removed: false,
+          error: `Refusing to untrust CA from unsafe state directory: ${canonicalStateDir}`,
+        };
+      }
+      return withCALock(canonicalStateDir, runMissingCertRemoval);
+    } catch (err: unknown) {
+      return { removed: false, error: trustErrorDetail(err) };
+    }
   }
 
-  const runningInWSL = isWSL();
   const runRemoval = (): { removed: boolean; error?: string } => {
     let result: { removed: boolean; error?: string };
     if (process.platform === "darwin") {
       result = untrustCAMacOS(caCertPath, options?.macos);
     } else if (process.platform === "linux") {
-      result = runningInWSL ? untrustCAWSL(stateDir, caCertPath) : untrustCALinux(stateDir);
+      result = runningInWSL
+        ? untrustCAWSL(canonicalStateDir, caCertPath, options?.windows)
+        : untrustCALinux(stateDir);
       const nss = removeLinuxNSSStore(caCertPath);
       if (!nss.removed) {
         const combined = [result.error, nss.error].filter(Boolean).join("; ");
@@ -2759,13 +3268,27 @@ export function untrustCA(
         };
       }
     } else if (process.platform === "win32") {
-      result = untrustWindowsCA(caCertPath);
+      const currentRes = untrustWindowsCA(caCertPath, options?.windows);
+      const historyRes = pruneStaleWindowsCAs(canonicalStateDir, caCertPath, options?.windows);
+      const errors = [currentRes.error, ...historyRes.errors].filter(Boolean);
+      result =
+        currentRes.removed && historyRes.removed
+          ? { removed: true }
+          : {
+              removed: false,
+              error:
+                errors.join("; ") || "Could not remove the portless CA from Windows Root store",
+            };
     } else {
       result = { removed: false, error: `Unsupported platform: ${process.platform}` };
     }
     if (result.removed) {
       clearTrustMarker(canonicalStateDir);
-      if (canonicalStateDir !== stateDir) clearTrustMarker(stateDir);
+      clearReplacedCAHistory(canonicalStateDir);
+      if (canonicalStateDir !== stateDir) {
+        clearTrustMarker(stateDir);
+        clearReplacedCAHistory(stateDir);
+      }
     }
     return result;
   };
@@ -2908,12 +3431,23 @@ function untrustCALinuxWithHandle(
   }
 }
 
-function untrustCAWSL(stateDir: string, caCertPath: string): { removed: boolean; error?: string } {
+function untrustCAWSL(
+  stateDir: string,
+  caCertPath: string,
+  windowsOptions?: WindowsCAStoreOptions
+): { removed: boolean; error?: string } {
   const linuxResult = untrustCALinux(stateDir);
   let windowsResult: { removed: boolean; error?: string };
 
   try {
-    windowsResult = untrustWindowsCA(caCertPath, wslWindowsCAStoreOptions());
+    const winOpts = windowsOptions ?? wslWindowsCAStoreOptions();
+    const currentRes = untrustWindowsCA(caCertPath, winOpts);
+    const historyRes = pruneStaleWindowsCAs(stateDir, caCertPath, winOpts);
+    const winErrors = [currentRes.error, ...historyRes.errors].filter(Boolean);
+    windowsResult =
+      currentRes.removed && historyRes.removed
+        ? { removed: true }
+        : { removed: false, error: winErrors.join("; ") };
   } catch (err: unknown) {
     windowsResult = {
       removed: false,
