@@ -2164,6 +2164,78 @@ describe("macOS CA trust", () => {
     );
   });
 
+  it("ignores another state directory's CA when this directory keeps no history", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-other-ca-"));
+    try {
+      const other = readCert(ensureCerts(otherDir).caPath);
+      const keychain = simulateKeychain(false);
+      keychain.seed(keychain.loginKeychain, other);
+      fs.rmSync(caPath);
+
+      expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(false);
+    } finally {
+      fs.rmSync(otherDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores another state directory's CA when this directory's replaced CA is gone", () => {
+    ensureCerts(tmpDir);
+    replaceCA(tmpDir);
+    const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-other-ca-"));
+    try {
+      const other = readCert(ensureCerts(otherDir).caPath);
+      const keychain = simulateKeychain(false);
+      keychain.seed(keychain.loginKeychain, other);
+      fs.rmSync(path.join(tmpDir, "ca.pem"));
+
+      expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(false);
+    } finally {
+      fs.rmSync(otherDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps identity when this state directory's replaced CA remains in the keychain", () => {
+    const replaced = readCert(ensureCerts(tmpDir).caPath);
+    replaceCA(tmpDir);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.loginKeychain, replaced);
+    fs.rmSync(path.join(tmpDir, "ca.pem"));
+
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+  });
+
+  it("fails closed when keychain inspection errors with recorded history", () => {
+    ensureCerts(tmpDir);
+    replaceCA(tmpDir);
+    const keychain = simulateKeychain(false);
+    const { exec, macos } = keychain;
+    const run = exec.getMockImplementation()!;
+    exec.mockImplementation((command, args, options) => {
+      if (args[0] === "find-certificate") {
+        throw Object.assign(new Error("security find-certificate failed"), {
+          stderr: "keychain read failed",
+        });
+      }
+      return run(command, args, options);
+    });
+    fs.rmSync(path.join(tmpDir, "ca.pem"));
+
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos }))).toBe(true);
+  });
+
+  it("keeps identity when this state directory's current CA remains untrusted in the keychain", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.loginKeychain, current, false);
+
+    withDarwin(() => {
+      expect(inspectTrust(tmpDir, { macos: keychain.macos }).state).toBe("untrusted");
+      expect(hasRemainingCATrust(tmpDir, { macos: keychain.macos })).toBe(true);
+    });
+  });
+
   it("finds stale System trust even when the CA on disk is untrusted", () => {
     const { caPath } = ensureCerts(tmpDir);
     const stale = readCert(caPath);

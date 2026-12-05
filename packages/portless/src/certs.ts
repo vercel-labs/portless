@@ -3095,9 +3095,10 @@ export function isCATrustRefreshPending(stateDir: string): boolean {
 }
 
 /**
- * Check whether the current CA, tracked history, or any previous CA remains in a
- * trust store. Uninspectable history fails closed so a failed cleanup keeps its
- * identity files.
+ * Check whether the current CA or a CA this state directory replaced remains in
+ * a trust store. macOS keychain copies are matched against this directory's
+ * history so another state directory's CA does not keep these identity files.
+ * Uninspectable history fails closed so a failed cleanup keeps its identity files.
  */
 export function hasRemainingCATrust(
   stateDir: string,
@@ -3110,7 +3111,8 @@ export function hasRemainingCATrust(
   if (isCATrustRefreshPending(stateDir)) return true;
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) return true;
-  const hasCA = fileExists(path.join(stateDir, CA_CERT_FILE));
+  const caCertPath = path.join(stateDir, CA_CERT_FILE);
+  const hasCA = fileExists(caCertPath);
 
   if (hasCA) {
     const { stores } = inspectTrust(stateDir, options);
@@ -3124,8 +3126,16 @@ export function hasRemainingCATrust(
     }
   }
   if (process.platform === "darwin") {
+    const tracked = new Set(history.entries.map((entry) => entry.sha256));
+    if (hasCA) {
+      const current = tryReadCertificateFingerprints(caCertPath);
+      if (!current) return true;
+      tracked.add(current.sha256);
+    }
+    if (tracked.size === 0) return false;
     const { certs, errors } = listMacOSKeychainCAs(options?.macos);
-    return errors.length > 0 || certs.length > 0;
+    if (errors.length > 0) return true;
+    return certs.some((cert) => tracked.has(cert.sha256));
   }
   if (process.platform === "win32" || (process.platform === "linux" && isWSL())) {
     const recorded = history.entries.filter((entry) => Boolean(entry.sha1));
