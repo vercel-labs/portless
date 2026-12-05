@@ -1432,7 +1432,7 @@ function linuxTrustRemains(
   const owner = linuxTrustOwner(
     stateDir,
     caCertPem,
-    inspectStateDirCAKey(stateDir),
+    caCertPem === null ? inspectStateDirCAKey(stateDir) : { state: "missing" },
     isCATrustRefreshPending(stateDir)
   );
   if (!owner.ok) return true;
@@ -3621,7 +3621,9 @@ function untrustCALinuxWithHandle(
   const owner = linuxTrustOwner(
     handle.canonical,
     caCertPem,
-    inspectLinuxCAKey(() => handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES)),
+    caCertPem === null
+      ? inspectLinuxCAKey(() => handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES))
+      : { state: "missing" },
     handle.hasRegularFile(CA_TRUST_REFRESH_PENDING)
   );
   if (!owner.ok) return { removed: false, error: owner.error };
