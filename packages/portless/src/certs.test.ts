@@ -2916,6 +2916,109 @@ describe("untrustCA", () => {
     expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
   });
 
+  it("removes Linux trust for an empty ca.pem identified by ca-key.pem (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const trustDir = path.join(tmpDir, "linux-trust");
+    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+    const installedCA = path.join(trustDir, "portless-ca.crt");
+    const config = {
+      certDir: trustDir,
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [bundlePath],
+    };
+    const linux = { configs: [config], activeConfig: config, runUpdate: () => undefined };
+    fs.mkdirSync(trustDir);
+    fs.copyFileSync(caPath, installedCA);
+    fs.copyFileSync(caPath, bundlePath);
+    fs.writeFileSync(caPath, "");
+    const keyPath = path.join(tmpDir, "ca-key.pem");
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    const noopUpdate = vi.fn<(command: string) => void>();
+    const first = untrustCALinux(tmpDir, { ...linux, runUpdate: noopUpdate });
+
+    expect(first.removed).toBe(false);
+    expect(first.error).toContain("CA still trusted");
+    expect(fs.existsSync(installedCA)).toBe(false);
+    expect(noopUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+    expect(fs.existsSync(keyPath)).toBe(true);
+    fs.rmSync(path.join(tmpDir, "ca.trust-refresh-pending"));
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    const realUpdate = vi.fn<(command: string) => void>(() => {
+      fs.writeFileSync(bundlePath, "");
+    });
+    const second = untrustCALinux(tmpDir, { ...linux, runUpdate: realUpdate });
+
+    expect(second).toEqual({ removed: true });
+    expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
+    expect(fs.existsSync(keyPath)).toBe(true);
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+  });
+
+  it("completes Linux cleanup for unparsable ca.pem and ca-key.pem when no CA is installed (#672)", () => {
+    fs.writeFileSync(path.join(tmpDir, "ca.pem"), "certificate", { mode: 0o600 });
+    fs.writeFileSync(path.join(tmpDir, "ca-key.pem"), "private key", { mode: 0o600 });
+    fs.writeFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "1\n", { mode: 0o600 });
+    const trustDir = path.join(tmpDir, "linux-trust");
+    fs.mkdirSync(trustDir);
+    const config = { certDir: trustDir, updateCommand: "refresh-linux-trust", bundlePaths: [] };
+    const runUpdate = vi.fn<(command: string) => void>();
+
+    const result = untrustCALinux(tmpDir, { configs: [config], activeConfig: config, runUpdate });
+
+    expect(result).toEqual({ removed: true });
+    expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+    expect(isCATrustRefreshPending(tmpDir)).toBe(false);
+    expect(
+      withPlatform("linux", () =>
+        hasRemainingCATrust(tmpDir, {
+          linux: { configs: [config], activeConfig: config, runUpdate: () => undefined },
+        })
+      )
+    ).toBe(false);
+  });
+
+  it("leaves an empty Linux CA source untouched for an empty ca.pem (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const trustDir = path.join(tmpDir, "linux-trust");
+    const installedCA = path.join(trustDir, "portless-ca.crt");
+    const config = { certDir: trustDir, updateCommand: "refresh-linux-trust", bundlePaths: [] };
+    fs.mkdirSync(trustDir);
+    fs.writeFileSync(installedCA, "");
+    fs.writeFileSync(caPath, "");
+    const runUpdate = vi.fn<(command: string) => void>();
+
+    const result = untrustCALinux(tmpDir, { configs: [config], activeConfig: config, runUpdate });
+
+    expect(result).toEqual({ removed: true });
+    expect(fs.existsSync(installedCA)).toBe(true);
+    expect(fs.readFileSync(installedCA, "utf-8")).toBe("");
+    expect(runUpdate).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on an empty ca.pem and corrupt ca-key.pem with an installed Linux CA (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const trustDir = path.join(tmpDir, "linux-trust");
+    const installedCA = path.join(trustDir, "portless-ca.crt");
+    const config = { certDir: trustDir, updateCommand: "refresh-linux-trust", bundlePaths: [] };
+    const linux = { configs: [config], activeConfig: config, runUpdate: () => undefined };
+    fs.mkdirSync(trustDir);
+    fs.copyFileSync(caPath, installedCA);
+    fs.writeFileSync(caPath, "");
+    fs.writeFileSync(path.join(tmpDir, "ca-key.pem"), "not a private key", { mode: 0o600 });
+    const runUpdate = vi.fn<(command: string) => void>();
+
+    const result = untrustCALinux(tmpDir, { ...linux, runUpdate });
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toContain("ca-key.pem");
+    expect(fs.existsSync(installedCA)).toBe(true);
+    expect(runUpdate).not.toHaveBeenCalled();
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+  });
+
   it("removes the Linux distro CA source after ca.pem is deleted without a refresh marker (#672)", () => {
     const { caPath } = ensureCerts(tmpDir);
     const trustDir = path.join(tmpDir, "linux-trust");
@@ -3303,8 +3406,7 @@ describe("untrustCA", () => {
   it.skipIf(process.platform === "win32")(
     "replaces a symlinked pending refresh marker without writing to its target",
     () => {
-      const caPath = path.join(tmpDir, "ca.pem");
-      fs.writeFileSync(caPath, "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n");
+      const { caPath } = ensureCerts(tmpDir);
       const trustDir = path.join(tmpDir, "linux-trust");
       const installedCA = path.join(trustDir, "portless-ca.crt");
       const outsideTarget = path.join(tmpDir, "outside-target");

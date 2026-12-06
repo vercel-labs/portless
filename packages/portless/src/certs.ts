@@ -1240,7 +1240,15 @@ type LinuxTrustOwnership = { ok: true; owns: LinuxTrustOwner } | { ok: false; er
 type LinuxCAKeyInspection =
   | { state: "missing" }
   | { state: "valid"; spki: Buffer }
-  | { state: "invalid"; error: string };
+  | { state: "invalid"; error: string; reason: "unreadable" | "unparseable" };
+
+function parseX509Certificate(pem: string): crypto.X509Certificate | null {
+  try {
+    return new crypto.X509Certificate(pem);
+  } catch {
+    return null;
+  }
+}
 
 function publicKeySpkiBytes(publicKey: crypto.KeyObject): Buffer | null {
   try {
@@ -1277,12 +1285,16 @@ function inspectLinuxCAKey(read: () => Buffer | null): LinuxCAKeyInspection {
   try {
     key = read();
   } catch (error: unknown) {
-    return { state: "invalid", error: trustErrorDetail(error) };
+    return { state: "invalid", error: trustErrorDetail(error), reason: "unreadable" };
   }
   if (key === null) return { state: "missing" };
   const spki = privateKeySpkiBytes(key.toString("utf-8"));
   return spki === null
-    ? { state: "invalid", error: `${CA_KEY_FILE} is not a usable private key` }
+    ? {
+        state: "invalid",
+        error: `${CA_KEY_FILE} is not a usable private key`,
+        reason: "unparseable",
+      }
     : { state: "valid", spki };
 }
 
@@ -1291,7 +1303,11 @@ function inspectStateDirCAKey(stateDir: string): LinuxCAKeyInspection {
   const opened = openTrustedStateDir(stateDir, { followSymlinks: false });
   if (opened.status === "missing") return { state: "missing" };
   if (opened.status !== "ok") {
-    return { state: "invalid", error: `Could not inspect ${CA_KEY_FILE}: ${opened.error}` };
+    return {
+      state: "invalid",
+      error: `Could not inspect ${CA_KEY_FILE}: ${opened.error}`,
+      reason: "unreadable",
+    };
   }
   try {
     return inspectLinuxCAKey(() => opened.handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES));
@@ -1319,21 +1335,14 @@ function linuxTrustOwner(
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) return { ok: false, error: history.error };
   const fingerprints = new Set(history.entries.map((entry) => entry.sha256));
-  if (caCertPem !== null) {
-    try {
-      fingerprints.add(canonicalFingerprint(new crypto.X509Certificate(caCertPem).fingerprint256));
-    } catch {
-      // An unparsable ca.pem identifies nothing; ca-key.pem and history still do.
-    }
-  }
-  const currentPem = caCertPem?.trim();
+  const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
+  if (currentCert) fingerprints.add(canonicalFingerprint(currentCert.fingerprint256));
   const keySpki = key.state === "valid" ? key.spki : null;
   const orphanSubjectAllowed =
     caCertPem === null && keySpki === null && history.entries.length === 0 && refreshPending;
   return {
     ok: true,
     owns(pem: string): boolean {
-      if (currentPem !== undefined && pem.trim() === currentPem) return true;
       let cert: crypto.X509Certificate;
       try {
         cert = new crypto.X509Certificate(pem);
@@ -1357,20 +1366,22 @@ type LinuxTrustSourceInspection =
 
 /**
  * Inspect a distro CA source without following links or blocking on special
- * files. A source that cannot be read stays unknown so callers never unlink
- * what they could not identify.
+ * files. Callers decide whether a source they cannot read stays unknown so
+ * they never unlink what they could not identify.
  */
-function inspectLinuxTrustSource(
-  config: LinuxCATrustConfig,
-  owns: LinuxTrustOwner
-): LinuxTrustSourceInspection {
+type LinuxTrustSourceRead =
+  | { state: "absent" }
+  | { state: "unknown"; error: string }
+  | { state: "file"; pem: string };
+
+function readLinuxTrustSource(config: LinuxCATrustConfig): LinuxTrustSourceRead {
   const dest = path.join(config.certDir, "portless-ca.crt");
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(dest);
   } catch (error: unknown) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return { state: "absent_or_other" };
+    if (code === "ENOENT" || code === "ENOTDIR") return { state: "absent" };
     return { state: "unknown", error: `Could not inspect ${dest}: ${trustErrorDetail(error)}` };
   }
   if (stat.isSymbolicLink() || !stat.isFile()) {
@@ -1378,7 +1389,17 @@ function inspectLinuxTrustSource(
   }
   const installed = readRegularFileBoundedNoFollow(dest, MAX_CA_CERT_BYTES);
   if (installed === undefined) return { state: "unknown", error: `Could not read ${dest}` };
-  return owns(installed) ? { state: "owned" } : { state: "absent_or_other" };
+  return { state: "file", pem: installed };
+}
+
+function inspectLinuxTrustSource(
+  config: LinuxCATrustConfig,
+  owns: LinuxTrustOwner
+): LinuxTrustSourceInspection {
+  const source = readLinuxTrustSource(config);
+  if (source.state === "absent") return { state: "absent_or_other" };
+  if (source.state === "unknown") return source;
+  return owns(source.pem) ? { state: "owned" } : { state: "absent_or_other" };
 }
 
 /** Split distro CA sources into owned ones and ones this directory cannot inspect. */
@@ -1411,10 +1432,72 @@ function linuxTrustBundleHasPortlessCA(config: LinuxCATrustConfig, owns: LinuxTr
       return true;
     }
     for (const match of bundle.matchAll(PEM_CERTIFICATE_PATTERN)) {
-      if (isPortlessLocalCAPem(match[0]) && owns(match[0])) return true;
+      if (owns(match[0])) return true;
     }
   }
   return false;
+}
+
+/**
+ * Whether a portless CA is installed in the distro sources or compiled
+ * bundles. With countUnreadable, a source or bundle that cannot be inspected
+ * also counts so callers fail closed instead of treating it as empty.
+ */
+function linuxTrustHasAnyPortlessCA(
+  configs: readonly LinuxCATrustConfig[],
+  activeConfig: LinuxCATrustConfig,
+  countUnreadable: boolean
+): boolean {
+  for (const config of configs) {
+    const source = readLinuxTrustSource(config);
+    if (source.state === "unknown" && countUnreadable) return true;
+    if (source.state === "file" && isPortlessLocalCAPem(source.pem)) return true;
+  }
+  for (const bundlePath of linuxTrustBundlePaths(activeConfig)) {
+    let bundle: string;
+    try {
+      bundle = fs.readFileSync(bundlePath, "utf-8");
+    } catch {
+      if (countUnreadable) return true;
+      continue;
+    }
+    for (const match of bundle.matchAll(PEM_CERTIFICATE_PATTERN)) {
+      if (isPortlessLocalCAPem(match[0])) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pick the ca-key.pem evidence that identifies the Linux CA. A parseable
+ * ca.pem already proves the certificate, so the key is not read. A missing
+ * ca.pem reads the key strictly: a corrupt or symlinked key fails closed. An
+ * unparsable ca.pem uses a valid key, fails closed on an unreadable key or a
+ * missing key while a portless CA is installed, and only ignores unparsable key
+ * text when no portless CA is installed, so leftover dummy files still clean up
+ * without hiding an installed CA.
+ */
+function linuxTrustKey(
+  caCertPem: string | null,
+  inspectKey: () => LinuxCAKeyInspection,
+  portlessCAInstalled: (countUnreadable: boolean) => boolean
+): LinuxCAKeyInspection {
+  if (caCertPem !== null && parseX509Certificate(caCertPem) !== null) return { state: "missing" };
+  const key = inspectKey();
+  if (caCertPem === null) return key;
+  if (key.state === "valid") return key;
+  if (key.state === "invalid" && key.reason === "unreadable") return key;
+  if (key.state === "invalid") {
+    // Unparsable key text only matters when a portless CA could still be trusted.
+    return portlessCAInstalled(true) ? key : { state: "missing" };
+  }
+  return portlessCAInstalled(false)
+    ? {
+        state: "invalid",
+        reason: "unreadable",
+        error: `${CA_CERT_FILE} cannot be parsed and ${CA_KEY_FILE} is missing`,
+      }
+    : key;
 }
 
 /**
@@ -1429,17 +1512,21 @@ function linuxTrustRemains(
   options: LinuxCATrustRemovalOptions | undefined,
   caCertPem: string | null
 ): boolean {
+  const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
+  const activeConfig = options?.activeConfig ?? getLinuxCATrustConfig(options?.osRelease);
   const owner = linuxTrustOwner(
     stateDir,
     caCertPem,
-    caCertPem === null ? inspectStateDirCAKey(stateDir) : { state: "missing" },
+    linuxTrustKey(
+      caCertPem,
+      () => inspectStateDirCAKey(stateDir),
+      (countUnreadable) => linuxTrustHasAnyPortlessCA(configs, activeConfig, countUnreadable)
+    ),
     isCATrustRefreshPending(stateDir)
   );
   if (!owner.ok) return true;
-  const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
   const sources = inspectLinuxTrustSources(configs, owner.owns);
   if (sources.owned.length > 0 || sources.unknown.length > 0) return true;
-  const activeConfig = options?.activeConfig ?? getLinuxCATrustConfig(options?.osRelease);
   return linuxTrustBundleHasPortlessCA(activeConfig, owner.owns);
 }
 
@@ -3621,9 +3708,11 @@ function untrustCALinuxWithHandle(
   const owner = linuxTrustOwner(
     handle.canonical,
     caCertPem,
-    caCertPem === null
-      ? inspectLinuxCAKey(() => handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES))
-      : { state: "missing" },
+    linuxTrustKey(
+      caCertPem,
+      () => inspectLinuxCAKey(() => handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES)),
+      (countUnreadable) => linuxTrustHasAnyPortlessCA(configs, activeConfig, countUnreadable)
+    ),
     handle.hasRegularFile(CA_TRUST_REFRESH_PENDING)
   );
   if (!owner.ok) return { removed: false, error: owner.error };
