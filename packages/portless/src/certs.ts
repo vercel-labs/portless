@@ -2988,17 +2988,19 @@ function retainReplacedMacOSCAs(
 function pruneStaleWindowsCAs(
   stateDir: string,
   currentCaCertPath: string | null,
-  options?: WindowsCAStoreOptions
+  options?: WindowsCAStoreOptions,
+  pruneOptions?: { preserveHistory?: boolean }
 ): { removed: boolean; errors: string[] } {
   return withCALock(stateDir, () =>
-    pruneStaleWindowsCAsUnlocked(stateDir, currentCaCertPath, options)
+    pruneStaleWindowsCAsUnlocked(stateDir, currentCaCertPath, options, pruneOptions)
   );
 }
 
 function pruneStaleWindowsCAsUnlocked(
   stateDir: string,
   currentCaCertPath: string | null,
-  options?: WindowsCAStoreOptions
+  options?: WindowsCAStoreOptions,
+  pruneOptions?: { preserveHistory?: boolean }
 ): { removed: boolean; errors: string[] } {
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) return { removed: false, errors: [history.error] };
@@ -3024,8 +3026,21 @@ function pruneStaleWindowsCAsUnlocked(
       );
     }
   }
-  const remaining = recorded.filter((entry) => !entry.sha1 || stillPresent.has(entry.sha256));
-  if (remaining.length !== recorded.length) {
+  const preserveHistory = Boolean(pruneOptions?.preserveHistory);
+  let changed = false;
+  const remaining: ReplacedCAEntry[] = [];
+  for (const entry of recorded) {
+    if (!entry.sha1 || stillPresent.has(entry.sha256)) {
+      remaining.push(entry);
+    } else if (preserveHistory) {
+      // Windows root was removed, but Linux NSS still needs sha256 until it prunes cleanly.
+      remaining.push({ sha256: entry.sha256 });
+      changed = true;
+    } else {
+      changed = true;
+    }
+  }
+  if (changed) {
     try {
       writeReplacedCAHistory(stateDir, remaining);
     } catch {
@@ -3706,22 +3721,24 @@ function ensureTrustWithCA(
   let stores = { ...initial.stores };
   if (initial.state === "trusted") {
     if (process.platform === "win32" || (process.platform === "linux" && isWSL())) {
-      // On WSL the NSS database and the Windows Root store share ca.history.json,
-      // so NSS pruning runs first and Windows only shrinks history once it is clean.
+      // On WSL the NSS database and the Windows Root store share ca.history.json.
+      // NSS pruning runs first; Windows pruning always removes replaced roots so
+      // an NSS failure cannot orphan Windows roots, while keeping sha256 rows
+      // intact until NSS verifies clean.
       const nssHint =
         process.platform === "linux" ? pruneStaleLinuxNSSHint(handle, caCertPem, linux) : undefined;
       let winCleanupHint: string | undefined;
-      if (nssHint === undefined) {
-        try {
-          const winOpts =
-            windows ?? (process.platform === "linux" ? wslWindowsCAStoreOptions() : undefined);
-          const pruned = pruneStaleWindowsCAs(stateDir, caCertPath, winOpts);
-          if (!pruned.removed) {
-            winCleanupHint = `Could not remove earlier portless CAs from the Windows Root store: ${pruned.errors.join("; ")}`;
-          }
-        } catch (err: unknown) {
-          winCleanupHint = `Could not remove earlier portless CAs from the Windows Root store: ${trustErrorDetail(err)}`;
+      try {
+        const winOpts =
+          windows ?? (process.platform === "linux" ? wslWindowsCAStoreOptions() : undefined);
+        const pruned = pruneStaleWindowsCAs(stateDir, caCertPath, winOpts, {
+          preserveHistory: nssHint !== undefined,
+        });
+        if (!pruned.removed) {
+          winCleanupHint = `Could not remove earlier portless CAs from the Windows Root store: ${pruned.errors.join("; ")}`;
         }
+      } catch (err: unknown) {
+        winCleanupHint = `Could not remove earlier portless CAs from the Windows Root store: ${trustErrorDetail(err)}`;
       }
       const combinedHint = [initial.hint, nssHint, winCleanupHint].filter(Boolean).join(" ");
       return {
@@ -3764,7 +3781,7 @@ function ensureTrustWithCA(
 
   let hint: string | undefined;
   let installed = false;
-  let deferredWSLWindowsPrune: (() => string | undefined) | undefined;
+  let deferredWSLWindowsPrune: ((preserveHistory: boolean) => string | undefined) | undefined;
 
   if (stores.system === "untrusted") {
     try {
@@ -3809,11 +3826,13 @@ function ensureTrustWithCA(
           } finally {
             fs.rmSync(stageDir, { recursive: true, force: true });
           }
-          // History rows are shared with NSS, so Windows pruning waits until the
-          // browser store is updated and its own cleanup has run.
-          deferredWSLWindowsPrune = () => {
+          // History rows are shared with NSS, so Windows pruning runs after the
+          // browser store step and keeps sha256 entries if NSS did not verify clean.
+          deferredWSLWindowsPrune = (preserveHistory: boolean) => {
             try {
-              const pruned = pruneStaleWindowsCAs(stateDir, caCertPath, windowsOptions);
+              const pruned = pruneStaleWindowsCAs(stateDir, caCertPath, windowsOptions, {
+                preserveHistory,
+              });
               return pruned.removed
                 ? undefined
                 : `Could not remove earlier portless CAs from the Windows Root store: ${pruned.errors.join("; ")}`;
@@ -3875,8 +3894,8 @@ function ensureTrustWithCA(
     }
   }
 
-  if (deferredWSLWindowsPrune && linuxNSSPrunedCleanly) {
-    const winCleanupHint = deferredWSLWindowsPrune();
+  if (deferredWSLWindowsPrune) {
+    const winCleanupHint = deferredWSLWindowsPrune(!linuxNSSPrunedCleanly);
     if (winCleanupHint) hint = hint ? `${hint} ${winCleanupHint}` : winCleanupHint;
   }
 

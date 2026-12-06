@@ -4174,4 +4174,71 @@ describe("untrustCA", () => {
     const entries = JSON.parse(fs.readFileSync(historyPath, "utf-8")) as unknown[];
     expect(entries).toHaveLength(41);
   });
+
+  it("prunes replaced Windows roots on WSL even when Linux NSS certutil is unavailable (#672)", () => {
+    const first = ensureCerts(tmpDir);
+    const firstCert = readCert(first.caPath);
+    const firstSha1 = firstCert.fingerprint.replace(/:/g, "").toLowerCase();
+    const firstSha256 = sha256Hex(firstCert);
+    const trustDir = path.join(tmpDir, "linux-trust");
+    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+    const nssDir = path.join(tmpDir, "nssdb");
+    fs.mkdirSync(trustDir);
+    fs.mkdirSync(nssDir);
+    fs.writeFileSync(path.join(nssDir, "cert9.db"), "");
+    const config = {
+      certDir: trustDir,
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [bundlePath],
+    };
+    const windowsStore = new Set<string>([firstSha1]);
+    const windows = {
+      command: "certutil.exe",
+      translatePath: (p: string) => p,
+      run: vi.fn((_command: string, args: string[]) => {
+        if (args[0] === "-store") {
+          return [...windowsStore]
+            .map((fingerprint) => `Cert Hash(sha1): ${fingerprint}`)
+            .join("\n");
+        }
+        if (args[0] === "-addstore") {
+          windowsStore.add(readCert(args[3]).fingerprint.replace(/:/g, "").toLowerCase());
+          return "";
+        }
+        if (args[0] === "-delstore") {
+          windowsStore.delete(args[3].toLowerCase());
+          return "";
+        }
+        return "";
+      }),
+    };
+
+    replaceCA(tmpDir, { tlds: ["test"] });
+    const currentCert = readCert(path.join(tmpDir, "ca.pem"));
+    const currentSha1 = currentCert.fingerprint.replace(/:/g, "").toLowerCase();
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      runUpdate: () => {
+        fs.copyFileSync(path.join(tmpDir, "ca.pem"), bundlePath);
+      },
+      nss: { database: nssDir, certutilPath: null },
+    };
+
+    const previousWsl = process.env.WSL_DISTRO_NAME;
+    process.env.WSL_DISTRO_NAME = "Ubuntu";
+    try {
+      const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux, windows }));
+      expect(result.state).toBe("installed");
+      expect(result.stores.browser).toBe("unavailable");
+      expect([...windowsStore]).toEqual([currentSha1]);
+      const history = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8")
+      ) as Array<{ sha256: string; sha1?: string }>;
+      expect(history).toEqual([{ sha256: firstSha256 }]);
+    } finally {
+      if (previousWsl === undefined) delete process.env.WSL_DISTRO_NAME;
+      else process.env.WSL_DISTRO_NAME = previousWsl;
+    }
+  });
 });
