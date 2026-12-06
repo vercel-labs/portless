@@ -20,6 +20,8 @@ import { attemptCATrustRemovalForCleanup } from "./clean-utils.js";
 import {
   CertIssuer,
   type CertIssuerOptions,
+  type LinuxNSSOptions,
+  type LinuxNSSRunner,
   type MacOSKeychainExec,
   type MacOSKeychainOptions,
   ensureCerts,
@@ -1544,6 +1546,59 @@ function simulateKeychain(isRoot: boolean, disappearOnDelete = false) {
   };
 }
 
+function nssNicknameFor(cert: crypto.X509Certificate): string {
+  return `portless Local CA ${cert.fingerprint256.replace(/:/g, "")}`;
+}
+
+/**
+ * In-memory Chrome/Chromium NSS database so NSS removal and inspection run on
+ * any platform without a real certutil.
+ */
+function simulateNSS({ failDelete = false }: { failDelete?: boolean } = {}) {
+  const entries = new Map<string, { pem: string; trust: string }>();
+  const run = vi.fn<LinuxNSSRunner>((_database, args, input) => {
+    const action = args[0];
+    const nicknameIndex = args.indexOf("-n");
+    const nickname = nicknameIndex >= 0 ? args[nicknameIndex + 1] : undefined;
+    if (action === "-L" && nickname === undefined) {
+      return [...entries].map(([name, entry]) => `${name}   ${entry.trust}`).join("\n");
+    }
+    if (action === "-L") {
+      const entry = nickname === undefined ? undefined : entries.get(nickname);
+      if (!entry) throw new Error("SEC_ERROR_BAD_DATABASE");
+      return entry.pem;
+    }
+    if (action === "-A" && nickname !== undefined && input !== undefined) {
+      const trustIndex = args.indexOf("-t");
+      entries.set(nickname, {
+        pem: input,
+        trust: trustIndex >= 0 ? (args[trustIndex + 1] ?? "C,,") : "C,,",
+      });
+      return "";
+    }
+    if (action === "-D" && nickname !== undefined) {
+      if (failDelete) throw new Error("certutil: could not delete certificate");
+      if (!entries.delete(nickname)) throw new Error("certutil: could not find certificate");
+      return "";
+    }
+    throw new Error(`Unexpected certutil invocation: ${args.join(" ")}`);
+  });
+  return {
+    nss: {
+      database: path.join(os.tmpdir(), "portless-fake-nssdb"),
+      certutilPath: "certutil",
+      run,
+    } satisfies LinuxNSSOptions,
+    run,
+    seed(cert: crypto.X509Certificate, trust = "C,,", nickname = nssNicknameFor(cert)) {
+      entries.set(nickname, { pem: cert.toString(), trust });
+    },
+    nicknames() {
+      return [...entries.keys()];
+    },
+  };
+}
+
 describe("macOS CA trust", () => {
   let tmpDir: string;
 
@@ -2297,6 +2352,14 @@ describe("Linux CA trust", () => {
     };
   }
 
+  /** Create a user NSS database the way Chrome does, including cert9.db. */
+  function createNSSDatabase(): string {
+    const nssdb = path.join(homeDir, ".pki", "nssdb");
+    fs.mkdirSync(nssdb, { recursive: true });
+    fs.writeFileSync(path.join(nssdb, "cert9.db"), "");
+    return nssdb;
+  }
+
   function installFakeCertutil(): void {
     writeCommand(
       "certutil",
@@ -2425,8 +2488,7 @@ describe("Linux CA trust", () => {
       const { certDir, bundlePath, config } = createTrustConfig();
       const installedCA = path.join(certDir, "portless-ca.crt");
       const pending = "ca.trust-refresh-pending";
-      const nssdb = path.join(homeDir, ".pki", "nssdb");
-      fs.mkdirSync(nssdb, { recursive: true });
+      const nssdb = createNSSDatabase();
       installFakeCertutil();
       const runUpdate = vi.fn(() => {
         expect(fs.readFileSync(path.join(victimDir, pending), "utf-8")).toBe("1\n");
@@ -2533,7 +2595,7 @@ describe("Linux CA trust", () => {
     "keeps system trust and hints about certutil when it is missing (#412)",
     () => {
       const { caPath } = ensureCerts(tmpDir);
-      fs.mkdirSync(path.join(homeDir, ".pki", "nssdb"), { recursive: true });
+      createNSSDatabase();
       const { bundlePath, config } = createTrustConfig();
       fs.writeFileSync(bundlePath, fs.readFileSync(caPath));
       const linux = { activeConfig: config, osRelease: "ID=ubuntu\n", envPath: "" };
@@ -2557,8 +2619,7 @@ describe("Linux CA trust", () => {
     "registers the CA in the Chrome NSS database and removes it again (#412)",
     () => {
       const { caPath } = ensureCerts(tmpDir);
-      const nssdb = path.join(homeDir, ".pki", "nssdb");
-      fs.mkdirSync(nssdb, { recursive: true });
+      const nssdb = createNSSDatabase();
       const { bundlePath, config } = createTrustConfig();
       fs.writeFileSync(bundlePath, fs.readFileSync(caPath));
       writeCommand("update-ca-certificates", "#!/bin/sh\nexit 0\n");
@@ -2596,8 +2657,7 @@ describe("Linux CA trust", () => {
     "refuses to execute certutil as root without a non-root user identity",
     () => {
       const { caPath } = ensureCerts(tmpDir);
-      const nssdb = path.join(homeDir, ".pki", "nssdb");
-      fs.mkdirSync(nssdb, { recursive: true });
+      createNSSDatabase();
       const { bundlePath, config } = createTrustConfig();
       fs.writeFileSync(bundlePath, fs.readFileSync(caPath));
       const sentinel = path.join(tmpDir, "certutil-ran-as-root");
@@ -2649,7 +2709,7 @@ describe("Linux CA trust", () => {
     "reports browser trust as unavailable when certutil fails to read the NSS database",
     () => {
       const { caPath } = ensureCerts(tmpDir);
-      fs.mkdirSync(path.join(homeDir, ".pki", "nssdb"), { recursive: true });
+      createNSSDatabase();
       const { bundlePath, config } = createTrustConfig();
       fs.writeFileSync(bundlePath, fs.readFileSync(caPath));
       writeCommand("certutil", "#!/bin/sh\necho SEC_ERROR_BAD_DATABASE >&2\nexit 1\n");
@@ -2748,6 +2808,144 @@ describe("untrustCA", () => {
     expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(other)]);
     expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(false);
   });
+
+  it("removes an untracked macOS keychain CA identified by ca-key.pem (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.loginKeychain, current);
+    keychain.seed(keychain.loginKeychain, other);
+    fs.rmSync(caPath);
+
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+
+    const untrust = vi.fn((stateDir: string) =>
+      withDarwin(() => untrustCA(stateDir, { macos: keychain.macos }))
+    );
+    const results = withDarwin(() =>
+      attemptCATrustRemovalForCleanup([tmpDir], untrust, (stateDir) =>
+        hasRemainingCATrust(stateDir, { macos: keychain.macos })
+      )
+    );
+
+    expect(untrust).toHaveBeenCalledExactlyOnceWith(tmpDir);
+    expect(results.get(tmpDir)).toEqual({ removed: true });
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(other)]);
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(false);
+  });
+
+  it("removes only this state directory's macOS keychain CA when ca.pem exists (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.loginKeychain, current);
+    keychain.seed(keychain.loginKeychain, other);
+
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+
+    expect(withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos }))).toEqual({
+      removed: true,
+    });
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(other)]);
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(false);
+  });
+
+  it("removes an owned macOS keychain CA when ca.pem is unparseable (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.loginKeychain, current);
+    keychain.seed(keychain.loginKeychain, other);
+    fs.writeFileSync(caPath, "");
+
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+
+    expect(withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos }))).toEqual({
+      removed: true,
+    });
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(other)]);
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(false);
+  });
+
+  it("keeps another state directory's macOS keychain CA with a different ca-key.pem (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.loginKeychain, other);
+    fs.rmSync(caPath);
+
+    const untrust = vi.fn((stateDir: string) =>
+      withDarwin(() => untrustCA(stateDir, { macos: keychain.macos }))
+    );
+    const results = withDarwin(() =>
+      attemptCATrustRemovalForCleanup([tmpDir], untrust, (stateDir) =>
+        hasRemainingCATrust(stateDir, { macos: keychain.macos })
+      )
+    );
+
+    expect(results.size).toBe(0);
+    expect(untrust).not.toHaveBeenCalled();
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(other)]);
+  });
+
+  it("ignores another state directory's keychain CA from an empty state dir (#672)", () => {
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.loginKeychain, other);
+
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(false);
+    expect(withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos }))).toEqual({
+      removed: true,
+    });
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(other)]);
+  });
+
+  it("keeps macOS identity when an SPKI-matched keychain CA survives removal (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.loginKeychain, current);
+    const run = keychain.exec.getMockImplementation()!;
+    keychain.exec.mockImplementation((command, args, options) => {
+      if (args[0] === "delete-certificate") {
+        throw new Error("SecKeychainItemDelete: permission denied");
+      }
+      return run(command, args, options);
+    });
+    fs.rmSync(caPath);
+
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+    expect(withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos })).removed).toBe(false);
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(current)]);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "fails closed on a symlinked ca-key.pem after ca.pem is deleted (#672)",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const current = readCert(caPath);
+      const keychain = simulateKeychain(false);
+      keychain.seed(keychain.loginKeychain, current);
+      const keyPath = path.join(tmpDir, "ca-key.pem");
+      fs.renameSync(keyPath, path.join(tmpDir, "key-target.pem"));
+      fs.symlinkSync(path.join(tmpDir, "key-target.pem"), keyPath);
+      fs.rmSync(caPath);
+
+      expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+      expect(withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos })).removed).toBe(false);
+      expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(current)]);
+      expect(fs.lstatSync(keyPath).isSymbolicLink()).toBe(true);
+    }
+  );
 
   it("fails closed on corrupt CA history after ca.pem is deleted", () => {
     ensureCerts(tmpDir);
@@ -2849,6 +3047,250 @@ describe("untrustCA", () => {
     expect(fs.readFileSync(installedCA, "utf-8")).toBe(otherPem);
     expect(runUpdate).not.toHaveBeenCalled();
     expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+  });
+
+  it("removes the Chrome NSS entry identified by ca-key.pem after ca.pem is deleted (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [path.join(tmpDir, "ca-certificates.crt")],
+    };
+    fs.writeFileSync(config.bundlePaths[0]!, "");
+    const nss = simulateNSS();
+    nss.seed(current);
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+    fs.rmSync(caPath);
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    expect(withPlatform("linux", () => untrustCA(tmpDir, { linux }))).toEqual({ removed: true });
+    expect(nss.nicknames()).toEqual([]);
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+  });
+
+  it("removes the Linux distro CA source and Chrome NSS entry after ca.pem is deleted (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const trustDir = path.join(tmpDir, "linux-trust");
+    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+    const installed = path.join(trustDir, "portless-ca.crt");
+    const config = {
+      certDir: trustDir,
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [bundlePath],
+    };
+    fs.mkdirSync(trustDir);
+    fs.copyFileSync(caPath, installed);
+    fs.copyFileSync(caPath, bundlePath);
+    const nss = simulateNSS();
+    nss.seed(current);
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+    fs.rmSync(caPath);
+    const runUpdate = vi.fn<(command: string) => void>(() => {
+      fs.writeFileSync(bundlePath, "");
+    });
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    const result = withPlatform("linux", () =>
+      untrustCA(tmpDir, { linux: { ...linux, runUpdate } })
+    );
+
+    expect(result).toEqual({ removed: true });
+    expect(fs.existsSync(installed)).toBe(false);
+    expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
+    expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+    expect(nss.nicknames()).toEqual([]);
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+  });
+
+  it("keeps Linux identity when the owned Chrome NSS entry cannot be deleted (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const nss = simulateNSS({ failDelete: true });
+    nss.seed(current);
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+    fs.rmSync(caPath);
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    const result = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toMatch(/certutil|could not delete/);
+    expect(nss.nicknames()).toEqual([nssNicknameFor(current)]);
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+  });
+
+  it("reports Linux NSS trust unremoved when certutil cannot be found (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const nssDir = path.join(tmpDir, "nssdb");
+    fs.mkdirSync(nssDir);
+    fs.writeFileSync(path.join(nssDir, "cert9.db"), "");
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      nss: { database: nssDir, certutilPath: null },
+    };
+    fs.rmSync(caPath);
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    const result = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toMatch(/certutil|libnss3-tools/);
+  });
+
+  it("leaves another profile's Chrome NSS entry untouched after ca.pem is deleted (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    const emptyDir = fs.mkdtempSync(path.join(tmpDir, "empty-profile-"));
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const nss = simulateNSS();
+    nss.seed(other);
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+    fs.rmSync(caPath);
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+    expect(withPlatform("linux", () => hasRemainingCATrust(emptyDir, { linux }))).toBe(false);
+    expect(withPlatform("linux", () => untrustCA(tmpDir, { linux }))).toEqual({ removed: true });
+    expect(withPlatform("linux", () => untrustCA(emptyDir, { linux }))).toEqual({ removed: true });
+    expect(nss.nicknames()).toEqual([nssNicknameFor(other)]);
+  });
+
+  it("keeps another profile's Chrome NSS CA when only a refresh marker proves distro ownership (#672)", () => {
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const otherCA = writeTestCA(otherDir);
+    const other = readCert(otherCA);
+    const trustDir = path.join(tmpDir, "linux-trust");
+    const installed = path.join(trustDir, "portless-ca.crt");
+    const config = {
+      certDir: trustDir,
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    fs.mkdirSync(trustDir);
+    fs.copyFileSync(otherCA, installed);
+    fs.writeFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "1\n");
+    const nss = simulateNSS();
+    nss.seed(other);
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+    const runUpdate = vi.fn<(command: string) => void>();
+
+    const result = withPlatform("linux", () =>
+      untrustCA(tmpDir, { linux: { ...linux, runUpdate } })
+    );
+
+    expect(result).toEqual({ removed: true });
+    expect(fs.existsSync(installed)).toBe(false);
+    expect(nss.nicknames()).toEqual([nssNicknameFor(other)]);
+    expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+  });
+
+  it("removes the owned Chrome NSS CA stored under the bare portless nickname (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const nss = simulateNSS();
+    nss.seed(current, "C,,", "portless Local CA");
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+    fs.rmSync(caPath);
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    expect(withPlatform("linux", () => untrustCA(tmpDir, { linux }))).toEqual({ removed: true });
+    expect(nss.nicknames()).toEqual([]);
+  });
+
+  it("skips an uninitialized NSS directory without failing cleanup (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const nssDir = path.join(tmpDir, "nssdb");
+    fs.mkdirSync(nssDir);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      runUpdate: () => undefined,
+      nss: { database: nssDir, certutilPath: null },
+    };
+    fs.rmSync(caPath);
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+    expect(withPlatform("linux", () => untrustCA(tmpDir, { linux }))).toEqual({ removed: true });
+  });
+
+  it("removes the Chrome NSS entry for an unparseable ca.pem identified by ca-key.pem (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const nss = simulateNSS();
+    nss.seed(current);
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      runUpdate: () => undefined,
+      nss: nss.nss,
+    };
+    fs.writeFileSync(caPath, "");
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    expect(withPlatform("linux", () => untrustCA(tmpDir, { linux }))).toEqual({ removed: true });
+    expect(nss.nicknames()).toEqual([]);
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+  });
+
+  it("fails closed on a corrupt ca-key.pem when a Chrome NSS entry remains (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const nss = simulateNSS();
+    nss.seed(current);
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+    fs.writeFileSync(caPath, "");
+    fs.writeFileSync(path.join(tmpDir, "ca-key.pem"), "not a private key", { mode: 0o600 });
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    const result = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toContain("ca-key.pem");
+    expect(nss.nicknames()).toEqual([nssNicknameFor(current)]);
   });
 
   it("removes the orphaned Linux CA source when a pending refresh marker proves ownership (#672)", () => {

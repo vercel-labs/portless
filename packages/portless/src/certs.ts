@@ -1064,12 +1064,30 @@ export interface LinuxCATrustConfig {
   bundlePaths?: string[];
 }
 
+/** Run or replace the Chrome/Chromium NSS database access for tests. */
+export type LinuxNSSRunner = (
+  database: string,
+  args: string[],
+  input: string | undefined,
+  certutilPath: string
+) => string;
+
+export type LinuxNSSOptions = {
+  /** NSS database path; null disables NSS handling. Defaults to the user database. */
+  database?: string | null;
+  /** certutil path; null reports the install hint. Defaults to a PATH lookup. */
+  certutilPath?: string | null;
+  /** Runner used instead of spawning certutil. */
+  run?: LinuxNSSRunner;
+};
+
 export interface LinuxCATrustOptions {
   activeConfig?: LinuxCATrustConfig;
   configs?: LinuxCATrustConfig[];
   runUpdate?: (command: string) => void;
   envPath?: string;
   osRelease?: string;
+  nss?: LinuxNSSOptions;
 }
 
 /** Options for removing Linux CA trust, including every distro layout to inspect. */
@@ -1234,10 +1252,17 @@ const PEM_CERTIFICATE_PATTERN =
 /** Decides whether a certificate in a Linux trust store belongs to a state directory. */
 type LinuxTrustOwner = (pem: string) => boolean;
 
-/** Ownership of the CA in Linux trust stores, or why it cannot be established. */
-type LinuxTrustOwnership = { ok: true; owns: LinuxTrustOwner } | { ok: false; error: string };
+/**
+ * Ownership of the CA in Linux trust stores, or why it cannot be established.
+ * `ownsCryptographically` drops the orphan-marker fallback so stores that keep
+ * a CA outside this directory's files, like the Chrome NSS database, never
+ * accept a bare portless subject as proof.
+ */
+type LinuxTrustOwnership =
+  | { ok: true; owns: LinuxTrustOwner; ownsCryptographically: LinuxTrustOwner }
+  | { ok: false; error: string };
 
-type LinuxCAKeyInspection =
+type CAKeyInspection =
   | { state: "missing" }
   | { state: "valid"; spki: Buffer }
   | { state: "invalid"; error: string; reason: "unreadable" | "unparseable" };
@@ -1280,7 +1305,7 @@ function privateKeySpkiBytes(pem: string): Buffer | null {
  * FIFOs, oversized files, and unreadable entries are refused instead of
  * followed, read, or silently treated as absent.
  */
-function inspectLinuxCAKey(read: () => Buffer | null): LinuxCAKeyInspection {
+function inspectCAKey(read: () => Buffer | null): CAKeyInspection {
   let key: Buffer | null;
   try {
     key = read();
@@ -1299,7 +1324,7 @@ function inspectLinuxCAKey(read: () => Buffer | null): LinuxCAKeyInspection {
 }
 
 /** Read ca-key.pem for read-only trust checks without following links. */
-function inspectStateDirCAKey(stateDir: string): LinuxCAKeyInspection {
+function inspectStateDirCAKey(stateDir: string): CAKeyInspection {
   const opened = openTrustedStateDir(stateDir, { followSymlinks: false });
   if (opened.status === "missing") return { state: "missing" };
   if (opened.status !== "ok") {
@@ -1310,7 +1335,7 @@ function inspectStateDirCAKey(stateDir: string): LinuxCAKeyInspection {
     };
   }
   try {
-    return inspectLinuxCAKey(() => opened.handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES));
+    return inspectCAKey(() => opened.handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES));
   } finally {
     opened.handle.close();
   }
@@ -1328,7 +1353,7 @@ function inspectStateDirCAKey(stateDir: string): LinuxCAKeyInspection {
 function linuxTrustOwner(
   stateDir: string,
   caCertPem: string | null,
-  key: LinuxCAKeyInspection,
+  key: CAKeyInspection,
   refreshPending: boolean
 ): LinuxTrustOwnership {
   if (key.state === "invalid") return { ok: false, error: key.error };
@@ -1340,22 +1365,24 @@ function linuxTrustOwner(
   const keySpki = key.state === "valid" ? key.spki : null;
   const orphanSubjectAllowed =
     caCertPem === null && keySpki === null && history.entries.length === 0 && refreshPending;
+  const matches = (pem: string, allowOrphanSubject: boolean): boolean => {
+    let cert: crypto.X509Certificate;
+    try {
+      cert = new crypto.X509Certificate(pem);
+    } catch {
+      return false;
+    }
+    if (fingerprints.has(canonicalFingerprint(cert.fingerprint256))) return true;
+    if (keySpki !== null) {
+      const certSpki = certificateSpkiBytes(pem);
+      return certSpki !== null && certSpki.equals(keySpki);
+    }
+    return allowOrphanSubject && orphanSubjectAllowed && hasPortlessCACommonName(cert);
+  };
   return {
     ok: true,
-    owns(pem: string): boolean {
-      let cert: crypto.X509Certificate;
-      try {
-        cert = new crypto.X509Certificate(pem);
-      } catch {
-        return false;
-      }
-      if (fingerprints.has(canonicalFingerprint(cert.fingerprint256))) return true;
-      if (keySpki !== null) {
-        const certSpki = certificateSpkiBytes(pem);
-        return certSpki !== null && certSpki.equals(keySpki);
-      }
-      return orphanSubjectAllowed && hasPortlessCACommonName(cert);
-    },
+    owns: (pem) => matches(pem, true),
+    ownsCryptographically: (pem) => matches(pem, false),
   };
 }
 
@@ -1479,9 +1506,9 @@ function linuxTrustHasAnyPortlessCA(
  */
 function linuxTrustKey(
   caCertPem: string | null,
-  inspectKey: () => LinuxCAKeyInspection,
+  inspectKey: () => CAKeyInspection,
   portlessCAInstalled: (countUnreadable: boolean) => boolean
-): LinuxCAKeyInspection {
+): CAKeyInspection {
   if (caCertPem !== null && parseX509Certificate(caCertPem) !== null) return { state: "missing" };
   const key = inspectKey();
   if (caCertPem === null) return key;
@@ -1501,11 +1528,27 @@ function linuxTrustKey(
 }
 
 /**
+ * Evidence that a portless CA could still be trusted: distro sources, compiled
+ * bundles, or the Chrome/Chromium NSS database. A corrupt ca-key.pem fails
+ * closed whenever any of them shows a portless CA installed.
+ */
+function linuxPortlessCAInstalled(
+  configs: readonly LinuxCATrustConfig[],
+  activeConfig: LinuxCATrustConfig,
+  nss?: LinuxNSSOptions,
+  envPath?: string
+): (countUnreadable: boolean) => boolean {
+  return (countUnreadable) =>
+    linuxTrustHasAnyPortlessCA(configs, activeConfig, countUnreadable) ||
+    linuxNSSHasPortlessCA(nss, envPath);
+}
+
+/**
  * Whether Linux CA trust for this state directory is still installed: a distro
- * CA source it owns, a compiled bundle that still carries it, or a source or
- * bundle that cannot be inspected. Uses the same ownership and fail-closed
- * rules as untrustCALinux so clean and sudo retries never report a removal the
- * system did not complete.
+ * CA source it owns, a compiled bundle that still carries it, a Chrome/Chromium
+ * NSS entry it owns, or a source or bundle that cannot be inspected. Uses the
+ * same ownership and fail-closed rules as untrustCALinux so clean and sudo
+ * retries never report a removal the system did not complete.
  */
 function linuxTrustRemains(
   stateDir: string,
@@ -1514,20 +1557,24 @@ function linuxTrustRemains(
 ): boolean {
   const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
   const activeConfig = options?.activeConfig ?? getLinuxCATrustConfig(options?.osRelease);
+  const nss = options?.nss;
   const owner = linuxTrustOwner(
     stateDir,
     caCertPem,
     linuxTrustKey(
       caCertPem,
       () => inspectStateDirCAKey(stateDir),
-      (countUnreadable) => linuxTrustHasAnyPortlessCA(configs, activeConfig, countUnreadable)
+      linuxPortlessCAInstalled(configs, activeConfig, nss, options?.envPath)
     ),
     isCATrustRefreshPending(stateDir)
   );
   if (!owner.ok) return true;
   const sources = inspectLinuxTrustSources(configs, owner.owns);
   if (sources.owned.length > 0 || sources.unknown.length > 0) return true;
-  return linuxTrustBundleHasPortlessCA(activeConfig, owner.owns);
+  return (
+    linuxTrustBundleHasPortlessCA(activeConfig, owner.owns) ||
+    linuxNSSRemains(owner.ownsCryptographically, nss, options?.envPath)
+  );
 }
 
 function isDirectory(dirPath: string): boolean {
@@ -1538,6 +1585,23 @@ function isDirectory(dirPath: string): boolean {
   }
 }
 
+const NSS_DATABASE_FILES = ["cert9.db", "cert8.db"] as const;
+
+/**
+ * A directory only counts as an NSS database once Chrome created its database
+ * file. An empty `~/.pki/nssdb` left behind by other tools must not make trust
+ * removal fail closed when certutil is missing.
+ */
+function isInitializedNSSDatabase(dirPath: string): boolean {
+  return NSS_DATABASE_FILES.some((name) => {
+    try {
+      return fs.lstatSync(path.join(dirPath, name)).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
 function linuxNSSDatabase(): string | undefined {
   const home = resolveUserHome();
   const xdgDataHome = process.env.XDG_DATA_HOME?.trim();
@@ -1546,7 +1610,9 @@ function linuxNSSDatabase(): string | undefined {
     ...(xdgDataHome ? [path.join(xdgDataHome, "pki", "nssdb")] : []),
     path.join(home, ".local", "share", "pki", "nssdb"),
   ];
-  return candidates.find(isDirectory);
+  return candidates.find(
+    (candidate) => isDirectory(candidate) && isInitializedNSSDatabase(candidate)
+  );
 }
 
 function nssInstallHint(database?: string): string {
@@ -1626,8 +1692,10 @@ function nssCertutil(
   database: string,
   args: string[],
   input?: string,
-  certutilPath = "certutil"
+  certutilPath = "certutil",
+  run?: LinuxNSSRunner
 ): string {
+  if (run) return run(database, args, input, certutilPath);
   const options = { encoding: "utf-8" as const, stdio: "pipe" as const, timeout: 15_000, input };
   if (process.getuid?.() === 0) {
     const identity = resolveRootNSSDrop(database);
@@ -1664,10 +1732,14 @@ type NSSAccess =
   | { status: "unavailable"; reason: string; hint: string }
   | { status: "ready"; database: string; certutilPath: string };
 
-function resolveNSSAccess(envPath?: string): NSSAccess {
-  const database = linuxNSSDatabase();
+function resolveNSSAccess(envPath?: string, nss?: LinuxNSSOptions): NSSAccess {
+  if (process.platform !== "linux") return { status: "not-applicable" };
+  const database = nss?.database === undefined ? linuxNSSDatabase() : (nss.database ?? undefined);
   if (!database) return { status: "not-applicable" };
-  if (process.getuid?.() === 0) {
+  // Test runners model the database themselves; real directories need the
+  // database file Chrome writes before they are treated as installed.
+  if (!nss?.run && !isInitializedNSSDatabase(database)) return { status: "not-applicable" };
+  if (!nss?.run && process.getuid?.() === 0) {
     try {
       resolveRootNSSDrop(database);
     } catch (error: unknown) {
@@ -1679,7 +1751,10 @@ function resolveNSSAccess(envPath?: string): NSSAccess {
       };
     }
   }
-  const certutilPath = resolveExecutable("certutil", envPath);
+  const certutilPath =
+    nss?.certutilPath === null
+      ? null
+      : (nss?.certutilPath ?? resolveExecutable("certutil", envPath));
   if (!certutilPath) {
     const hint = nssInstallHint(database);
     return { status: "unavailable", reason: hint, hint };
@@ -1690,15 +1765,16 @@ function resolveNSSAccess(envPath?: string): NSSAccess {
 /** Inspect whether Chrome/Chromium trusts the CA through its user NSS database. */
 function inspectLinuxNSSStore(
   caCertPem: string,
-  envPath?: string
+  envPath?: string,
+  nss?: LinuxNSSOptions
 ): { state: BrowserTrustStoreState; hint?: string } {
-  const access = resolveNSSAccess(envPath);
+  const access = resolveNSSAccess(envPath, nss);
   if (access.status === "not-applicable") return { state: "not-applicable" };
   if (access.status === "unavailable") return { state: "unavailable", hint: access.hint };
 
   try {
     const nickname = nssNickname(caCertPem);
-    const listing = nssCertutil(access.database, ["-L"], undefined, access.certutilPath);
+    const listing = nssCertutil(access.database, ["-L"], undefined, access.certutilPath, nss?.run);
     const flags = nssTrustFlagsForNickname(listing, nickname);
     if (!flags?.split(",")[0].includes("C")) {
       return { state: "untrusted", hint: "Run: portless trust" };
@@ -1707,7 +1783,8 @@ function inspectLinuxNSSStore(
       access.database,
       ["-L", "-n", nickname, "-a"],
       undefined,
-      access.certutilPath
+      access.certutilPath,
+      nss?.run
     );
     const expected = new crypto.X509Certificate(caCertPem).fingerprint256;
     if (new crypto.X509Certificate(pem).fingerprint256 === expected) {
@@ -1725,9 +1802,10 @@ function inspectLinuxNSSStore(
 
 function installLinuxNSSStore(
   caCertPem: string,
-  envPath?: string
+  envPath?: string,
+  nss?: LinuxNSSOptions
 ): { state: BrowserTrustStoreState; error?: string } {
-  const access = resolveNSSAccess(envPath);
+  const access = resolveNSSAccess(envPath, nss);
   if (access.status === "not-applicable") return { state: "not-applicable" };
   if (access.status === "unavailable") return { state: "unavailable", error: access.reason };
   try {
@@ -1735,7 +1813,8 @@ function installLinuxNSSStore(
       access.database,
       ["-A", "-n", nssNickname(caCertPem), "-t", "C,,"],
       caCertPem,
-      access.certutilPath
+      access.certutilPath,
+      nss?.run
     );
   } catch (error: unknown) {
     return {
@@ -1743,30 +1822,102 @@ function installLinuxNSSStore(
       error: error instanceof Error ? error.message : String(error),
     };
   }
-  return inspectLinuxNSSStore(caCertPem, envPath);
+  return inspectLinuxNSSStore(caCertPem, envPath, nss);
 }
 
-const PORTLESS_NSS_NICKNAME = new RegExp(`^${CA_COMMON_NAME} [0-9A-Fa-f]{64}$`);
+/** Nicknames portless installs: the bare CN and `<CN> <cert sha256 hex>`. */
+const PORTLESS_NSS_NICKNAME = new RegExp(`^${CA_COMMON_NAME}(?: [0-9a-f]+)?$`, "i");
 
-function removeLinuxNSSStore(caCertPath: string): { removed: boolean; error?: string } {
-  const access = resolveNSSAccess();
+type LinuxNSSInstalledCert = { nickname: string; pem: string };
+
+/** Export every portless CA installed in the user NSS database Chrome reads. */
+function listLinuxNSSPortlessCerts(
+  access: Extract<NSSAccess, { status: "ready" }>,
+  nss?: LinuxNSSOptions
+): LinuxNSSInstalledCert[] {
+  const listing = nssCertutil(access.database, ["-L"], undefined, access.certutilPath, nss?.run);
+  const certs: LinuxNSSInstalledCert[] = [];
+  for (const line of listing.split(/\r?\n/)) {
+    const match = NSS_TRUST_LINE.exec(line.trim());
+    const nickname = match?.[1].trim();
+    if (!nickname || !PORTLESS_NSS_NICKNAME.test(nickname)) continue;
+    if (certs.some((cert) => cert.nickname === nickname)) continue;
+    certs.push({
+      nickname,
+      pem: nssCertutil(
+        access.database,
+        ["-L", "-n", nickname, "-a"],
+        undefined,
+        access.certutilPath,
+        nss?.run
+      ),
+    });
+  }
+  return certs;
+}
+
+/**
+ * Whether the Chrome/Chromium NSS database still carries a portless CA this
+ * state directory owns. Missing certutil or an unreadable database fails closed
+ * when the caller cannot prove otherwise.
+ */
+function linuxNSSRemains(owns: LinuxTrustOwner, nss?: LinuxNSSOptions, envPath?: string): boolean {
+  const access = resolveNSSAccess(envPath, nss);
+  if (access.status === "not-applicable") return false;
+  if (access.status === "unavailable") return true;
+  try {
+    return listLinuxNSSPortlessCerts(access, nss).some((cert) => owns(cert.pem));
+  } catch {
+    return true;
+  }
+}
+
+/** Whether any portless CA is installed in the user NSS database. */
+function linuxNSSHasPortlessCA(nss?: LinuxNSSOptions, envPath?: string): boolean {
+  const access = resolveNSSAccess(envPath, nss);
+  if (access.status !== "ready") return false;
+  try {
+    return listLinuxNSSPortlessCerts(access, nss).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove the Chrome/Chromium NSS entries this state directory owns and verify
+ * they are gone. An NSS database that exists but cannot be inspected keeps the
+ * removal failed so clean never reports a CA removed while the browser still
+ * trusts it, and a certificate another state directory installed is left alone.
+ */
+function removeOwnedLinuxNSSCerts(
+  owns: LinuxTrustOwner,
+  nss?: LinuxNSSOptions,
+  envPath?: string
+): { removed: boolean; error?: string } {
+  const access = resolveNSSAccess(envPath, nss);
   if (access.status === "not-applicable") return { removed: true };
   if (access.status === "unavailable") return { removed: false, error: access.reason };
   try {
-    const currentNickname = nssNickname(fs.readFileSync(caCertPath, "utf-8"));
-    const listing = nssCertutil(access.database, ["-L"], undefined, access.certutilPath);
-    const nicknames = new Set<string>();
-    for (const line of listing.split(/\r?\n/)) {
-      const match = NSS_TRUST_LINE.exec(line.trim());
-      const name = match?.[1].trim();
-      if (name && (name === currentNickname || PORTLESS_NSS_NICKNAME.test(name))) {
-        nicknames.add(name);
-      }
+    const owned = listLinuxNSSPortlessCerts(access, nss).filter((cert) => owns(cert.pem));
+    for (const cert of owned) {
+      nssCertutil(
+        access.database,
+        ["-D", "-n", cert.nickname],
+        undefined,
+        access.certutilPath,
+        nss?.run
+      );
     }
-    for (const nickname of nicknames) {
-      nssCertutil(access.database, ["-D", "-n", nickname], undefined, access.certutilPath);
-    }
-    return { removed: true };
+    if (owned.length === 0) return { removed: true };
+    const remaining = listLinuxNSSPortlessCerts(access, nss).filter((cert) => owns(cert.pem));
+    return remaining.length === 0
+      ? { removed: true }
+      : {
+          removed: false,
+          error: `Portless CA entries remain in the Chrome/Chromium NSS database: ${remaining
+            .map((cert) => cert.nickname)
+            .join(", ")}`,
+        };
   } catch (error: unknown) {
     return { removed: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -2516,11 +2667,6 @@ function canonicalFingerprint(fingerprint: string): string {
   return fingerprint.replace(/:/g, "").toUpperCase();
 }
 
-function readCertificateSha256(certPath: string): string {
-  const cert = new crypto.X509Certificate(fs.readFileSync(certPath));
-  return canonicalFingerprint(cert.fingerprint256);
-}
-
 function tryReadCertificateFingerprints(certPath: string): ReplacedCAEntry | undefined {
   const pem = readRegularFileBoundedNoFollow(certPath, MAX_CA_CERT_BYTES);
   if (!pem) return undefined;
@@ -2897,6 +3043,41 @@ function pruneStaleMacOSCAs(
   withCALock(stateDir, () => pruneStaleMacOSCAsUnlocked(stateDir, caCertPath, options));
 }
 
+/**
+ * Ownership predicate for macOS keychain CAs. A keychain copy belongs to this
+ * state directory when its SHA-256 matches ca.pem or ca.history.json, or when
+ * its public key matches ca-key.pem. ca-key.pem is read only when ca.pem is
+ * absent or unparseable. A symlinked or unreadable key fails closed; corrupt
+ * key text fails closed only while a portless CA is present in the keychain, so
+ * leftover dummy files still clean up and an empty profile never claims another
+ * directory's CA.
+ */
+function macOSKeychainOwner(
+  stateDir: string,
+  caCertPem: string | null,
+  present: readonly MacOSKeychainCert[]
+): { ok: true; owns: (cert: MacOSKeychainCert) => boolean } | { ok: false; error: string } {
+  const history = inspectReplacedCAHistory(stateDir);
+  if (!history.ok) return { ok: false, error: history.error };
+  const fingerprints = new Set(history.entries.map((entry) => entry.sha256));
+  const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
+  if (currentCert) fingerprints.add(canonicalFingerprint(currentCert.fingerprint256));
+  const key: CAKeyInspection = currentCert ? { state: "missing" } : inspectStateDirCAKey(stateDir);
+  if (key.state === "invalid" && (key.reason === "unreadable" || present.length > 0)) {
+    return { ok: false, error: key.error };
+  }
+  const keySpki = key.state === "valid" ? key.spki : null;
+  return {
+    ok: true,
+    owns(cert: MacOSKeychainCert): boolean {
+      if (fingerprints.has(cert.sha256)) return true;
+      if (keySpki === null) return false;
+      const certSpki = certificateSpkiBytes(cert.pem);
+      return certSpki !== null && certSpki.equals(keySpki);
+    },
+  };
+}
+
 function pruneStaleMacOSCAsUnlocked(
   stateDir: string,
   caCertPath: string | null,
@@ -2904,13 +3085,19 @@ function pruneStaleMacOSCAsUnlocked(
 ): void {
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) throw new Error(history.error);
-  const currentSha256 = caCertPath ? readCertificateSha256(caCertPath) : undefined;
+  const caCertPem = caCertPath
+    ? (readRegularFileBoundedNoFollow(caCertPath, MAX_CA_CERT_BYTES) ?? null)
+    : null;
+  const current = caCertPath === null ? undefined : tryReadCertificateFingerprints(caCertPath);
+  const currentSha256 = current?.sha256;
   const recorded = history.entries.filter((entry) => entry.sha256 !== currentSha256);
-  if (recorded.length === 0) return;
+  const currentParseable = caCertPem !== null && parseX509Certificate(caCertPem) !== null;
+  if (recorded.length === 0 && currentParseable) return;
   const initial = listMacOSKeychainCAs(options);
   if (initial.errors.length > 0) throw new Error(initial.errors.join("; "));
-  const replaced = new Set(recorded.map((entry) => entry.sha256));
-  const stale = initial.certs.filter((cert) => replaced.has(cert.sha256));
+  const owner = macOSKeychainOwner(stateDir, caCertPem, initial.certs);
+  if (!owner.ok) throw new Error(owner.error);
+  const stale = initial.certs.filter((cert) => cert.sha256 !== currentSha256 && owner.owns(cert));
   if (stale.length === 0) {
     retainReplacedMacOSCAs(stateDir, recorded, initial.certs);
     return;
@@ -2932,7 +3119,7 @@ function pruneStaleMacOSCAsUnlocked(
   if (after.errors.length === 0) {
     retainReplacedMacOSCAs(stateDir, recorded, after.certs);
   }
-  const remaining = after.certs.filter((cert) => replaced.has(cert.sha256));
+  const remaining = after.certs.filter((cert) => cert.sha256 !== currentSha256 && owner.owns(cert));
   if (!isRoot && remaining.some((cert) => cert.keychain === systemKeychain)) {
     throw elevationError(errors);
   }
@@ -3073,7 +3260,7 @@ function inspectTrustWithCA(
   if (linuxCA) {
     const { caCertPem, refreshPending, linux } = linuxCA;
     const config = linux?.activeConfig ?? getLinuxCATrustConfig(linux?.osRelease);
-    const browser = inspectLinuxNSSStore(caCertPem, linux?.envPath);
+    const browser = inspectLinuxNSSStore(caCertPem, linux?.envPath, linux?.nss);
 
     if (!isCATrustedLinux(caCertPem, config, refreshPending)) {
       const nixos = detectLinuxDistro(linux?.osRelease) === "nixos";
@@ -3377,9 +3564,9 @@ function ensureTrustWithCA(
   }
 
   if (process.platform === "linux" && stores.system === "trusted") {
-    const browser = inspectLinuxNSSStore(caCertPem, linux?.envPath);
+    const browser = inspectLinuxNSSStore(caCertPem, linux?.envPath, linux?.nss);
     if (browser.state === "untrusted") {
-      const result = installLinuxNSSStore(caCertPem, linux?.envPath);
+      const result = installLinuxNSSStore(caCertPem, linux?.envPath, linux?.nss);
       if (result.state === "trusted") {
         stores = { ...stores, browser: "trusted" };
         installed = true;
@@ -3406,11 +3593,12 @@ export function isCATrustRefreshPending(stateDir: string): boolean {
 /**
  * Check whether the current CA or a CA this state directory replaced remains in
  * a trust store. macOS keychain copies are matched against this directory's
- * history so another state directory's CA does not keep these identity files.
- * On Linux the distro CA sources and compiled bundles are inspected so a
- * deleted ca.pem does not hide installed trust, failing closed when they cannot
- * be read. Uninspectable history fails closed so a failed cleanup keeps its
- * identity files.
+ * history and, when ca.pem is missing or unparseable, against ca-key.pem so
+ * another state directory's CA does not keep these identity files. On Linux the
+ * distro CA sources, compiled bundles, and Chrome/Chromium NSS database are
+ * inspected so a deleted ca.pem does not hide installed trust, failing closed
+ * when they cannot be read. Uninspectable history fails closed so a failed
+ * cleanup keeps its identity files.
  */
 export function hasRemainingCATrust(
   stateDir: string,
@@ -3424,9 +3612,15 @@ export function hasRemainingCATrust(
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) return true;
   const caCertPath = path.join(stateDir, CA_CERT_FILE);
-  const hasCA = fileExists(caCertPath);
+  const caCertPem = fileExists(caCertPath)
+    ? (readRegularFileBoundedNoFollow(caCertPath, MAX_CA_CERT_BYTES) ?? null)
+    : null;
+  const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
 
-  if (hasCA) {
+  // A store probe needs a readable certificate. With a missing or corrupt
+  // ca.pem the ownership checks below decide instead, so a corrupt file never
+  // leaves every store "unavailable" and blocks cleanup forever.
+  if (currentCert !== null) {
     const { stores } = inspectTrust(stateDir, options);
     if (
       stores.system === "trusted" ||
@@ -3438,22 +3632,23 @@ export function hasRemainingCATrust(
     }
   }
   if (process.platform === "linux") {
-    const currentPem = hasCA
-      ? (readRegularFileBoundedNoFollow(caCertPath, MAX_CA_CERT_BYTES) ?? null)
-      : null;
-    if (linuxTrustRemains(stateDir, options?.linux, currentPem)) return true;
+    if (linuxTrustRemains(stateDir, options?.linux, caCertPem)) return true;
   }
   if (process.platform === "darwin") {
+    const currentSha256 = currentCert
+      ? canonicalFingerprint(currentCert.fingerprint256)
+      : undefined;
     const tracked = new Set(history.entries.map((entry) => entry.sha256));
-    if (hasCA) {
-      const current = tryReadCertificateFingerprints(caCertPath);
-      if (!current) return true;
-      tracked.add(current.sha256);
-    }
-    if (tracked.size === 0) return false;
+    if (currentSha256) tracked.add(currentSha256);
+    const currentParseable = currentCert !== null;
+    if (tracked.size === 0 && currentParseable) return false;
     const { certs, errors } = listMacOSKeychainCAs(options?.macos);
     if (errors.length > 0) return true;
-    return certs.some((cert) => tracked.has(cert.sha256));
+    if (certs.some((cert) => tracked.has(cert.sha256))) return true;
+    // A missing or unparseable ca.pem leaves ca-key.pem as the only proof of
+    // which keychain copy still trusts this directory's CA.
+    const owner = macOSKeychainOwner(stateDir, caCertPem, certs);
+    return owner.ok ? certs.some((cert) => owner.owns(cert)) : true;
   }
   if (process.platform === "win32" || (process.platform === "linux" && isWSL())) {
     const recorded = history.entries.filter((entry) => Boolean(entry.sha1));
@@ -3479,11 +3674,12 @@ export function hasRemainingCATrust(
 
 /**
  * Remove CA trust that outlives a deleted ca.pem without touching another state
- * directory's CA: macOS keychain certs and Windows roots are pruned only by the
- * fingerprints recorded in this state directory's history, and Linux removes
- * the distro CA source (with or without a refresh marker) so `clean` never
- * reports the CA removed while the distro bundle still trusts it. Call under
- * `withCALock`.
+ * directory's CA: macOS keychain certs, Linux distro sources and bundles, and
+ * Linux Chrome/Chromium NSS entries are matched by this state directory's
+ * history fingerprints or by the public key in ca-key.pem, Windows roots by the
+ * fingerprints recorded in history, and Linux removes the distro CA source
+ * (with or without a refresh marker) so `clean` never reports the CA removed
+ * while a trust store still trusts it. Call under `withCALock`.
  */
 function removeCATrustWithoutCertUnlocked(
   stateDir: string,
@@ -3497,8 +3693,7 @@ function removeCATrustWithoutCertUnlocked(
   if (!history.ok) return { removed: false, error: history.error };
   try {
     if (process.platform === "darwin") {
-      pruneStaleMacOSCAsUnlocked(stateDir, null, options?.macos);
-      return { removed: true };
+      return untrustCAMacOSScoped(stateDir, null, options?.macos);
     }
     const runningInWSL = isWSL();
     if (process.platform === "linux") {
@@ -3580,19 +3775,11 @@ export function untrustCA(
   const runRemoval = (): { removed: boolean; error?: string } => {
     let result: { removed: boolean; error?: string };
     if (process.platform === "darwin") {
-      result = untrustCAMacOS(caCertPath, options?.macos);
+      result = untrustCAMacOSScoped(canonicalStateDir, caCertPath, options?.macos);
     } else if (process.platform === "linux") {
       result = runningInWSL
-        ? untrustCAWSL(canonicalStateDir, caCertPath, options?.windows)
-        : untrustCALinux(stateDir);
-      const nss = removeLinuxNSSStore(caCertPath);
-      if (!nss.removed) {
-        const combined = [result.error, nss.error].filter(Boolean).join("; ");
-        result = {
-          removed: false,
-          error: combined || "Could not remove the portless CA from the Chrome NSS store",
-        };
-      }
+        ? untrustCAWSL(canonicalStateDir, caCertPath, options?.windows, options?.linux)
+        : untrustCALinux(stateDir, options?.linux);
     } else if (process.platform === "win32") {
       const currentRes = untrustWindowsCA(caCertPath, options?.windows);
       const historyRes = pruneStaleWindowsCAs(canonicalStateDir, caCertPath, options?.windows);
@@ -3628,6 +3815,62 @@ export function untrustCA(
 }
 
 /** Remove matching local CAs and verify that macOS no longer trusts the current CA. */
+/**
+ * Remove only the keychain copies this state directory owns, identified by
+ * ca.pem's SHA-256, ca.history.json's SHA-256, or ca-key.pem's public key when
+ * ca.pem is missing or unparseable. Another state directory's CA survives, and
+ * the removal is reported only after the owned copies are verified gone. Trust
+ * settings are cleared directly only for a ca.pem that parses as X.509.
+ */
+function untrustCAMacOSScoped(
+  stateDir: string,
+  caCertPath: string | null,
+  options?: MacOSKeychainOptions
+): { removed: boolean; error?: string } {
+  const caCertPem = caCertPath
+    ? (readRegularFileBoundedNoFollow(caCertPath, MAX_CA_CERT_BYTES) ?? null)
+    : null;
+  const initial = listMacOSKeychainCAs(options);
+  const errors = [...initial.errors];
+  const owner = macOSKeychainOwner(stateDir, caCertPem, initial.certs);
+  if (!owner.ok) return { removed: false, error: [owner.error, ...errors].join("; ") };
+  const owned = initial.certs.filter((cert) => owner.owns(cert));
+  errors.push(...removeMacOSKeychainCerts(owned, options));
+  const current = caCertPath === null ? undefined : tryReadCertificateFingerprints(caCertPath);
+  if (
+    current &&
+    caCertPath !== null &&
+    !initial.certs.some((cert) => cert.sha256 === current.sha256)
+  ) {
+    removeMacOSTrustSettingsForPem(caCertPath, options, errors);
+  }
+
+  const after = listMacOSKeychainCAs(options);
+  errors.push(...after.errors);
+  if (after.errors.length > 0) {
+    return { removed: false, error: errors.join("; ") };
+  }
+  const remaining = after.certs.filter((cert) => owner.owns(cert));
+  if (remaining.length > 0) {
+    const keychains = [...new Set(remaining.map((cert) => cert.keychain))];
+    const systemKeychain = options?.systemKeychain ?? SYSTEM_KEYCHAIN_PATH;
+    const hint = !isMacOSRoot(options) && keychains.includes(systemKeychain) ? " (try sudo)" : "";
+    const detail = `${CA_COMMON_NAME} certificates remain in ${keychains.join(", ")}${hint}`;
+    return { removed: false, error: [detail, ...errors].join("; ") };
+  }
+  const stillTrusted =
+    current !== undefined && caCertPath !== null && isCATrustedMacOS(caCertPath, options);
+  if (stillTrusted) {
+    return {
+      removed: false,
+      error: errors.join("; ") || "Could not remove CA from keychain (try sudo)",
+    };
+  }
+  if (errors.length > 0) return { removed: false, error: errors.join("; ") };
+  return { removed: true };
+}
+
+/** Remove every portless-named CA from the keychains, used by direct callers. */
 export function untrustCAMacOS(
   caCertPath: string,
   options?: MacOSKeychainOptions
@@ -3635,13 +3878,12 @@ export function untrustCAMacOS(
   const initial = listMacOSKeychainCAs(options);
   const errors = [...initial.errors, ...removeMacOSKeychainCerts(initial.certs, options)];
   if (fileExists(caCertPath)) {
-    try {
-      const sha256 = readCertificateSha256(caCertPath);
-      if (!initial.certs.some((cert) => cert.sha256 === sha256)) {
-        removeMacOSTrustSettingsForPem(caCertPath, options, errors);
-      }
-    } catch (err: unknown) {
-      errors.push(trustErrorDetail(err));
+    // An unparseable ca.pem still has trust settings removed through the copy
+    // deleted from the keychain above, so only a readable certificate needs its
+    // trust settings cleared directly.
+    const current = tryReadCertificateFingerprints(caCertPath);
+    if (current && !initial.certs.some((cert) => cert.sha256 === current.sha256)) {
+      removeMacOSTrustSettingsForPem(caCertPath, options, errors);
     }
   }
 
@@ -3710,8 +3952,8 @@ function untrustCALinuxWithHandle(
     caCertPem,
     linuxTrustKey(
       caCertPem,
-      () => inspectLinuxCAKey(() => handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES)),
-      (countUnreadable) => linuxTrustHasAnyPortlessCA(configs, activeConfig, countUnreadable)
+      () => inspectCAKey(() => handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES)),
+      linuxPortlessCAInstalled(configs, activeConfig, options.nss, options.envPath)
     ),
     handle.hasRegularFile(CA_TRUST_REFRESH_PENDING)
   );
@@ -3761,7 +4003,27 @@ function untrustCALinuxWithHandle(
   }
   const sourceStillInstalled = remainingSources.owned.length > 0;
 
-  if (errors.length > 0 || bundleStillTrusted || sourceStillInstalled) {
+  // Chrome/Chromium keeps its own NSS trust, so an owned entry there outlives
+  // the distro anchor and bundle. Entries are matched by this directory's
+  // fingerprints or ca-key.pem public key only (never the refresh-marker
+  // subject fallback), deleted, and re-read before the CA is reported removed.
+  const nssResult = removeOwnedLinuxNSSCerts(
+    owner.ownsCryptographically,
+    options.nss,
+    options.envPath
+  );
+  if (!nssResult.removed) {
+    errors.push(
+      nssResult.error ?? "Could not remove the portless CA from the Chrome/Chromium NSS database"
+    );
+  }
+  const nssStillInstalled = linuxNSSRemains(
+    owner.ownsCryptographically,
+    options.nss,
+    options.envPath
+  );
+
+  if (errors.length > 0 || bundleStillTrusted || sourceStillInstalled || nssStillInstalled) {
     return {
       removed: false,
       error:
@@ -3781,9 +4043,10 @@ function untrustCALinuxWithHandle(
 function untrustCAWSL(
   stateDir: string,
   caCertPath: string,
-  windowsOptions?: WindowsCAStoreOptions
+  windowsOptions?: WindowsCAStoreOptions,
+  linuxOptions?: LinuxCATrustRemovalOptions
 ): { removed: boolean; error?: string } {
-  const linuxResult = untrustCALinux(stateDir);
+  const linuxResult = untrustCALinux(stateDir, linuxOptions ?? {});
   let windowsResult: { removed: boolean; error?: string };
 
   try {
