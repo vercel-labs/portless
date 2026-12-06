@@ -15,6 +15,7 @@ const PORTLESS_STATE_FILES = [
   "ca.trusted",
   "ca.trust-refresh-pending",
   "ca.history.json",
+  "ca.history-overflow",
   "ca-key.pem",
   "ca.pem",
   "server-key.pem",
@@ -28,13 +29,14 @@ const PORTLESS_STATE_FILES = [
 
 const CA_BUNDLE_FILE_PATTERN = /^\.?ca-bundle-[0-9a-f]{16}\.pem(?:\.\d+\.[0-9a-f]+\.tmp)?$/;
 const ATOMIC_STATE_TEMP_PATTERN =
-  /^\.(?:routes\.json|proxy\.[a-z-]+|ca\.trusted|ca\.trust-refresh-pending|ca\.history\.json)\.\d+\.[0-9a-f]+\.tmp$/;
+  /^\.(?:routes\.json|proxy\.[a-z-]+|ca\.trusted|ca\.trust-refresh-pending|ca\.history\.json|ca\.history-overflow)\.\d+\.[0-9a-f]+\.tmp$/;
 const HOST_CERTS_DIR = "host-certs";
 const CA_IDENTITY_FILES = new Set([
   "ca-key.pem",
   "ca.pem",
   "ca.trust-refresh-pending",
   "ca.history.json",
+  "ca.history-overflow",
   "ca.lock",
 ]);
 const PROXY_RUNTIME_FILES = new Set(PROXY_FILES);
@@ -92,7 +94,11 @@ export function collectStateDirsForCleanupWithFailures(): CollectedStateDirs {
  * State files that track CA trust work portless still owes. They outlive a
  * deleted ca.pem, so clean must still run trust removal when only these remain.
  */
-const CA_TRUST_TRACKING_FILES = ["ca.history.json", "ca.trust-refresh-pending"] as const;
+const CA_TRUST_TRACKING_FILES = [
+  "ca.history.json",
+  "ca.history-overflow",
+  "ca.trust-refresh-pending",
+] as const;
 
 type TrackedCATrustInspection = { needed: boolean; error?: string };
 
@@ -109,7 +115,8 @@ function inspectTrackedCATrust(handle: TrustedStateDir): TrackedCATrustInspectio
       return { needed: false, error: `Could not inspect ${file}: ${message}` };
     }
     if (stat.isSymbolicLink()) return { needed: false, error: `refusing symlinked ${file}` };
-    if (stat.isFile()) needed = true;
+    if (!stat.isFile()) return { needed: false, error: `refusing non-regular ${file}` };
+    needed = true;
   }
   return { needed };
 }

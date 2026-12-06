@@ -1447,6 +1447,10 @@ function sha1(cert: crypto.X509Certificate): string {
   return cert.fingerprint.replace(/:/g, "").toUpperCase();
 }
 
+function sha256Hex(cert: crypto.X509Certificate): string {
+  return cert.fingerprint256.replace(/:/g, "").toUpperCase();
+}
+
 function simulateKeychain(isRoot: boolean, disappearOnDelete = false) {
   const loginKeychain = "/Users/alice/Library/Keychains/login.keychain-db";
   const systemKeychain = "/Library/Keychains/System.keychain";
@@ -3918,4 +3922,256 @@ describe("untrustCA", () => {
       expect(realUpdate).toHaveBeenCalledTimes(1);
     }
   );
+
+  it("prunes replaced Chrome NSS entries as Linux ensureTrust rotates the CA (#672)", () => {
+    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [bundlePath],
+    };
+    const nss = simulateNSS();
+    const runUpdate = vi.fn<(command: string) => void>(() => {
+      fs.writeFileSync(bundlePath, fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8"));
+    });
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss, runUpdate };
+    ensureCerts(tmpDir);
+
+    for (let rotation = 0; rotation < 20; rotation += 1) {
+      const result = withPlatform("linux", () => replaceCA(tmpDir, { trust: true, linux }));
+
+      expect(result.trust?.state).toBe("installed");
+      expect(result.trust?.hint).toBeUndefined();
+      expect(nss.nicknames()).toEqual([nssNicknameFor(readCert(path.join(tmpDir, "ca.pem")))]);
+      expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(false);
+    }
+
+    const removal = withPlatform("linux", () =>
+      untrustCA(tmpDir, {
+        linux: { ...linux, runUpdate: () => fs.writeFileSync(bundlePath, "") },
+      })
+    );
+
+    expect(removal).toEqual({ removed: true });
+    expect(nss.nicknames()).toEqual([]);
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+  });
+
+  it("removes an evicted replaced Chrome NSS CA once the Linux history overflows (#672)", () => {
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const nss = simulateNSS();
+    const evicted = readCert(ensureCerts(tmpDir).caPath);
+    nss.seed(evicted);
+    for (let rotation = 0; rotation < 17; rotation += 1) replaceCA(tmpDir);
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      nss: nss.nss,
+      runUpdate: () => undefined,
+    };
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    const overflowPath = path.join(tmpDir, "ca.history-overflow");
+
+    const history = JSON.parse(fs.readFileSync(historyPath, "utf-8")) as { sha256: string }[];
+    expect(history).toHaveLength(16);
+    expect(history.map((entry) => entry.sha256)).not.toContain(sha256Hex(evicted));
+    expect(fs.existsSync(overflowPath)).toBe(true);
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    const removal = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(removal).toEqual({ removed: true });
+    expect(nss.nicknames()).toEqual([]);
+    expect(fs.existsSync(historyPath)).toBe(false);
+    expect(fs.existsSync(overflowPath)).toBe(false);
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+  });
+
+  it("keeps an evicted Chrome NSS CA tracked when Linux cleanup cannot delete it (#672)", () => {
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const nss = simulateNSS({ failDelete: true });
+    const evicted = readCert(ensureCerts(tmpDir).caPath);
+    nss.seed(evicted);
+    for (let rotation = 0; rotation < 17; rotation += 1) replaceCA(tmpDir);
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+
+    const result = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toMatch(/certutil|could not delete/);
+    expect(nss.nicknames()).toEqual([nssNicknameFor(evicted)]);
+    expect(fs.existsSync(path.join(tmpDir, "ca.history-overflow"))).toBe(true);
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+  });
+
+  it("keeps another profile's Chrome NSS CA during a bounded Linux rotation (#672)", () => {
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    const replaced = readCert(ensureCerts(tmpDir).caPath);
+    const current = readCert(replaceCA(tmpDir).caPath);
+    const nss = simulateNSS();
+    nss.seed(replaced);
+    nss.seed(current);
+    nss.seed(other);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+
+    const result = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(result).toEqual({ removed: true });
+    expect(nss.nicknames()).toEqual([nssNicknameFor(other)]);
+    expect(fs.existsSync(path.join(tmpDir, "ca.history-overflow"))).toBe(false);
+  });
+
+  it("keeps the current CA trusted with a hint when replaced Chrome NSS entries cannot be removed (#672)", () => {
+    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [bundlePath],
+    };
+    const nss = simulateNSS({ failDelete: true });
+    const replaced = readCert(ensureCerts(tmpDir).caPath);
+    nss.seed(replaced);
+    const current = readCert(replaceCA(tmpDir).caPath);
+    const runUpdate = vi.fn<(command: string) => void>(() => {
+      fs.writeFileSync(bundlePath, fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8"));
+    });
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss, runUpdate };
+
+    const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux }));
+
+    expect(result.state).toBe("installed");
+    expect(result.stores).toEqual({ system: "trusted", browser: "trusted" });
+    expect(result.hint).toContain(
+      "Could not remove earlier portless CAs from the Chrome/Chromium NSS database"
+    );
+    expect(nss.nicknames()).toEqual([nssNicknameFor(replaced), nssNicknameFor(current)]);
+    expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(true);
+  });
+
+  it("fails closed on a symlinked ca.history-overflow without touching NSS or the marker (#672)", () => {
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    ensureCerts(tmpDir);
+    replaceCA(tmpDir);
+    const nss = simulateNSS();
+    nss.seed(other);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      nss: nss.nss,
+      runUpdate: () => undefined,
+    };
+    const markerPath = path.join(tmpDir, "ca.history-overflow");
+    const target = path.join(tmpDir, "overflow-target");
+    fs.writeFileSync(target, "keep\n", { mode: 0o600 });
+    fs.symlinkSync(target, markerPath);
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+    const result = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toContain("ca.history-overflow");
+    expect(result.error).toContain("symlink");
+    expect(nss.nicknames()).toEqual([nssNicknameFor(other)]);
+    expect(fs.lstatSync(markerPath).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(target, "utf-8")).toBe("keep\n");
+  });
+
+  it("fails closed on a directory ca.history-overflow without touching NSS or the marker (#672)", () => {
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    ensureCerts(tmpDir);
+    replaceCA(tmpDir);
+    const nss = simulateNSS();
+    nss.seed(other);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      nss: nss.nss,
+      runUpdate: () => undefined,
+    };
+    const markerPath = path.join(tmpDir, "ca.history-overflow");
+    fs.mkdirSync(markerPath);
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+    const result = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(result.removed).toBe(false);
+    expect(result.error).toContain("ca.history-overflow");
+    expect(result.error).toContain("not a regular file");
+    expect(nss.nicknames()).toEqual([nssNicknameFor(other)]);
+    expect(fs.lstatSync(markerPath).isDirectory()).toBe(true);
+  });
+
+  it("keeps a replaced Linux CA in history while a compiled bundle still trusts it (#672)", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const replacedPem = fs.readFileSync(caPath, "utf-8");
+    const replaced = readCert(caPath);
+    const currentPem = fs.readFileSync(replaceCA(tmpDir).caPath, "utf-8");
+    const current = readCert(path.join(tmpDir, "ca.pem"));
+    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+    fs.writeFileSync(bundlePath, `${currentPem}${replacedPem}`);
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [bundlePath],
+    };
+    const nss = simulateNSS();
+    nss.seed(replaced);
+    nss.seed(current);
+    const runUpdate = vi.fn<(command: string) => void>(() => {
+      fs.writeFileSync(bundlePath, `${currentPem}${replacedPem}`);
+    });
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss, runUpdate };
+
+    const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux }));
+
+    expect(result.state).toBe("trusted");
+    expect(result.hint).toBeUndefined();
+    expect(nss.nicknames()).toEqual([nssNicknameFor(current)]);
+    const history = JSON.parse(fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8")) as {
+      sha256: string;
+    }[];
+    expect(history.map((entry) => entry.sha256)).toEqual([sha256Hex(replaced)]);
+    expect(fs.existsSync(path.join(tmpDir, "ca.history-overflow"))).toBe(false);
+  });
+
+  it("keeps every replaced CA fingerprint when the history marker cannot be written (#672)", () => {
+    ensureCerts(tmpDir);
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    const many = Array.from({ length: 40 }, (_value, index) =>
+      index.toString(16).toUpperCase().padStart(64, "0")
+    );
+    fs.writeFileSync(historyPath, JSON.stringify(many), { mode: 0o600 });
+    fs.mkdirSync(path.join(tmpDir, "ca.history-overflow"));
+
+    replaceCA(tmpDir);
+
+    const entries = JSON.parse(fs.readFileSync(historyPath, "utf-8")) as unknown[];
+    expect(entries).toHaveLength(41);
+  });
 });
