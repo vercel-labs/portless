@@ -1349,14 +1349,17 @@ function inspectStateDirCAKey(stateDir: string): CAKeyInspection {
  * a certificate whose public key matches ca-key.pem. Removal needs proof: with
  * ca-key.pem present only its public key and history identify the CA, and
  * without it the portless subject identifies this directory's orphan only when
- * history is empty and a pending refresh marker shows the directory started a
- * removal. An empty profile therefore never claims another directory's CA.
+ * history is empty, a pending refresh marker shows the directory started a
+ * removal, and ca.history.json has not overflowed (an overflow leaves evicted
+ * CAs indistinguishable from another directory's CA). An empty profile
+ * therefore never claims another directory's CA.
  */
 function linuxTrustOwner(
   stateDir: string,
   caCertPem: string | null,
   key: CAKeyInspection,
-  refreshPending: boolean
+  refreshPending: boolean,
+  overflowed: boolean
 ): LinuxTrustOwnership {
   if (key.state === "invalid") return { ok: false, error: key.error };
   const history = inspectReplacedCAHistory(stateDir);
@@ -1366,7 +1369,11 @@ function linuxTrustOwner(
   if (currentCert) fingerprints.add(canonicalFingerprint(currentCert.fingerprint256));
   const keySpki = key.state === "valid" ? key.spki : null;
   const orphanSubjectAllowed =
-    caCertPem === null && keySpki === null && history.entries.length === 0 && refreshPending;
+    !overflowed &&
+    caCertPem === null &&
+    keySpki === null &&
+    history.entries.length === 0 &&
+    refreshPending;
   const matches = (pem: string, allowOrphanSubject: boolean): boolean => {
     let cert: crypto.X509Certificate;
     try {
@@ -1468,6 +1475,25 @@ function linuxTrustBundleHasPortlessCA(config: LinuxCATrustConfig, owns: LinuxTr
 }
 
 /**
+ * After ca.history.json overflowed, an evicted replaced CA can no longer be
+ * identified by fingerprint, and Linux sources and bundles keep no ownership
+ * index. A portless-named CA they still carry that this directory cannot
+ * attribute may therefore be one of its own, so cleanup fails closed instead of
+ * deleting another directory's CA or reporting a removal it cannot prove.
+ * Unreadable sources and bundles also fail closed.
+ */
+function linuxUnattributedPortlessCA(
+  configs: readonly LinuxCATrustConfig[],
+  activeConfig: LinuxCATrustConfig,
+  owns: LinuxTrustOwner
+): boolean {
+  const unattributed: LinuxTrustOwner = (pem) => !owns(pem) && isPortlessLocalCAPem(pem);
+  const sources = inspectLinuxTrustSources(configs, unattributed);
+  if (sources.owned.length > 0 || sources.unknown.length > 0) return true;
+  return linuxTrustBundleHasPortlessCA(activeConfig, unattributed);
+}
+
+/**
  * Whether a portless CA is installed in the distro sources or compiled
  * bundles. With countUnreadable, a source or bundle that cannot be inspected
  * also counts so callers fail closed instead of treating it as empty.
@@ -1560,6 +1586,9 @@ function linuxTrustRemains(
   const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
   const activeConfig = options?.activeConfig ?? getLinuxCATrustConfig(options?.osRelease);
   const nss = options?.nss;
+  const overflow = inspectCAHistoryOverflowAt(stateDir);
+  if (overflow.state === "invalid") return true;
+  const overflowed = overflow.state === "present";
   const owner = linuxTrustOwner(
     stateDir,
     caCertPem,
@@ -1568,20 +1597,16 @@ function linuxTrustRemains(
       () => inspectStateDirCAKey(stateDir),
       linuxPortlessCAInstalled(configs, activeConfig, nss, options?.envPath)
     ),
-    isCATrustRefreshPending(stateDir)
+    isCATrustRefreshPending(stateDir),
+    overflowed
   );
   if (!owner.ok) return true;
   const sources = inspectLinuxTrustSources(configs, owner.owns);
   if (sources.owned.length > 0 || sources.unknown.length > 0) return true;
-  const overflow = inspectCAHistoryOverflowAt(stateDir);
-  if (overflow.state === "invalid") return true;
   return (
+    (overflowed && linuxUnattributedPortlessCA(configs, activeConfig, owner.owns)) ||
     linuxTrustBundleHasPortlessCA(activeConfig, owner.owns) ||
-    linuxNSSRemains(
-      linuxNSSOwner(owner.ownsCryptographically, overflow.state === "present", null),
-      nss,
-      options?.envPath
-    )
+    linuxNSSRemains({ owns: owner.ownsCryptographically, overflowed }, nss, options?.envPath)
   );
 }
 
@@ -1865,40 +1890,48 @@ function listLinuxNSSPortlessCerts(
 }
 
 /**
- * Ownership predicate for the Chrome/Chromium NSS database. Normal profiles
- * keep strict cryptographic ownership so one profile never claims another's
- * entry. Once ca.history.json overflowed, the evicted replaced CAs can no
- * longer be identified by fingerprint, so every portless-named entry counts,
- * minus the current CA when the caller must keep trusting it.
+ * Deletion scope for the Chrome/Chromium NSS database. `owns` is always
+ * cryptographic ownership (current ca.pem, ca.history.json rows, or ca-key.pem
+ * SPKI) so one state directory never claims another's entry. Once
+ * ca.history.json overflowed, the evicted replaced CAs can no longer be told
+ * apart from a foreign portless CA, so cleanup keeps deletion cryptographic and
+ * reports the store as not clean instead of widening its scope.
  */
-function linuxNSSOwner(
-  owns: LinuxTrustOwner,
-  overflowed: boolean,
-  excludeSha256: string | null
-): LinuxTrustOwner {
-  if (!overflowed) return owns;
-  return (pem: string): boolean => {
-    if (owns(pem)) return true;
-    const cert = parseX509Certificate(pem);
-    if (cert === null) return false;
-    if (excludeSha256 !== null && canonicalFingerprint(cert.fingerprint256) === excludeSha256) {
-      return false;
-    }
-    return hasPortlessCACommonName(cert);
-  };
+type LinuxNSSScope = {
+  owns: LinuxTrustOwner;
+  overflowed: boolean;
+  /** Current CA fingerprint that stays installed during trust pruning. */
+  keepSha256?: string | null;
+};
+
+function matchesNSSFingerprint(pem: string, sha256: string | null | undefined): boolean {
+  if (!sha256) return false;
+  const cert = parseX509Certificate(pem);
+  return cert !== null && canonicalFingerprint(cert.fingerprint256) === sha256;
+}
+
+/** Whether an NSS entry belongs to this directory and may be deleted. */
+function nssEntryOwned(scope: LinuxNSSScope, pem: string): boolean {
+  if (matchesNSSFingerprint(pem, scope.keepSha256)) return false;
+  return scope.owns(pem);
 }
 
 /**
  * Whether the Chrome/Chromium NSS database still carries a portless CA this
- * state directory owns. Missing certutil or an unreadable database fails closed
- * when the caller cannot prove otherwise.
+ * state directory owns. After a history overflow an unattributed portless entry
+ * may be an evicted replaced CA, so it counts as remaining. Missing certutil or
+ * an unreadable database fails closed when the caller cannot prove otherwise.
  */
-function linuxNSSRemains(owns: LinuxTrustOwner, nss?: LinuxNSSOptions, envPath?: string): boolean {
+function linuxNSSRemains(scope: LinuxNSSScope, nss?: LinuxNSSOptions, envPath?: string): boolean {
   const access = resolveNSSAccess(envPath, nss);
   if (access.status === "not-applicable") return false;
   if (access.status === "unavailable") return true;
   try {
-    return listLinuxNSSPortlessCerts(access, nss).some((cert) => owns(cert.pem));
+    return listLinuxNSSPortlessCerts(access, nss).some((cert) =>
+      scope.overflowed
+        ? !matchesNSSFingerprint(cert.pem, scope.keepSha256)
+        : nssEntryOwned(scope, cert.pem)
+    );
   } catch {
     return true;
   }
@@ -1920,9 +1953,11 @@ function linuxNSSHasPortlessCA(nss?: LinuxNSSOptions, envPath?: string): boolean
  * they are gone. An NSS database that exists but cannot be inspected keeps the
  * removal failed so clean never reports a CA removed while the browser still
  * trusts it, and a certificate another state directory installed is left alone.
+ * After a history overflow, any portless-named entry left behind cannot be
+ * attributed, so the removal fails closed instead of deleting it.
  */
 function removeOwnedLinuxNSSCerts(
-  owns: LinuxTrustOwner,
+  scope: LinuxNSSScope,
   nss?: LinuxNSSOptions,
   envPath?: string
 ): { removed: boolean; error?: string } {
@@ -1930,7 +1965,8 @@ function removeOwnedLinuxNSSCerts(
   if (access.status === "not-applicable") return { removed: true };
   if (access.status === "unavailable") return { removed: false, error: access.reason };
   try {
-    const owned = listLinuxNSSPortlessCerts(access, nss).filter((cert) => owns(cert.pem));
+    const installed = listLinuxNSSPortlessCerts(access, nss);
+    const owned = installed.filter((cert) => nssEntryOwned(scope, cert.pem));
     for (const cert of owned) {
       nssCertutil(
         access.database,
@@ -1940,16 +1976,29 @@ function removeOwnedLinuxNSSCerts(
         nss?.run
       );
     }
-    if (owned.length === 0) return { removed: true };
-    const remaining = listLinuxNSSPortlessCerts(access, nss).filter((cert) => owns(cert.pem));
-    return remaining.length === 0
-      ? { removed: true }
-      : {
-          removed: false,
-          error: `Portless CA entries remain in the Chrome/Chromium NSS database: ${remaining
-            .map((cert) => cert.nickname)
-            .join(", ")}`,
-        };
+    if (owned.length === 0 && !scope.overflowed) return { removed: true };
+    const remaining = owned.length === 0 ? installed : listLinuxNSSPortlessCerts(access, nss);
+    const ownedLeft = remaining.filter((cert) => nssEntryOwned(scope, cert.pem));
+    if (ownedLeft.length > 0) {
+      return {
+        removed: false,
+        error: `Portless CA entries remain in the Chrome/Chromium NSS database: ${ownedLeft
+          .map((cert) => cert.nickname)
+          .join(", ")}`,
+      };
+    }
+    const unowned = scope.overflowed
+      ? remaining.filter((cert) => !matchesNSSFingerprint(cert.pem, scope.keepSha256))
+      : [];
+    if (unowned.length > 0) {
+      return {
+        removed: false,
+        error: `${CA_HISTORY_OVERFLOW_FILE} dropped replaced CA fingerprints, so these portless entries cannot be attributed to this state directory: ${unowned
+          .map((cert) => cert.nickname)
+          .join(", ")}`,
+      };
+    }
+    return { removed: true };
   } catch (error: unknown) {
     return { removed: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -2984,12 +3033,22 @@ function retainReplacedMacOSCAs(
   }
 }
 
+type WindowsHistoryPruneOptions = {
+  /** Keep sha256 rows whose Windows root was removed because Linux NSS still needs them. */
+  preserveHistory?: boolean;
+  /**
+   * WSL only: keep a sha256 row while a Linux distro source or compiled bundle
+   * still trusts the CA, because Windows and Linux share ca.history.json.
+   */
+  linuxEntryInstalled?: (entry: ReplacedCAEntry) => boolean;
+};
+
 /** Remove previously replaced CAs from the Windows user Root store (native Windows or WSL). */
 function pruneStaleWindowsCAs(
   stateDir: string,
   currentCaCertPath: string | null,
   options?: WindowsCAStoreOptions,
-  pruneOptions?: { preserveHistory?: boolean }
+  pruneOptions?: WindowsHistoryPruneOptions
 ): { removed: boolean; errors: string[] } {
   return withCALock(stateDir, () =>
     pruneStaleWindowsCAsUnlocked(stateDir, currentCaCertPath, options, pruneOptions)
@@ -3000,7 +3059,7 @@ function pruneStaleWindowsCAsUnlocked(
   stateDir: string,
   currentCaCertPath: string | null,
   options?: WindowsCAStoreOptions,
-  pruneOptions?: { preserveHistory?: boolean }
+  pruneOptions?: WindowsHistoryPruneOptions
 ): { removed: boolean; errors: string[] } {
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) return { removed: false, errors: [history.error] };
@@ -3032,8 +3091,9 @@ function pruneStaleWindowsCAsUnlocked(
   for (const entry of recorded) {
     if (!entry.sha1 || stillPresent.has(entry.sha256)) {
       remaining.push(entry);
-    } else if (preserveHistory) {
-      // Windows root was removed, but Linux NSS still needs sha256 until it prunes cleanly.
+    } else if (preserveHistory || pruneOptions?.linuxEntryInstalled?.(entry)) {
+      // Windows root was removed, but a Linux store still trusts the CA, so the
+      // shared sha256 row must survive until every store prunes it.
       remaining.push({ sha256: entry.sha256 });
       changed = true;
     } else {
@@ -3073,6 +3133,24 @@ function linuxHistoryEntryInstalled(
   if (sources.unknown.length > 0) return { installed: false, unknown: true };
   if (sources.owned.length > 0) return { installed: true, unknown: false };
   return { installed: linuxTrustBundleHasPortlessCA(activeConfig, owns), unknown: false };
+}
+
+/**
+ * WSL keeps one ca.history.json for the Windows Root store and the Linux
+ * stores. When Windows pruning removes a replaced root, the sha256 row must
+ * survive while a distro source or compiled bundle still trusts the CA, or a
+ * later cleanup reports success while Linux still trusts it. An unreadable
+ * source or bundle keeps the row because cleanup cannot prove the CA is gone.
+ */
+function linuxHistoryEntryRetainer(
+  options?: LinuxCATrustRemovalOptions
+): (entry: ReplacedCAEntry) => boolean {
+  const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
+  const activeConfig = options?.activeConfig ?? getLinuxCATrustConfig(options?.osRelease);
+  return (entry) => {
+    const live = linuxHistoryEntryInstalled(entry, configs, activeConfig);
+    return live.installed || live.unknown;
+  };
 }
 
 /**
@@ -3118,7 +3196,7 @@ function pruneStaleLinuxNSSCAsUnlocked(
     return cert !== null && recordedFingerprints.has(canonicalFingerprint(cert.fingerprint256));
   };
   const result = removeOwnedLinuxNSSCerts(
-    linuxNSSOwner(ownedByHistory, overflowed, currentSha256),
+    { owns: ownedByHistory, overflowed, keepSha256: currentSha256 },
     options?.nss,
     options?.envPath
   );
@@ -3135,8 +3213,12 @@ function pruneStaleLinuxNSSCAsUnlocked(
   if (isWSL()) return { removed: true, errors: [] };
   const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
   const activeConfig = options?.activeConfig ?? getLinuxCATrustConfig(options?.osRelease);
+  // An unattributable portless CA in a bundle or source after an overflow keeps
+  // ca.history-overflow: cleanup still has to fail closed for it later.
+  const attributable: LinuxTrustOwner = (pem) =>
+    ownedByHistory(pem) || matchesNSSFingerprint(pem, currentSha256);
+  let unresolved = overflowed && linuxUnattributedPortlessCA(configs, activeConfig, attributable);
   const kept: ReplacedCAEntry[] = [];
-  let unresolved = false;
   for (const entry of history.entries) {
     if (entry.sha256 === currentSha256) {
       kept.push(entry);
@@ -3721,10 +3803,11 @@ function ensureTrustWithCA(
   let stores = { ...initial.stores };
   if (initial.state === "trusted") {
     if (process.platform === "win32" || (process.platform === "linux" && isWSL())) {
-      // On WSL the NSS database and the Windows Root store share ca.history.json.
-      // NSS pruning runs first; Windows pruning always removes replaced roots so
-      // an NSS failure cannot orphan Windows roots, while keeping sha256 rows
-      // intact until NSS verifies clean.
+      // On WSL the NSS database, the Linux trust bundles, and the Windows Root
+      // store share ca.history.json. NSS pruning runs first; Windows pruning
+      // always removes replaced roots so an NSS failure cannot orphan Windows
+      // roots, while keeping sha256 rows intact until NSS and every Linux store
+      // verify the CA is gone.
       const nssHint =
         process.platform === "linux" ? pruneStaleLinuxNSSHint(handle, caCertPem, linux) : undefined;
       let winCleanupHint: string | undefined;
@@ -3733,6 +3816,9 @@ function ensureTrustWithCA(
           windows ?? (process.platform === "linux" ? wslWindowsCAStoreOptions() : undefined);
         const pruned = pruneStaleWindowsCAs(stateDir, caCertPath, winOpts, {
           preserveHistory: nssHint !== undefined,
+          ...(process.platform === "linux"
+            ? { linuxEntryInstalled: linuxHistoryEntryRetainer(linux) }
+            : {}),
         });
         if (!pruned.removed) {
           winCleanupHint = `Could not remove earlier portless CAs from the Windows Root store: ${pruned.errors.join("; ")}`;
@@ -3826,12 +3912,14 @@ function ensureTrustWithCA(
           } finally {
             fs.rmSync(stageDir, { recursive: true, force: true });
           }
-          // History rows are shared with NSS, so Windows pruning runs after the
-          // browser store step and keeps sha256 entries if NSS did not verify clean.
+          // History rows are shared with NSS and the Linux stores, so Windows
+          // pruning runs after the browser step and keeps sha256 entries while
+          // NSS or any distro source or bundle still trusts the CA.
           deferredWSLWindowsPrune = (preserveHistory: boolean) => {
             try {
               const pruned = pruneStaleWindowsCAs(stateDir, caCertPath, windowsOptions, {
                 preserveHistory,
+                linuxEntryInstalled: linuxHistoryEntryRetainer(linux),
               });
               return pruned.removed
                 ? undefined
@@ -4019,7 +4107,13 @@ function removeCATrustWithoutCertUnlocked(
       const pruned = pruneStaleWindowsCAsUnlocked(
         stateDir,
         null,
-        options?.windows ?? wslWindowsCAStoreOptions()
+        options?.windows ?? wslWindowsCAStoreOptions(),
+        {
+          // Linux cleanup failed, so a replaced CA may remain only in NSS:
+          // keep its sha256 row for the next retry.
+          preserveHistory: !linux.removed,
+          linuxEntryInstalled: linuxHistoryEntryRetainer(options?.linux),
+        }
       );
       const errors = [linux.error, ...pruned.errors].filter(Boolean);
       return linux.removed && pruned.removed
@@ -4276,7 +4370,10 @@ function untrustCALinuxWithHandle(
       () => inspectCAKey(() => handle.readFile(CA_KEY_FILE, MAX_CA_CERT_BYTES)),
       linuxPortlessCAInstalled(configs, activeConfig, options.nss, options.envPath)
     ),
-    handle.hasRegularFile(CA_TRUST_REFRESH_PENDING)
+    handle.hasRegularFile(CA_TRUST_REFRESH_PENDING),
+    // After an overflow the portless subject cannot prove ownership, so source
+    // deletion and the ambiguity checks stay strictly cryptographic.
+    overflow.state === "present"
   );
   if (!owner.ok) return { removed: false, error: owner.error };
 
@@ -4324,19 +4421,36 @@ function untrustCALinuxWithHandle(
   }
   const sourceStillInstalled = remainingSources.owned.length > 0;
 
+  // A bundle or source that still carries a portless CA this directory cannot
+  // attribute may be one of its evicted replaced CAs, so cleanup fails closed
+  // without deleting the other directory's CA and keeps ca.history-overflow.
+  if (
+    overflow.state === "present" &&
+    linuxUnattributedPortlessCA(configs, activeConfig, owner.owns)
+  ) {
+    errors.push(
+      `${CA_HISTORY_OVERFLOW_FILE} dropped replaced CA fingerprints, so a portless CA that cannot be attributed to this state directory still appears in a Linux trust bundle or source`
+    );
+  }
+
   // Chrome/Chromium keeps its own NSS trust, so an owned entry there outlives
   // the distro anchor and bundle. Entries are matched by this directory's
   // fingerprints or ca-key.pem public key only (never the refresh-marker
-  // subject fallback), widened to every portless entry once ca.history.json
-  // dropped older roots, deleted, and re-read before the CA is reported removed.
-  const nssOwner = linuxNSSOwner(owner.ownsCryptographically, overflow.state === "present", null);
-  const nssResult = removeOwnedLinuxNSSCerts(nssOwner, options.nss, options.envPath);
+  // subject fallback), deleted, and re-read before the CA is reported removed.
+  // After a history overflow the evicted replaced CAs can no longer be told
+  // apart from another directory's CA, so a leftover portless entry fails
+  // closed instead of being deleted.
+  const nssScope: LinuxNSSScope = {
+    owns: owner.ownsCryptographically,
+    overflowed: overflow.state === "present",
+  };
+  const nssResult = removeOwnedLinuxNSSCerts(nssScope, options.nss, options.envPath);
   if (!nssResult.removed) {
     errors.push(
       nssResult.error ?? "Could not remove the portless CA from the Chrome/Chromium NSS database"
     );
   }
-  const nssStillInstalled = linuxNSSRemains(nssOwner, options.nss, options.envPath);
+  const nssStillInstalled = linuxNSSRemains(nssScope, options.nss, options.envPath);
 
   if (errors.length > 0 || bundleStillTrusted || sourceStillInstalled || nssStillInstalled) {
     return {
@@ -4367,7 +4481,12 @@ function untrustCAWSL(
   try {
     const winOpts = windowsOptions ?? wslWindowsCAStoreOptions();
     const currentRes = untrustWindowsCA(caCertPath, winOpts);
-    const historyRes = pruneStaleWindowsCAs(stateDir, caCertPath, winOpts);
+    const historyRes = pruneStaleWindowsCAs(stateDir, caCertPath, winOpts, {
+      // Linux cleanup failed, so a replaced CA may remain only in NSS: keep its
+      // sha256 row for the next retry.
+      preserveHistory: !linuxResult.removed,
+      linuxEntryInstalled: linuxHistoryEntryRetainer(linuxOptions),
+    });
     const winErrors = [currentRes.error, ...historyRes.errors].filter(Boolean);
     windowsResult =
       currentRes.removed && historyRes.removed
