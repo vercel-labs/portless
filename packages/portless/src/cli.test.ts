@@ -6908,6 +6908,19 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(run(["--help"], { env: fileEnv(), cwd: tmpDir }).status).toBe(0);
       });
 
+      it("fails only the commands that start the proxy on an unreadable file", () => {
+        fs.mkdirSync(path.join(tmpDir, "portless.json"));
+        expect(run(["--help"], { env: fileEnv(), cwd: tmpDir }).status).toBe(0);
+        const get = run(["get", "--no-worktree", "web"], { env: fileEnv(), cwd: tmpDir });
+        expect(get.status).toBe(0);
+        expect(get.stdout).toContain("web.localhost");
+
+        const start = run(["proxy", "start"], { env: fileEnv(), cwd: tmpDir });
+        expect(start.status).toBe(1);
+        expect(start.stderr).toContain("EISDIR");
+        expect(fs.existsSync(path.join(tmpDir, "proxy.port"))).toBe(false);
+      });
+
       it("fails only the commands that start the proxy on a conflicting file", () => {
         writeConfig(tmpDir, { unprivileged: true, syncHosts: true, port: testPort });
         const get = run(["get", "--no-worktree", "web"], { env: fileEnv(), cwd: tmpDir });

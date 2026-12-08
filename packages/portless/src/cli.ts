@@ -572,7 +572,7 @@ let projectProxySettings: AppliedProxySettings | null = null;
  * proxy fails on it: a command that never starts one keeps working with a
  * broken file, as it does when the file has no proxy settings at all.
  */
-let projectProxySettingsError: ConfigValidationError | null = null;
+let projectProxySettingsError: Error | null = null;
 
 function exitOnProjectProxySettingsError(): void {
   if (!projectProxySettingsError) return;
@@ -7467,8 +7467,8 @@ async function main() {
   try {
     projectProxySettings = applyProjectProxySettings(process.cwd());
   } catch (err) {
-    if (!(err instanceof ConfigValidationError)) throw err;
-    projectProxySettingsError = err;
+    // An unreadable file (EACCES, a directory) is deferred like an invalid one.
+    projectProxySettingsError = err instanceof Error ? err : new Error(String(err));
   }
 
   const advancePortlessFlag = (
