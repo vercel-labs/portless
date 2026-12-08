@@ -16,6 +16,7 @@ import {
   inspectWindowsCAFingerprintTrust,
   inspectWindowsCATrust,
   isWSL,
+  listWindowsRootCAsMatching,
   trustWindowsCA,
   untrustWindowsCA,
   untrustWindowsCAByFingerprint,
@@ -1610,42 +1611,76 @@ function linuxTrustRemains(
   );
 }
 
-function isDirectory(dirPath: string): boolean {
+const NSS_DATABASE_FILES = ["cert9.db", "cert8.db"] as const;
+
+type NSSPathState = "present" | "absent" | "unknown";
+
+/** Stat a path without collapsing permission errors into "absent". */
+function inspectNSSPath(target: string, wantDirectory: boolean): NSSPathState {
   try {
-    return fs.statSync(dirPath).isDirectory();
-  } catch {
-    return false;
+    const stat = fs.statSync(target);
+    return (wantDirectory ? stat.isDirectory() : stat.isFile()) ? "present" : "absent";
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? "absent" : "unknown";
   }
 }
-
-const NSS_DATABASE_FILES = ["cert9.db", "cert8.db"] as const;
 
 /**
  * A directory only counts as an NSS database once Chrome created its database
  * file. An empty `~/.pki/nssdb` left behind by other tools must not make trust
- * removal fail closed when certutil is missing.
+ * removal fail closed when certutil is missing, but an unreadable directory or
+ * database file must: Chrome may still trust the CA there.
  */
-function isInitializedNSSDatabase(dirPath: string): boolean {
-  return NSS_DATABASE_FILES.some((name) => {
-    try {
-      return fs.lstatSync(path.join(dirPath, name)).isFile();
-    } catch {
-      return false;
-    }
-  });
+function inspectNSSDatabase(dirPath: string): "initialized" | "absent" | "unknown" {
+  const directory = inspectNSSPath(dirPath, true);
+  if (directory !== "present") return directory === "unknown" ? "unknown" : "absent";
+  let unknown = false;
+  for (const name of NSS_DATABASE_FILES) {
+    const state = inspectNSSPath(path.join(dirPath, name), false);
+    if (state === "present") return "initialized";
+    if (state === "unknown") unknown = true;
+  }
+  return unknown ? "unknown" : "absent";
 }
 
-function linuxNSSDatabase(): string | undefined {
-  const home = resolveUserHome();
-  const xdgDataHome = process.env.XDG_DATA_HOME?.trim();
-  const candidates = [
-    path.join(home, ".pki", "nssdb"),
-    ...(xdgDataHome ? [path.join(xdgDataHome, "pki", "nssdb")] : []),
-    path.join(home, ".local", "share", "pki", "nssdb"),
-  ];
-  return candidates.find(
-    (candidate) => isDirectory(candidate) && isInitializedNSSDatabase(candidate)
-  );
+type NSSDatabaseDiscovery =
+  | { state: "found"; database: string }
+  | { state: "absent" }
+  | { state: "unknown"; error: string };
+
+function linuxNSSDatabase(): NSSDatabaseDiscovery {
+  let candidates: string[];
+  try {
+    const home = resolveUserHome();
+    const xdgDataHome = process.env.XDG_DATA_HOME?.trim();
+    candidates = [
+      path.join(home, ".pki", "nssdb"),
+      ...(xdgDataHome ? [path.join(xdgDataHome, "pki", "nssdb")] : []),
+      path.join(home, ".local", "share", "pki", "nssdb"),
+    ];
+  } catch (error: unknown) {
+    return {
+      state: "unknown",
+      error: `Could not resolve the Chrome/Chromium NSS database: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    };
+  }
+  let unknown: string | undefined;
+  let found: string | undefined;
+  for (const candidate of candidates) {
+    const inspected = inspectNSSDatabase(candidate);
+    if (inspected === "initialized") {
+      found ??= candidate;
+    } else if (inspected === "unknown" && unknown === undefined) {
+      unknown = `Could not inspect the Chrome/Chromium NSS database (${candidate})`;
+    }
+  }
+  // An unreadable profile may still trust the CA, so a readable fallback must
+  // not hide it from cleanup.
+  if (unknown !== undefined) return { state: "unknown", error: unknown };
+  return found === undefined ? { state: "absent" } : { state: "found", database: found };
 }
 
 function nssInstallHint(database?: string): string {
@@ -1767,11 +1802,36 @@ type NSSAccess =
 
 function resolveNSSAccess(envPath?: string, nss?: LinuxNSSOptions): NSSAccess {
   if (process.platform !== "linux") return { status: "not-applicable" };
-  const database = nss?.database === undefined ? linuxNSSDatabase() : (nss.database ?? undefined);
-  if (!database) return { status: "not-applicable" };
-  // Test runners model the database themselves; real directories need the
-  // database file Chrome writes before they are treated as installed.
-  if (!nss?.run && !isInitializedNSSDatabase(database)) return { status: "not-applicable" };
+  if (nss?.database === null) return { status: "not-applicable" };
+  let database: string;
+  if (nss?.database !== undefined) {
+    // Test runners model the database themselves; real directories need the
+    // database file Chrome writes before they are treated as installed.
+    if (!nss.run) {
+      const inspected = inspectNSSDatabase(nss.database);
+      if (inspected === "unknown") {
+        const reason = `Could not inspect the Chrome/Chromium NSS database (${nss.database})`;
+        return {
+          status: "unavailable",
+          reason,
+          hint: `${reason}, so cleanup cannot tell whether Chrome still trusts the CA. Run: sudo portless trust`,
+        };
+      }
+      if (inspected === "absent") return { status: "not-applicable" };
+    }
+    database = nss.database;
+  } else {
+    const discovered = linuxNSSDatabase();
+    if (discovered.state === "unknown") {
+      return {
+        status: "unavailable",
+        reason: discovered.error,
+        hint: `${discovered.error}, so cleanup cannot tell whether Chrome still trusts the CA. Run: sudo portless trust`,
+      };
+    }
+    if (discovered.state === "absent") return { status: "not-applicable" };
+    database = discovered.database;
+  }
   if (!nss?.run && process.getuid?.() === 0) {
     try {
       resolveRootNSSDrop(database);
@@ -2764,29 +2824,6 @@ function tryReadCertificateFingerprints(certPath: string): ReplacedCAEntry | und
   }
 }
 
-/** Normalize parsed history JSON, or null when the payload is not an array. */
-function parseReplacedCAHistory(parsed: unknown): ReplacedCAEntry[] | null {
-  if (!Array.isArray(parsed)) return null;
-  const bySha256 = new Map<string, ReplacedCAEntry>();
-  for (const item of parsed) {
-    if (typeof item === "string" && CA_FINGERPRINT_PATTERN.test(item)) {
-      if (!bySha256.has(item)) bySha256.set(item, { sha256: item });
-      continue;
-    }
-    if (item && typeof item === "object") {
-      const record = item as { sha256?: unknown; sha1?: unknown };
-      if (typeof record.sha256 === "string" && CA_FINGERPRINT_PATTERN.test(record.sha256)) {
-        const sha1 =
-          typeof record.sha1 === "string" && CA_SHA1_PATTERN.test(record.sha1.toLowerCase())
-            ? record.sha1.toLowerCase()
-            : undefined;
-        bySha256.set(record.sha256, { sha256: record.sha256, ...(sha1 ? { sha1 } : {}) });
-      }
-    }
-  }
-  return [...bySha256.values()];
-}
-
 /**
  * Normalize parsed history JSON for pruning, rejecting malformed entries with an
  * error instead of dropping them. Legacy SHA-256 string entries are accepted.
@@ -2820,20 +2857,6 @@ function parseStrictReplacedCAHistory(parsed: unknown): ReplacedCAEntry[] | stri
     return `${CA_HISTORY_FILE} contains an invalid entry`;
   }
   return [...bySha256.values()];
-}
-
-/** Fingerprints of CAs this state directory replaced. Unreadable, symlinked, or oversized history reads as empty. */
-function readReplacedCAHistory(stateDir: string): ReplacedCAEntry[] {
-  const raw = readRegularFileBoundedNoFollow(
-    path.join(stateDir, CA_HISTORY_FILE),
-    MAX_CA_HISTORY_BYTES
-  );
-  if (!raw) return [];
-  try {
-    return parseReplacedCAHistory(JSON.parse(raw)) ?? [];
-  } catch {
-    return [];
-  }
 }
 
 type ReplacedCAHistoryInspection =
@@ -3003,7 +3026,21 @@ function recordReplacedCAFingerprint(stateDir: string, entry: ReplacedCAEntry): 
       ? entry.sha1.toLowerCase()
       : undefined;
   const normalized: ReplacedCAEntry = { sha256, ...(sha1 ? { sha1 } : {}) };
-  const previous = readReplacedCAHistory(stateDir).filter((item) => item.sha256 !== sha256);
+  const inspected = inspectReplacedCAHistory(stateDir);
+  if (!inspected.ok) {
+    // Corrupt or unreadable history still names replaced CAs this directory
+    // cannot read. Overwriting it with only the new entry would drop them
+    // silently, so keep the file unless ca.history-overflow can record that
+    // replaced CAs went missing.
+    if (!markCAHistoryOverflow(stateDir)) return;
+    try {
+      writeReplacedCAHistory(stateDir, [normalized]);
+    } catch {
+      // Best effort: the CA itself was replaced successfully.
+    }
+    return;
+  }
+  const previous = inspected.entries.filter((item) => item.sha256 !== sha256);
   const all = [...previous, normalized];
   const overflowed = all.length > MAX_REPLACED_CA_FINGERPRINTS;
   // Publish the marker first: if it cannot be written, keep every fingerprint.
@@ -3043,6 +3080,31 @@ type WindowsHistoryPruneOptions = {
   linuxEntryInstalled?: (entry: ReplacedCAEntry) => boolean;
 };
 
+/**
+ * Portless-named Windows Root entries this directory cannot attribute to its
+ * current CA or recorded history. After ca.history-overflow evicted
+ * fingerprints, such an entry may be one of its own replaced CAs, so cleanup
+ * keeps the store closed instead of deleting or ignoring it. Windows has no
+ * SPKI index, so ownership is the current CA and the recorded SHA-1 rows only.
+ */
+function windowsUnattributedRoots(
+  history: readonly ReplacedCAEntry[],
+  current: ReplacedCAEntry | undefined,
+  options?: WindowsCAStoreOptions
+): { ok: true; fingerprints: string[] } | { ok: false; error: string } {
+  const owned = new Set<string>();
+  for (const entry of history) {
+    if (entry.sha1) owned.add(entry.sha1.toLowerCase());
+  }
+  if (current?.sha1) owned.add(current.sha1.toLowerCase());
+  const listed = listWindowsRootCAsMatching(CA_COMMON_NAME, options);
+  if (listed.error !== undefined) return { ok: false, error: listed.error };
+  return {
+    ok: true,
+    fingerprints: listed.certs.map((cert) => cert.sha1).filter((sha1) => !owned.has(sha1)),
+  };
+}
+
 /** Remove previously replaced CAs from the Windows user Root store (native Windows or WSL). */
 function pruneStaleWindowsCAs(
   stateDir: string,
@@ -3063,16 +3125,17 @@ function pruneStaleWindowsCAsUnlocked(
 ): { removed: boolean; errors: string[] } {
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) return { removed: false, errors: [history.error] };
+  const overflow = inspectCAHistoryOverflowAt(stateDir);
+  if (overflow.state === "invalid") return { removed: false, errors: [overflow.error] };
   const current = currentCaCertPath ? tryReadCertificateFingerprints(currentCaCertPath) : undefined;
-  const recorded = history.entries.filter(
-    (entry) =>
-      (!current || entry.sha256 !== current.sha256) &&
-      (!current?.sha1 || entry.sha1 !== current.sha1)
-  );
+  const isCurrent = (entry: ReplacedCAEntry): boolean =>
+    Boolean(
+      current && (entry.sha256 === current.sha256 || (entry.sha1 && entry.sha1 === current.sha1))
+    );
+  const recorded = history.entries.filter((entry) => !isCurrent(entry));
   const withSha1 = recorded.filter((entry): entry is ReplacedCAEntry & { sha1: string } =>
     Boolean(entry.sha1)
   );
-  if (withSha1.length === 0) return { removed: true, errors: [] };
 
   const errors: string[] = [];
   const stillPresent = new Set<string>();
@@ -3088,9 +3151,21 @@ function pruneStaleWindowsCAsUnlocked(
   const preserveHistory = Boolean(pruneOptions?.preserveHistory);
   let changed = false;
   const remaining: ReplacedCAEntry[] = [];
-  for (const entry of recorded) {
-    if (!entry.sha1 || stillPresent.has(entry.sha256)) {
+  for (const entry of history.entries) {
+    if (isCurrent(entry)) {
+      // The current CA is never removed from the Root store, so its row stays
+      // in history when the other rows are rewritten.
       remaining.push(entry);
+    } else if (stillPresent.has(entry.sha256)) {
+      remaining.push(entry);
+    } else if (!entry.sha1) {
+      // WSL shares this row with the Linux stores. Once NSS pruning succeeded
+      // and no distro source or bundle still trusts the CA, the row is dead.
+      if (!preserveHistory && pruneOptions?.linuxEntryInstalled?.(entry) === false) {
+        changed = true;
+      } else {
+        remaining.push(entry);
+      }
     } else if (preserveHistory || pruneOptions?.linuxEntryInstalled?.(entry)) {
       // Windows root was removed, but a Linux store still trusts the CA, so the
       // shared sha256 row must survive until every store prunes it.
@@ -3105,6 +3180,20 @@ function pruneStaleWindowsCAsUnlocked(
       writeReplacedCAHistory(stateDir, remaining);
     } catch {
       // Best effort: root store pruning already succeeded for removed entries.
+    }
+  }
+  // Windows has no ownership index of its own, so after an overflow an evicted
+  // portless root cannot be told apart from another directory's CA. A leftover
+  // entry (or a store that cannot be listed) fails closed instead of reporting
+  // trust removed.
+  if (overflow.state === "present") {
+    const unattributed = windowsUnattributedRoots(history.entries, current, options);
+    if (!unattributed.ok) {
+      errors.push(`Could not inspect the Windows Root store: ${unattributed.error}`);
+    } else if (unattributed.fingerprints.length > 0) {
+      errors.push(
+        `${CA_HISTORY_OVERFLOW_FILE} dropped replaced CA fingerprints, so Windows Root entries (${unattributed.fingerprints.join(", ")}) cannot be attributed to this state directory`
+      );
     }
   }
   return { removed: errors.length === 0, errors };
@@ -3154,6 +3243,58 @@ function linuxHistoryEntryRetainer(
 }
 
 /**
+ * Drop a sha256-only ca.history.json row once no Linux trust store still
+ * carries the CA. Windows pruning rewrites a row to `{ sha256 }` when it
+ * removes the replaced Windows root while Linux still trusts the CA, but no
+ * other step drops that row after NSS, distro sources, and bundles let go of
+ * it, so the rows accumulate across rotations until ca.history-overflow is
+ * set. Rows with a SHA-1 for the Windows Root store, the current CA, rows
+ * still installed anywhere, and rows whose stores cannot be read are kept.
+ */
+function pruneLinuxOnlyReplacedCAHistory(
+  stateDir: string,
+  currentSha256: string | null,
+  options?: LinuxCATrustRemovalOptions
+): void {
+  const history = inspectReplacedCAHistory(stateDir);
+  if (!history.ok) return;
+  if (!history.entries.some((entry) => !entry.sha1 && entry.sha256 !== currentSha256)) return;
+  const access = resolveNSSAccess(options?.envPath, options?.nss);
+  if (access.status === "unavailable") return;
+  let nssPems: string[] | null = null;
+  if (access.status === "ready") {
+    try {
+      nssPems = listLinuxNSSPortlessCerts(access, options?.nss).map((cert) => cert.pem);
+    } catch {
+      return;
+    }
+  }
+  const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
+  const activeConfig = options?.activeConfig ?? getLinuxCATrustConfig(options?.osRelease);
+  let changed = false;
+  const kept: ReplacedCAEntry[] = [];
+  for (const entry of history.entries) {
+    if (entry.sha1 || entry.sha256 === currentSha256) {
+      kept.push(entry);
+      continue;
+    }
+    const inNSS = nssPems?.some((pem) => matchesNSSFingerprint(pem, entry.sha256)) ?? false;
+    const live = linuxHistoryEntryInstalled(entry, configs, activeConfig);
+    if (inNSS || live.installed || live.unknown) {
+      kept.push(entry);
+      continue;
+    }
+    changed = true;
+  }
+  if (!changed) return;
+  try {
+    writeReplacedCAHistory(stateDir, kept);
+  } catch {
+    // Best effort: every store already dropped the CA.
+  }
+}
+
+/**
  * Remove replaced CAs from the Chrome/Chromium NSS database during trust so a
  * rotation never leaves an entry behind in the store that has no fingerprint
  * index of its own. The current CA is kept, entries that cannot be removed or
@@ -3188,7 +3329,10 @@ function pruneStaleLinuxNSSCAsUnlocked(
   const overflowed = overflow.state === "present";
   if (recorded.length === 0 && !overflowed) return { removed: true, errors: [] };
   const access = resolveNSSAccess(options?.envPath, options?.nss);
-  if (access.status === "not-applicable") return { removed: true, errors: [] };
+  if (access.status === "not-applicable") {
+    pruneLinuxOnlyReplacedCAHistory(stateDir, currentSha256, options);
+    return { removed: true, errors: [] };
+  }
   if (access.status === "unavailable") return { removed: false, errors: [access.reason] };
   const recordedFingerprints = new Set(recorded.map((entry) => entry.sha256));
   const ownedByHistory: LinuxTrustOwner = (pem) => {
@@ -3209,8 +3353,12 @@ function pruneStaleLinuxNSSCAsUnlocked(
       ],
     };
   }
-  // Windows roots share these rows, so WSL never shrinks them here.
-  if (isWSL()) return { removed: true, errors: [] };
+  // Windows roots share these rows, so WSL never shrinks a SHA-1 row here, but
+  // a sha256-only row must go once every Linux store dropped the CA.
+  if (isWSL()) {
+    pruneLinuxOnlyReplacedCAHistory(stateDir, currentSha256, options);
+    return { removed: true, errors: [] };
+  }
   const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
   const activeConfig = options?.activeConfig ?? getLinuxCATrustConfig(options?.osRelease);
   // An unattributable portless CA in a bundle or source after an overflow keeps
@@ -3438,6 +3586,27 @@ function macOSKeychainOwner(
   };
 }
 
+/**
+ * After ca.history-overflow evicted fingerprints, an unrecorded replaced CA can
+ * no longer be told apart from another state directory's portless CA, so a
+ * portless-named keychain certificate this directory cannot attribute keeps
+ * cleanup closed instead of being deleted or reported removed.
+ */
+function macOSUnattributedCAs(
+  certs: readonly MacOSKeychainCert[],
+  currentSha256: string | null | undefined,
+  owner: (cert: MacOSKeychainCert) => boolean
+): MacOSKeychainCert[] {
+  return certs.filter((cert) => cert.sha256 !== currentSha256 && !owner(cert));
+}
+
+function macOSHistoryOverflowError(certs: readonly MacOSKeychainCert[]): Error {
+  const keychains = [...new Set(certs.map((cert) => cert.keychain))];
+  return new Error(
+    `${CA_HISTORY_OVERFLOW_FILE} dropped replaced CA fingerprints, so ${CA_COMMON_NAME} certificates in ${keychains.join(", ")} cannot be attributed to this state directory`
+  );
+}
+
 function pruneStaleMacOSCAsUnlocked(
   stateDir: string,
   caCertPath: string | null,
@@ -3445,6 +3614,8 @@ function pruneStaleMacOSCAsUnlocked(
 ): void {
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) throw new Error(history.error);
+  const overflow = inspectCAHistoryOverflowAt(stateDir);
+  if (overflow.state === "invalid") throw new Error(overflow.error);
   const caCertPem = caCertPath
     ? (readRegularFileBoundedNoFollow(caCertPath, MAX_CA_CERT_BYTES) ?? null)
     : null;
@@ -3452,7 +3623,9 @@ function pruneStaleMacOSCAsUnlocked(
   const currentSha256 = current?.sha256;
   const recorded = history.entries.filter((entry) => entry.sha256 !== currentSha256);
   const currentParseable = caCertPem !== null && parseX509Certificate(caCertPem) !== null;
-  if (recorded.length === 0 && currentParseable) return;
+  if (recorded.length === 0 && currentParseable && overflow.state === "absent") {
+    return;
+  }
   const initial = listMacOSKeychainCAs(options);
   if (initial.errors.length > 0) throw new Error(initial.errors.join("; "));
   const owner = macOSKeychainOwner(stateDir, caCertPem, initial.certs);
@@ -3460,6 +3633,10 @@ function pruneStaleMacOSCAsUnlocked(
   const stale = initial.certs.filter((cert) => cert.sha256 !== currentSha256 && owner.owns(cert));
   if (stale.length === 0) {
     retainReplacedMacOSCAs(stateDir, recorded, initial.certs);
+    const unattributed = macOSUnattributedCAs(initial.certs, currentSha256, owner.owns);
+    if (overflow.state === "present" && unattributed.length > 0) {
+      throw macOSHistoryOverflowError(unattributed);
+    }
     return;
   }
 
@@ -3491,6 +3668,10 @@ function pruneStaleMacOSCAsUnlocked(
       throw Object.assign(error, { code: "EACCES" });
     }
     throw error;
+  }
+  const unattributed = macOSUnattributedCAs(after.certs, currentSha256, owner.owns);
+  if (overflow.state === "present" && unattributed.length > 0) {
+    throw macOSHistoryOverflowError(unattributed);
   }
 }
 
@@ -4040,28 +4221,40 @@ export function hasRemainingCATrust(
     if (linuxTrustRemains(stateDir, options?.linux, caCertPem)) return true;
   }
   if (process.platform === "darwin") {
+    const overflow = inspectCAHistoryOverflowAt(stateDir);
+    if (overflow.state === "invalid") return true;
     const currentSha256 = currentCert
       ? canonicalFingerprint(currentCert.fingerprint256)
       : undefined;
     const tracked = new Set(history.entries.map((entry) => entry.sha256));
     if (currentSha256) tracked.add(currentSha256);
     const currentParseable = currentCert !== null;
-    if (tracked.size === 0 && currentParseable) return false;
+    if (tracked.size === 0 && currentParseable && overflow.state === "absent") return false;
     const { certs, errors } = listMacOSKeychainCAs(options?.macos);
     if (errors.length > 0) return true;
     if (certs.some((cert) => tracked.has(cert.sha256))) return true;
     // A missing or unparseable ca.pem leaves ca-key.pem as the only proof of
     // which keychain copy still trusts this directory's CA.
     const owner = macOSKeychainOwner(stateDir, caCertPem, certs);
-    return owner.ok ? certs.some((cert) => owner.owns(cert)) : true;
+    if (!owner.ok) return true;
+    if (certs.some((cert) => owner.owns(cert))) return true;
+    // After a history overflow an evicted replaced CA can no longer be told
+    // apart from another directory's portless CA, so any leftover portless CA
+    // keeps cleanup closed instead of reporting its trust removed.
+    return (
+      overflow.state === "present" &&
+      macOSUnattributedCAs(certs, currentSha256, owner.owns).length > 0
+    );
   }
   if (process.platform === "win32" || (process.platform === "linux" && isWSL())) {
+    const overflow = inspectCAHistoryOverflowAt(stateDir);
+    if (overflow.state === "invalid") return true;
+    const winOptions = (): WindowsCAStoreOptions | undefined =>
+      options?.windows ?? (process.platform === "linux" ? wslWindowsCAStoreOptions() : undefined);
     const recorded = history.entries.filter((entry) => Boolean(entry.sha1));
     if (recorded.length > 0) {
       try {
-        const winOpts =
-          options?.windows ??
-          (process.platform === "linux" ? wslWindowsCAStoreOptions() : undefined);
+        const winOpts = winOptions();
         if (
           recorded.some(
             (entry) => inspectWindowsCAFingerprintTrust(entry.sha1!, winOpts).state !== "untrusted"
@@ -4069,6 +4262,23 @@ export function hasRemainingCATrust(
         ) {
           return true;
         }
+      } catch {
+        return true;
+      }
+    }
+    // After an overflow an evicted portless root cannot be told apart from
+    // another directory's CA, so any unattributed entry (or a store that cannot
+    // be listed) keeps the trust reported as remaining.
+    if (overflow.state === "present") {
+      const current = currentCert
+        ? {
+            sha256: canonicalFingerprint(currentCert.fingerprint256),
+            sha1: currentCert.fingerprint.replace(/:/g, "").toLowerCase(),
+          }
+        : undefined;
+      try {
+        const unattributed = windowsUnattributedRoots(history.entries, current, winOptions());
+        if (!unattributed.ok || unattributed.fingerprints.length > 0) return true;
       } catch {
         return true;
       }
@@ -4102,7 +4312,7 @@ function removeCATrustWithoutCertUnlocked(
     }
     const runningInWSL = isWSL();
     if (process.platform === "linux") {
-      const linux = untrustCALinux(stateDir, options?.linux);
+      const linux = untrustCALinuxUnderLock(stateDir, options?.linux);
       if (!runningInWSL) return linux;
       const pruned = pruneStaleWindowsCAsUnlocked(
         stateDir,
@@ -4238,6 +4448,8 @@ function untrustCAMacOSScoped(
   caCertPath: string | null,
   options?: MacOSKeychainOptions
 ): { removed: boolean; error?: string } {
+  const overflow = inspectCAHistoryOverflowAt(stateDir);
+  if (overflow.state === "invalid") return { removed: false, error: overflow.error };
   const caCertPem = caCertPath
     ? (readRegularFileBoundedNoFollow(caCertPath, MAX_CA_CERT_BYTES) ?? null)
     : null;
@@ -4268,6 +4480,12 @@ function untrustCAMacOSScoped(
     const hint = !isMacOSRoot(options) && keychains.includes(systemKeychain) ? " (try sudo)" : "";
     const detail = `${CA_COMMON_NAME} certificates remain in ${keychains.join(", ")}${hint}`;
     return { removed: false, error: [detail, ...errors].join("; ") };
+  }
+  if (overflow.state === "present") {
+    const unattributed = macOSUnattributedCAs(after.certs, current?.sha256, owner.owns);
+    if (unattributed.length > 0) {
+      return { removed: false, error: macOSHistoryOverflowError(unattributed).message };
+    }
   }
   const stillTrusted =
     current !== undefined && caCertPath !== null && isCATrustedMacOS(caCertPath, options);
@@ -4333,9 +4551,30 @@ export function untrustCALinux(
   }
   const { handle } = opened;
   try {
-    return untrustCALinuxWithHandle(handle, options);
+    // History pruning rewrites ca.history.json, so hold the CA lock like every
+    // other history writer.
+    return handle.withLock(CA_LOCK_DIR, () => untrustCALinuxWithHandle(handle, options));
   } finally {
     handle.close();
+  }
+}
+
+/** Run Linux trust removal for a caller that already holds the CA lock. */
+function untrustCALinuxUnderLock(
+  stateDir: string,
+  options: LinuxCATrustRemovalOptions = {}
+): { removed: boolean; error?: string } {
+  const opened = openTrustedStateDir(stateDir, { followSymlinks: false });
+  if (opened.status !== "ok") {
+    return {
+      removed: false,
+      error: `Refusing to untrust CA from unsafe state directory: ${stateDir}`,
+    };
+  }
+  try {
+    return untrustCALinuxWithHandle(opened.handle, options);
+  } finally {
+    opened.handle.close();
   }
 }
 
@@ -4451,6 +4690,14 @@ function untrustCALinuxWithHandle(
     );
   }
   const nssStillInstalled = linuxNSSRemains(nssScope, options.nss, options.envPath);
+  // Drop sha256-only rows once no Linux store still trusts the replaced CA, so
+  // a failed cleanup does not keep rows that would later trip the overflow.
+  const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
+  pruneLinuxOnlyReplacedCAHistory(
+    handle.canonical,
+    currentCert === null ? null : canonicalFingerprint(currentCert.fingerprint256),
+    options
+  );
 
   if (errors.length > 0 || bundleStillTrusted || sourceStillInstalled || nssStillInstalled) {
     return {
