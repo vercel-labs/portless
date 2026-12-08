@@ -3250,8 +3250,40 @@ function linuxHistoryEntryRetainer(
  * it, so the rows accumulate across rotations until ca.history-overflow is
  * set. Rows with a SHA-1 for the Windows Root store, the current CA, rows
  * still installed anywhere, and rows whose stores cannot be read are kept.
+ * The rewrite holds the CA lock because it writes ca.history.json; callers
+ * that already hold it pass `locked`.
  */
 function pruneLinuxOnlyReplacedCAHistory(
+  stateDir: string,
+  currentSha256: string | null,
+  options: LinuxCATrustRemovalOptions | undefined,
+  locked = false
+): void {
+  if (!hasPrunableLinuxHistoryRows(stateDir, currentSha256)) return;
+  if (locked) {
+    pruneLinuxOnlyReplacedCAHistoryLocked(stateDir, currentSha256, options);
+    return;
+  }
+  // Locking only when a row can actually go keeps a cleanup that cannot remove
+  // files in its state directory from leaving a lock behind that the elevated
+  // retry would then wait on.
+  try {
+    withCALock(stateDir, () =>
+      pruneLinuxOnlyReplacedCAHistoryLocked(stateDir, currentSha256, options)
+    );
+  } catch {
+    // Best effort: a lock or write failure must not fail the cleanup.
+  }
+}
+
+function hasPrunableLinuxHistoryRows(stateDir: string, currentSha256: string | null): boolean {
+  const history = inspectReplacedCAHistory(stateDir);
+  return (
+    history.ok && history.entries.some((entry) => !entry.sha1 && entry.sha256 !== currentSha256)
+  );
+}
+
+function pruneLinuxOnlyReplacedCAHistoryLocked(
   stateDir: string,
   currentSha256: string | null,
   options?: LinuxCATrustRemovalOptions
@@ -3330,7 +3362,7 @@ function pruneStaleLinuxNSSCAsUnlocked(
   if (recorded.length === 0 && !overflowed) return { removed: true, errors: [] };
   const access = resolveNSSAccess(options?.envPath, options?.nss);
   if (access.status === "not-applicable") {
-    pruneLinuxOnlyReplacedCAHistory(stateDir, currentSha256, options);
+    pruneLinuxOnlyReplacedCAHistory(stateDir, currentSha256, options, true);
     return { removed: true, errors: [] };
   }
   if (access.status === "unavailable") return { removed: false, errors: [access.reason] };
@@ -3356,7 +3388,7 @@ function pruneStaleLinuxNSSCAsUnlocked(
   // Windows roots share these rows, so WSL never shrinks a SHA-1 row here, but
   // a sha256-only row must go once every Linux store dropped the CA.
   if (isWSL()) {
-    pruneLinuxOnlyReplacedCAHistory(stateDir, currentSha256, options);
+    pruneLinuxOnlyReplacedCAHistory(stateDir, currentSha256, options, true);
     return { removed: true, errors: [] };
   }
   const configs = options?.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
@@ -4551,9 +4583,10 @@ export function untrustCALinux(
   }
   const { handle } = opened;
   try {
-    // History pruning rewrites ca.history.json, so hold the CA lock like every
-    // other history writer.
-    return handle.withLock(CA_LOCK_DIR, () => untrustCALinuxWithHandle(handle, options));
+    // History pruning takes the CA lock itself and only when it rewrites
+    // ca.history.json, so a cleanup that cannot remove files in this directory
+    // never leaves a lock behind for the elevated retry to wait on.
+    return untrustCALinuxWithHandle(handle, options, { historyLocked: false });
   } finally {
     handle.close();
   }
@@ -4572,7 +4605,7 @@ function untrustCALinuxUnderLock(
     };
   }
   try {
-    return untrustCALinuxWithHandle(opened.handle, options);
+    return untrustCALinuxWithHandle(opened.handle, options, { historyLocked: true });
   } finally {
     opened.handle.close();
   }
@@ -4580,7 +4613,8 @@ function untrustCALinuxUnderLock(
 
 function untrustCALinuxWithHandle(
   handle: TrustedStateDir,
-  options: LinuxCATrustRemovalOptions
+  options: LinuxCATrustRemovalOptions,
+  lockOptions: { historyLocked: boolean }
 ): { removed: boolean; error?: string } {
   const errors: string[] = [];
   let caCertPem: string | null = null;
@@ -4690,14 +4724,18 @@ function untrustCALinuxWithHandle(
     );
   }
   const nssStillInstalled = linuxNSSRemains(nssScope, options.nss, options.envPath);
-  // Drop sha256-only rows once no Linux store still trusts the replaced CA, so
-  // a failed cleanup does not keep rows that would later trip the overflow.
-  const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
-  pruneLinuxOnlyReplacedCAHistory(
-    handle.canonical,
-    currentCert === null ? null : canonicalFingerprint(currentCert.fingerprint256),
-    options
-  );
+  // Drop sha256-only rows only after a cleanup that raised no error: a failed
+  // attempt is retried with elevation, and taking the CA lock here would leave
+  // it behind in a state directory the unprivileged process cannot clean.
+  if (errors.length === 0) {
+    const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
+    pruneLinuxOnlyReplacedCAHistory(
+      handle.canonical,
+      currentCert === null ? null : canonicalFingerprint(currentCert.fingerprint256),
+      options,
+      lockOptions.historyLocked
+    );
+  }
 
   if (errors.length > 0 || bundleStillTrusted || sourceStillInstalled || nssStillInstalled) {
     return {

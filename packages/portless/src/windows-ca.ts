@@ -179,23 +179,76 @@ export function isWindowsCAFingerprintTrusted(
 /** A user Root certificate whose subject text matches a caller-provided marker. */
 export type WindowsRootCAEntry = { sha1: string; subject: string };
 
-/** A 40-hex SHA-1 as 20 pairs, with optional ':' or whitespace between pairs. */
-const WINDOWS_ROOT_THUMBPRINT_LINE = /((?:[0-9a-f]{2}[:\s]?){19}[0-9a-f]{2})\s*$/i;
+/** A SHA-1 as exactly 20 hex pairs, optionally separated by ':' or whitespace. */
+const WINDOWS_ROOT_THUMBPRINT_VALUE = /^[0-9a-f]{2}(?:[:\s]?[0-9a-f]{2}){19}$/i;
 
-function rootStoreThumbprint(line: string): string | undefined {
-  const match = WINDOWS_ROOT_THUMBPRINT_LINE.exec(line);
-  return match ? match[1].replace(/[:\s]/g, "").toLowerCase() : undefined;
+/**
+ * certutil translates its labels but keeps "(sha1)" in the hash label, so the
+ * hash line stays identifiable in every locale. Serial numbers also print as
+ * 40 hex characters, which is why the hash line must be matched by its label.
+ */
+const WINDOWS_ROOT_SHA1_LABEL = /sha-?1|thumbprint/i;
+
+/** Normalize a whole thumbprint value, or undefined when it is not 20 hex pairs. */
+function normalizeRootThumbprint(value: string): string | undefined {
+  return WINDOWS_ROOT_THUMBPRINT_VALUE.test(value)
+    ? value.replace(/[:\s]/g, "").toLowerCase()
+    : undefined;
+}
+
+/** Read the value printed after the ':' or '=' that follows a hash label. */
+function labeledThumbprint(line: string): string | undefined {
+  const label = WINDOWS_ROOT_SHA1_LABEL.exec(line);
+  if (label === null) return undefined;
+  const rest = line.slice(label.index + label[0].length);
+  const separator = rest.search(/[:=]/);
+  return separator === -1 ? undefined : normalizeRootThumbprint(rest.slice(separator + 1).trim());
+}
+
+/** Read a line that carries the thumbprint on its own, without any label. */
+function bareThumbprint(line: string): string | undefined {
+  return normalizeRootThumbprint(line.trim());
+}
+
+/**
+ * Read the SHA-1 thumbprint of one certificate record. The labeled hash line
+ * wins; a labeled line without a valid hash means certutil reported none, so
+ * the record fails closed instead of falling back to the serial number that
+ * prints above the subject. Records without any label (hand-written fixtures,
+ * output rewrapped by another tool) resolve to their last bare thumbprint line,
+ * because certutil prints the hash below the subject.
+ */
+function recordThumbprint(record: string[]): string | undefined {
+  const labeled = record.filter((line) => WINDOWS_ROOT_SHA1_LABEL.test(line));
+  if (labeled.length > 0) {
+    for (const line of labeled) {
+      const thumbprint = labeledThumbprint(line);
+      if (thumbprint !== undefined) return thumbprint;
+    }
+    return undefined;
+  }
+  for (let index = record.length - 1; index >= 0; index -= 1) {
+    const thumbprint = bareThumbprint(record[index]!);
+    if (thumbprint !== undefined) return thumbprint;
+  }
+  return undefined;
 }
 
 /**
  * Split certutil output into certificate records. Banner lines delimit records
- * when present; otherwise each thumbprint line closes one so subject text is
- * never borrowed from a neighboring certificate.
+ * when present; otherwise each labeled hash line closes one, whether or not its
+ * value parses, so a malformed hash never lets the next certificate's hash
+ * attach to this record. A serial number must not close a record either, since
+ * it also prints as 40 hex characters.
  */
 function splitWindowsRootRecords(listing: string): string[][] {
   const banner = /^\s*={2,}/;
   const lines = listing.split(/\r?\n/);
   const hasBanner = lines.some((line) => banner.test(line));
+  const hasLabels = lines.some((line) => WINDOWS_ROOT_SHA1_LABEL.test(line));
+  const closesRecord = hasLabels
+    ? (line: string) => WINDOWS_ROOT_SHA1_LABEL.test(line)
+    : (line: string) => bareThumbprint(line) !== undefined;
   const records: string[][] = [];
   let current: string[] = [];
   for (const line of lines) {
@@ -210,7 +263,7 @@ function splitWindowsRootRecords(listing: string): string[][] {
     }
     if (line.trim() === "") continue;
     current.push(line);
-    if (rootStoreThumbprint(line) !== undefined) {
+    if (closesRecord(line)) {
       records.push(current);
       current = [];
     }
@@ -237,9 +290,7 @@ export function listWindowsRootCAsMatching(
     for (const record of splitWindowsRootRecords(listing)) {
       const context = record.join("\n").trim();
       if (!context.toLowerCase().includes(needle)) continue;
-      const sha1 = record
-        .map((line) => rootStoreThumbprint(line))
-        .find((thumbprint): thumbprint is string => thumbprint !== undefined);
+      const sha1 = recordThumbprint(record);
       if (sha1 === undefined) {
         return {
           certs: [],

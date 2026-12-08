@@ -4042,7 +4042,7 @@ describe("untrustCA", () => {
     expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
   });
 
-  it.skipIf(process.getuid?.() === 0)(
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     "retains sha256-only history rows when NSS discovery hits EACCES (#672)",
     () => {
       const bundlePath = path.join(tmpDir, "ca-certificates.crt");
@@ -4089,7 +4089,7 @@ describe("untrustCA", () => {
     }
   );
 
-  it.skipIf(process.getuid?.() === 0)(
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     "fails closed when an unreadable NSS profile precedes a readable fallback (#672)",
     () => {
       const bundlePath = path.join(tmpDir, "ca-certificates.crt");
