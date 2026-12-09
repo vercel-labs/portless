@@ -52,12 +52,15 @@ const defaultTimers: IdleExitTimers = {
   now: () => Date.now(),
 };
 
+type IdleExitResumeState =
+  | { kind: "boot"; deadline: number }
+  | { kind: "lingering" }
+  | { kind: "watching-routes" };
+
 type IdleExitState =
   | { kind: "created" }
-  | { kind: "boot"; deadline: number }
-  | { kind: "active"; bootDeadline: number | null }
-  | { kind: "lingering" }
-  | { kind: "watching-routes" }
+  | IdleExitResumeState
+  | { kind: "active"; resume: IdleExitResumeState }
   | { kind: "closed" };
 
 /**
@@ -105,9 +108,12 @@ export function createIdleExitTracker(options: IdleExitTrackerOptions): {
 
   function resumeIfIdle(): void {
     if (state.kind !== "active" || leases.size > 0 || pinned) return;
-    const bootDeadline = state.bootDeadline;
-    if (bootDeadline !== null && bootDeadline - timers.now() > options.graceMs) {
-      enter({ kind: "boot", deadline: bootDeadline });
+    if (state.resume.kind === "boot" && state.resume.deadline - timers.now() > options.graceMs) {
+      enter(state.resume);
+      return;
+    }
+    if (state.resume.kind === "watching-routes") {
+      enter({ kind: "watching-routes" });
       return;
     }
     enter({ kind: "lingering" });
@@ -140,7 +146,10 @@ export function createIdleExitTracker(options: IdleExitTrackerOptions): {
       if (state.kind !== "created") return;
       const deadline = timers.now() + Math.max(options.graceMs, IDLE_EXIT_BOOT_GRACE_MS);
       if (leases.size > 0 || pinned) {
-        enter({ kind: "active", bootDeadline: leases.size > 0 ? null : deadline });
+        enter({
+          kind: "active",
+          resume: leases.size > 0 ? { kind: "lingering" } : { kind: "boot", deadline },
+        });
         return;
       }
       enter({ kind: "boot", deadline });
@@ -149,7 +158,7 @@ export function createIdleExitTracker(options: IdleExitTrackerOptions): {
       if (state.kind === "closed") return "closing";
       if (leases.size >= MAX_LEASES) return "full";
       leases.add(connection);
-      if (state.kind !== "created") enter({ kind: "active", bootDeadline: null });
+      if (state.kind !== "created") enter({ kind: "active", resume: { kind: "lingering" } });
       connection.on("close", () => {
         if (state.kind !== "closed" && leases.delete(connection)) resumeIfIdle();
       });
@@ -160,13 +169,13 @@ export function createIdleExitTracker(options: IdleExitTrackerOptions): {
       pinned = value;
       if (state.kind === "created") return;
       if (pinned) {
-        const bootDeadline =
-          state.kind === "boot"
-            ? state.deadline
-            : state.kind === "active"
-              ? state.bootDeadline
-              : null;
-        enter({ kind: "active", bootDeadline });
+        const resume: IdleExitResumeState =
+          state.kind === "active"
+            ? state.resume
+            : state.kind === "boot" || state.kind === "watching-routes"
+              ? state
+              : { kind: "lingering" };
+        enter({ kind: "active", resume });
         return;
       }
       resumeIfIdle();
