@@ -17,6 +17,7 @@ import {
   writeHostsSyncToken,
 } from "./hosts-sync-auth.js";
 import { COMMAND_NAMES } from "./commands.js";
+import { ensureCerts } from "./certs.js";
 import { DEFAULT_HTTP_REDIRECT_PORT } from "./proxy-state.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -7062,6 +7063,54 @@ describe("CLI", { timeout: 15_000 }, () => {
 
       process.kill(secondPid, "SIGTERM");
       await waitForProxyStop(testPort);
+    }, 30_000);
+
+    it("restores a custom cert after idle exit without creating or trusting a managed CA", async () => {
+      const certDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-custom-cert-"));
+      try {
+        const { certPath, keyPath } = ensureCerts(certDir);
+        const httpsEnv = baseEnv({
+          PORTLESS_PORT: undefined,
+          PORTLESS_HTTPS: undefined,
+        });
+        const started = run(
+          [
+            "proxy",
+            "start",
+            "-p",
+            String(testPort),
+            "--cert",
+            certPath,
+            "--key",
+            keyPath,
+            "--no-http-redirect",
+            "--idle-exit",
+            "--idle-exit-after",
+            "1",
+          ],
+          { env: httpsEnv }
+        );
+        expect(started.status, started.stdout + started.stderr).toBe(0);
+        expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
+
+        const first = startApp("certone", httpsEnv);
+        const firstPid = await readPid(first.pidPath);
+        process.kill(firstPid, "SIGTERM");
+        await waitForProxyStop(testPort);
+
+        const second = startApp("certtwo", httpsEnv);
+        const secondPid = await readPid(second.pidPath);
+        expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
+        expect(second.output()).not.toContain("Generated local CA certificate");
+        expect(second.output()).not.toContain("To use the new CA");
+        const status = JSON.parse(run(["proxy", "status", "--json"], { env: httpsEnv }).stdout);
+        expect(status).toMatchObject({ running: true, port: testPort, tls: true, idleExit: 1 });
+
+        process.kill(secondPid, "SIGTERM");
+        await waitForProxyStop(testPort);
+      } finally {
+        fs.rmSync(certDir, { recursive: true, force: true });
+      }
     }, 30_000);
 
     it("never stops a proxy another state directory started", async () => {
