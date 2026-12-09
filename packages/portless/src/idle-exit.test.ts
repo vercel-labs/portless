@@ -265,21 +265,30 @@ describe("holdProxyLease", () => {
   }
 
   it("holds a lease when the proxy acknowledges and checks the request shape", async () => {
-    const seen: { method?: string; url?: string; header?: string; origin?: string } = {};
+    const token = "a".repeat(64);
+    const seen: {
+      method?: string;
+      url?: string;
+      header?: string;
+      token?: string;
+      origin?: string;
+    } = {};
     const port = await startServer((req, res) => {
       seen.method = req.method;
       seen.url = req.url;
       seen.header = req.headers[LEASE_HEADER] as string | undefined;
+      seen.token = req.headers["x-portless-hosts-sync-token"] as string | undefined;
       seen.origin = req.headers.origin;
       res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
       res.write(LEASE_ACK);
     });
-    const result = await holdProxyLease(port);
+    const result = await holdProxyLease(port, false, token);
     expect(result).toBe("held");
     expect(seen).toEqual({
       method: "POST",
       url: LEASE_PATH,
       header: "1",
+      token,
       origin: undefined,
     });
   });
