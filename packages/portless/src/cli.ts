@@ -194,6 +194,7 @@ import {
   PID_FILE,
   ProxyState,
   START_FILE,
+  hasRecoverableSession,
   matchedTld,
   normalizeTlds,
   parseIdleExitSeconds,
@@ -205,9 +206,12 @@ import {
   getProxyBindTargets,
   isMdnsAnnouncedHostname,
   needsLoopbackPeerGuard,
+  needsManagedCaTrust,
   parseProxyEnvRequest,
   resolveProxyMode,
   selectAppTlds,
+  stickyDisableEnv,
+  usesManagedCa,
   type ProxyStartRequest,
   type ResolvedProxyMode,
 } from "./proxy-mode.js";
@@ -493,12 +497,7 @@ function formatProxyStartCommand(
 ): string {
   const needsSudo =
     mode.elevation !== "never" && !isWindows && mode.port < PRIVILEGED_PORT_THRESHOLD;
-  const envOverrides: string[] = [];
-  if (persisted?.unprivileged && !mode.unprivileged) envOverrides.push("PORTLESS_UNPRIVILEGED=0");
-  if (persisted?.bindAll && !mode.bindAll) envOverrides.push("PORTLESS_BIND_ALL=0");
-  if (persisted && persisted.idleExit > 0 && mode.idleExit === 0) {
-    envOverrides.push("PORTLESS_IDLE_EXIT=0");
-  }
+  const envOverrides = stickyDisableEnv(mode, persisted);
   const args = modeStartArgs(mode, {
     includePort: mode.port !== getDefaultPort(mode.tls),
     proxyPort: mode.port,
@@ -1320,7 +1319,6 @@ async function startProxyServer(options: {
     if (lanMonitor) lanMonitor.stop();
     const stopMdns = reconcileMdns(null, [], proxyPort);
     closeAuxiliaryServers();
-    const closeServer = new Promise<void>((resolve) => server.close(() => resolve()));
     if (reason === "idle") {
       state.reset({ keepSettings: true });
     } else {
@@ -1329,6 +1327,7 @@ async function startProxyServer(options: {
       state.reset();
     }
     removeHostsSyncToken(store.dir);
+    const closeServer = new Promise<void>((resolve) => server.close(() => resolve()));
     if (autoSyncHosts) {
       const result = cleanHostsFile();
       if (result.block === "malformed") console.warn(colors.yellow(malformedHostsMessage()));
@@ -1792,7 +1791,7 @@ function resolveProxyDesiredState(persisted: ProxySettings): ProxyDesiredState {
 function resolveProxyStart(request: ProxyStartRequest, stateDir: string): ResolvedProxyMode {
   const persisted = new ProxyState(stateDir).read();
   return resolveProxyMode(request, persisted, {
-    recoverCrashedState: persisted.port !== null || persisted.idlePort !== null,
+    recoverCrashedState: hasRecoverableSession(persisted),
   });
 }
 
@@ -3140,7 +3139,7 @@ platform.
 async function trustProxyCaIfAllowed(dir: string, tls: boolean): Promise<void> {
   if (!tls) return;
   const settings = new ProxyState(dir).read();
-  if (settings.unprivileged || settings.customCert) return;
+  if (!needsManagedCaTrust({ ...settings, tls })) return;
   const trust = inspectTrust(dir);
   if (trust.stores.system === "untrusted" || trust.stores.browser === "untrusted") {
     await handleTrust();
@@ -5575,7 +5574,7 @@ async function handleProxy(args: string[]): Promise<void> {
   if (desiredMode.lanMode && lanIp) {
     console.log(chalk.green(`LAN mode active. IP: ${lanIp}`));
     console.log(describeMdnsDiscovery());
-    if (desiredMode.tls && !(desiredMode.customCertPath && desiredMode.customKeyPath)) {
+    if (usesManagedCa(desiredMode)) {
       console.log(chalk.gray("For HTTPS on devices, run: portless trust --device"));
     }
   } else if (desiredMode.bindAll) {

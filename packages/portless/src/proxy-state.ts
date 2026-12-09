@@ -93,6 +93,11 @@ export type ProxySettings = {
   idleExit: number;
 };
 
+/** Whether persisted settings hold a previous session to recover after a crash or idle exit. */
+export function hasRecoverableSession(settings: Pick<ProxySettings, "port" | "idlePort">): boolean {
+  return settings.port !== null || settings.idlePort !== null;
+}
+
 /** Read a proxy state file through its pinned directory handle, returning null when missing. */
 export function readProxyStateFile(file: string): string | null {
   const dir = path.dirname(file);

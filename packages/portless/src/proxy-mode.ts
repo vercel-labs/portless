@@ -352,6 +352,42 @@ export function needsLoopbackPeerGuard(mode: Pick<ResolvedProxyMode, "bind" | "p
   return mode.bind === "wildcard" && mode.peers === "loopback";
 }
 
+/** Whether the proxy uses Portless's managed local CA instead of HTTP or a custom cert. */
+export function usesManagedCa(
+  settings: Pick<ProxySettings, "tls"> & {
+    customCert?: boolean;
+    customCertPath?: string | null;
+    customKeyPath?: string | null;
+  }
+): boolean {
+  if (!settings.tls) return false;
+  return !(settings.customCert || Boolean(settings.customCertPath && settings.customKeyPath));
+}
+
+/** Whether auto-start should generate and trust the managed local CA. */
+export function needsManagedCaTrust(
+  settings: Pick<ProxySettings, "tls" | "unprivileged"> & {
+    customCert?: boolean;
+    customCertPath?: string | null;
+    customKeyPath?: string | null;
+  }
+): boolean {
+  return !settings.unprivileged && usesManagedCa(settings);
+}
+
+/** Sticky env overrides (`=0`) required for a fresh start to clear remembered sticky flags. */
+export function stickyDisableEnv(
+  desired: Pick<ResolvedProxyMode, "unprivileged" | "bindAll" | "idleExit">,
+  previous?: Pick<ProxySettings, "unprivileged" | "bindAll" | "idleExit"> | null
+): string[] {
+  if (!previous) return [];
+  const env: string[] = [];
+  if (previous.unprivileged && !desired.unprivileged) env.push("PORTLESS_UNPRIVILEGED=0");
+  if (previous.bindAll && !desired.bindAll) env.push("PORTLESS_BIND_ALL=0");
+  if (previous.idleExit > 0 && desired.idleExit === 0) env.push("PORTLESS_IDLE_EXIT=0");
+  return env;
+}
+
 /** Whether a hostname is under the mDNS-announced `.local` suffix. */
 export function isMdnsAnnouncedHostname(hostname: string, tlds: readonly string[]): boolean {
   return matchedTld(hostname, tlds) === "local";
