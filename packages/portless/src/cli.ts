@@ -3130,9 +3130,11 @@ platform.
 `);
 }
 
-/** Trust the generated CA after auto-start unless the proxy runs in unprivileged mode. */
+/** Trust the generated CA after auto-start unless the proxy uses a custom cert or unprivileged mode. */
 async function trustProxyCaIfAllowed(dir: string, tls: boolean): Promise<void> {
-  if (!tls || new ProxyState(dir).readUnprivileged()) return;
+  if (!tls) return;
+  const settings = new ProxyState(dir).read();
+  if (settings.unprivileged || settings.customCert) return;
   const trust = inspectTrust(dir);
   if (trust.stores.system === "untrusted" || trust.stores.browser === "untrusted") {
     await handleTrust();
