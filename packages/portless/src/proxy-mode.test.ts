@@ -343,9 +343,11 @@ describe("resolveProxyMode", () => {
   it("lists only sticky env overrides that turn off remembered sticky settings", () => {
     const desired = { unprivileged: false, bindAll: false, idleExit: 0 };
     expect(stickyDisableEnv(desired, null)).toEqual([]);
-    expect(
-      stickyDisableEnv(desired, { unprivileged: true, bindAll: true, idleExit: 30 })
-    ).toEqual(["PORTLESS_UNPRIVILEGED=0", "PORTLESS_BIND_ALL=0", "PORTLESS_IDLE_EXIT=0"]);
+    expect(stickyDisableEnv(desired, { unprivileged: true, bindAll: true, idleExit: 30 })).toEqual([
+      "PORTLESS_UNPRIVILEGED=0",
+      "PORTLESS_BIND_ALL=0",
+      "PORTLESS_IDLE_EXIT=0",
+    ]);
     expect(
       stickyDisableEnv(
         { unprivileged: true, bindAll: false, idleExit: 5 },
