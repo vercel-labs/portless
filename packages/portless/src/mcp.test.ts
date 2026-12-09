@@ -19,7 +19,7 @@ import {
   type ToolDef,
 } from "./mcp.js";
 import { META_RELATED_TASK } from "./mcp-tasks.js";
-import type { ElicitationCategory } from "./mcp-elicitation.js";
+import { classifyElicitation, type ElicitationCategory } from "./mcp-elicitation.js";
 import { RouteStore } from "./routes.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -273,6 +273,12 @@ describe("buildArgv", () => {
     ["proxy_start", { bindAll: true }, ["proxy", "start", "--bind-all"]],
     ["proxy_start", { noHttpRedirect: true }, ["proxy", "start", "--no-http-redirect"]],
     ["proxy_start", { redirectPort: 8080 }, ["proxy", "start", "--redirect-port", "8080"]],
+    [
+      "proxy_start",
+      { port: 1355, idleExit: true, idleExitAfter: 30 },
+      ["proxy", "start", "-p", "1355", "--idle-exit", "--idle-exit-after", "30"],
+    ],
+    ["proxy_start", { idleExit: false }, ["proxy", "start"]],
     ["version", {}, ["--version"]],
     ["list", { extraArgs: ["--x"], cwd: "/tmp", timeoutMs: 5 }, ["list", "--x"]],
     ["proxy_stop", { port: 1356 }, ["proxy", "stop", "-p", "1356"]],
@@ -333,6 +339,15 @@ describe("buildArgv", () => {
       expect.objectContaining({ code: -32602 })
     );
   });
+
+  it.each([0, -1, 1.5, "60", 2_147_484])(
+    "rejects idleExitAfter %j with -32602",
+    (idleExitAfter) => {
+      expect(() => buildArgv("proxy_start", { idleExit: true, idleExitAfter })).toThrow(
+        expect.objectContaining({ code: -32602 })
+      );
+    }
+  );
 });
 
 describe("profiles", () => {
@@ -1066,6 +1081,30 @@ describe("elicitation over MCP", () => {
       if (prevLan === undefined) delete process.env.PORTLESS_LAN;
       else process.env.PORTLESS_LAN = prevLan;
     }
+  });
+
+  it("does not classify idle exit as network exposure", async () => {
+    await withStateDir(async () => {
+      const keys = [
+        "PORTLESS_IDLE_EXIT",
+        "PORTLESS_IDLE_EXIT_AFTER",
+        "PORTLESS_LAN",
+        "PORTLESS_LAN_IP",
+        "PORTLESS_BIND_ALL",
+      ] as const;
+      const previous = keys.map((key) => process.env[key]);
+      for (const key of keys) delete process.env[key];
+      process.env.PORTLESS_IDLE_EXIT_AFTER = "30";
+      try {
+        expect(classifyElicitation("proxy_start", { idleExit: true })).toBeNull();
+      } finally {
+        keys.forEach((key, index) => {
+          const value = previous[index];
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        });
+      }
+    });
   });
 
   it("answers legacy elicitation/create over stdio for decline and accept", async () => {

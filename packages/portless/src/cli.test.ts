@@ -5892,6 +5892,21 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(result.status).toBe(2);
       expect(result.stderr).toContain('Unknown shell "pwsh"');
     });
+
+    it("offers idle exit flags for proxy start but not service install", () => {
+      const result = run(["completion", "bash"]);
+      expect(result.status).toBe(0);
+      const lines = result.stdout.split("\n");
+      const flagsFor = (subcommand: string) => {
+        const index = lines.findIndex((line) => line.trim() === `${subcommand})`);
+        return index === -1 ? "" : (lines[index + 1] ?? "");
+      };
+
+      expect(flagsFor("start")).toContain("--idle-exit");
+      expect(flagsFor("start")).toContain("--idle-exit-after");
+      expect(flagsFor("install")).not.toContain("--idle-exit");
+      expect(flagsFor("install")).not.toContain("--idle-exit-after");
+    });
   });
 
   describe("--no-stdin", () => {
@@ -6850,6 +6865,354 @@ describe("CLI", { timeout: 15_000 }, () => {
       });
       expect(stop.status).toBe(0);
       expect(stop.stdout).toContain("Proxy stopped");
+    });
+  });
+
+  describe("proxy idle exit", () => {
+    let tmpDir: string;
+    let testPort: number;
+    const children: Array<ReturnType<typeof spawn>> = [];
+
+    const baseEnv = (extra: Record<string, string | undefined> = {}) => {
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        NO_COLOR: "1",
+        PORTLESS_STATE_DIR: tmpDir,
+        PORTLESS_HTTPS: "0",
+        PORTLESS_SYNC_HOSTS: "0",
+        PORTLESS_IDLE_EXIT: undefined,
+        PORTLESS_IDLE_EXIT_AFTER: undefined,
+        ...extra,
+      };
+      delete env.PORTLESS_PREFIX;
+      delete env.PNPM_SCRIPT_SRC_DIR;
+      if (env.npm_command === "exec") delete env.npm_command;
+      return env;
+    };
+
+    const idleEnv = () =>
+      baseEnv({
+        PORTLESS_PORT: String(testPort),
+        PORTLESS_IDLE_EXIT: "1",
+        PORTLESS_IDLE_EXIT_AFTER: "1",
+      });
+
+    const spawnRun = (args: string[], env: Record<string, string | undefined>) => {
+      const child = spawn(process.execPath, [CLI_PATH, ...args], {
+        cwd: tmpDir,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      children.push(child);
+      const output: string[] = [];
+      child.stdout?.on("data", (chunk) => output.push(String(chunk)));
+      child.stderr?.on("data", (chunk) => output.push(String(chunk)));
+      return { child, output: () => output.join("") };
+    };
+
+    const runningAppCode = (pidPath: string) =>
+      [
+        `require("node:fs").writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));`,
+        'process.on("SIGTERM", () => process.exit(0));',
+        "setInterval(() => {}, 1000);",
+      ].join(" ");
+
+    const startApp = (name: string, env: Record<string, string | undefined>) => {
+      const pidPath = path.join(tmpDir, `${name}.app-pid`);
+      const spawned = spawnRun([name, process.execPath, "-e", runningAppCode(pidPath)], env);
+      return { child: spawned.child, pidPath, output: spawned.output };
+    };
+
+    const readPid = async (pidPath: string): Promise<number> => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (fs.existsSync(pidPath)) return Number(fs.readFileSync(pidPath, "utf-8"));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`Timed out waiting for ${pidPath}`);
+    };
+
+    const proxyAnswers = (port: number): Promise<boolean> =>
+      new Promise((resolve) => {
+        const req = http.request(
+          { hostname: "127.0.0.1", port, method: "HEAD", timeout: 200 },
+          (res) => {
+            res.resume();
+            resolve(res.headers["x-portless"] === "1");
+          }
+        );
+        req.on("error", () => resolve(false));
+        req.on("timeout", () => {
+          req.destroy();
+          resolve(false);
+        });
+        req.end();
+      });
+
+    const waitForProxyStop = async (port: number): Promise<void> => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (!(await proxyAnswers(port))) return;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`Proxy on port ${port} kept running`);
+    };
+
+    const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-idle-exit-"));
+      testPort = await getFreePort();
+    });
+
+    afterEach(async () => {
+      for (const child of children) await stopChild(child);
+      children.length = 0;
+      run(["proxy", "stop", "-p", String(testPort)], { env: baseEnv() });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it.each(["SIGTERM", "SIGKILL"])(
+      "stops the proxy and frees its port after the last app exits by %s",
+      async (signal) => {
+        const app = startApp(`terms${signal.toLowerCase()}`, idleEnv());
+        const appPid = await readPid(app.pidPath);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+        process.kill(appPid, signal as NodeJS.Signals);
+
+        await waitForProxyStop(testPort);
+
+        expect(fs.existsSync(path.join(tmpDir, "proxy.pid"))).toBe(false);
+        const free = net.createServer();
+        await new Promise<void>((resolve) => free.listen(testPort, "127.0.0.1", resolve));
+        await new Promise<void>((resolve) => free.close(() => resolve()));
+      },
+      20_000
+    );
+
+    it("stays up while a second app runs and stops after the last one exits", async () => {
+      const first = startApp("firstapp", idleEnv());
+      const firstPid = await readPid(first.pidPath);
+      const second = startApp("secondapp", idleEnv());
+      const secondPid = await readPid(second.pidPath);
+
+      process.kill(firstPid, "SIGTERM");
+      await delay(2000);
+      expect(await proxyAnswers(testPort)).toBe(true);
+
+      process.kill(secondPid, "SIGTERM");
+      await waitForProxyStop(testPort);
+    }, 30_000);
+
+    it("keeps the proxy up for a static alias and stops after the alias is removed", async () => {
+      const app = startApp("aliasapp", idleEnv());
+      const appPid = await readPid(app.pidPath);
+      const alias = run(["alias", "kept-alias", String(await getFreePort())], { env: baseEnv() });
+      expect(alias.status, alias.stdout + alias.stderr).toBe(0);
+
+      process.kill(appPid, "SIGTERM");
+      await delay(2000);
+      expect(await proxyAnswers(testPort)).toBe(true);
+
+      const remove = run(["alias", "--remove", "kept-alias"], { env: baseEnv() });
+      expect(remove.status, remove.stdout + remove.stderr).toBe(0);
+      await waitForProxyStop(testPort);
+      expect(fs.existsSync(path.join(tmpDir, "proxy.pid"))).toBe(false);
+    }, 30_000);
+
+    it("remembers idle exit with the rest of the settings across the next auto-start", async () => {
+      const started = run(
+        [
+          "proxy",
+          "start",
+          "-p",
+          String(testPort),
+          "--no-tls",
+          "--tld",
+          "test",
+          "--idle-exit",
+          "--idle-exit-after",
+          "1",
+        ],
+        { env: baseEnv() }
+      );
+      expect(started.status, started.stdout + started.stderr).toBe(0);
+      await waitForHttpHeader(testPort, "X-Portless", "1");
+
+      const bareEnv = baseEnv({
+        PORTLESS_PORT: undefined,
+        PORTLESS_HTTPS: undefined,
+        PORTLESS_TLD: undefined,
+      });
+      const first = startApp("rememberone", bareEnv);
+      const firstPid = await readPid(first.pidPath);
+      process.kill(firstPid, "SIGTERM");
+      await waitForProxyStop(testPort);
+
+      expect(fs.existsSync(path.join(tmpDir, "proxy.port"))).toBe(false);
+      expect(fs.readFileSync(path.join(tmpDir, "proxy.idle-port"), "utf-8")).toBe(String(testPort));
+      expect(fs.readFileSync(path.join(tmpDir, "proxy.idle-exit"), "utf-8")).toBe("1");
+      expect(fs.readFileSync(path.join(tmpDir, "proxy.tlds"), "utf-8")).toContain("test");
+
+      const second = startApp("remembertwo", bareEnv);
+      const secondPid = await readPid(second.pidPath);
+      expect(second.output()).toContain("Starting proxy");
+      expect(second.output()).toContain(`:${testPort}`);
+      const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
+      expect(log).toContain(`HTTP proxy listening on 127.0.0.1:${testPort}`);
+      expect(log).toContain("(TLDs: .test)");
+
+      process.kill(secondPid, "SIGTERM");
+      await waitForProxyStop(testPort);
+    }, 30_000);
+
+    it("never stops a proxy another state directory started", async () => {
+      const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "portless-idle-a-"));
+      const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "portless-idle-b-"));
+      try {
+        const appA = startApp(
+          "dirapp",
+          baseEnv({
+            PORTLESS_STATE_DIR: dirA,
+            PORTLESS_PORT: String(testPort),
+            PORTLESS_IDLE_EXIT: "1",
+            PORTLESS_IDLE_EXIT_AFTER: "1",
+          })
+        );
+        const appAPid = await readPid(appA.pidPath);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+        process.kill(appAPid, "SIGTERM");
+        await waitForProxyStop(testPort);
+
+        expect(fs.existsSync(path.join(dirA, "proxy.port"))).toBe(false);
+        expect(fs.readFileSync(path.join(dirA, "proxy.idle-port"), "utf-8")).toBe(String(testPort));
+
+        const startB = run(["proxy", "start", "-p", String(testPort)], {
+          env: baseEnv({ PORTLESS_STATE_DIR: dirB, PORTLESS_PORT: String(testPort) }),
+        });
+        expect(startB.status, startB.stdout + startB.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        const statusEnv = baseEnv({ PORTLESS_STATE_DIR: dirA });
+        const status = JSON.parse(run(["proxy", "status", "--json"], { env: statusEnv }).stdout);
+        expect(status).toMatchObject({ running: false, occupantIsPortless: true });
+
+        const stop = run(["proxy", "stop"], { env: statusEnv });
+        expect(stop.status).toBe(0);
+        expect(stop.stdout).toContain("Proxy is not running.");
+        expect(await proxyAnswers(testPort)).toBe(true);
+      } finally {
+        run(["proxy", "stop", "-p", String(testPort)], {
+          env: baseEnv({ PORTLESS_STATE_DIR: dirB }),
+        });
+        fs.rmSync(dirA, { recursive: true, force: true });
+        fs.rmSync(dirB, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    it("turns a remembered idle exit off with PORTLESS_IDLE_EXIT=0", async () => {
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(testPort));
+      fs.writeFileSync(path.join(tmpDir, "proxy.idle-exit"), "1");
+
+      const app = startApp(
+        "noidle",
+        baseEnv({
+          PORTLESS_PORT: undefined,
+          PORTLESS_IDLE_EXIT: "0",
+        })
+      );
+      const appPid = await readPid(app.pidPath);
+      process.kill(appPid, "SIGTERM");
+
+      await delay(2500);
+      expect(await proxyAnswers(testPort)).toBe(true);
+      expect(fs.existsSync(path.join(tmpDir, "proxy.idle-exit"))).toBe(false);
+    }, 20_000);
+
+    it("ignores PORTLESS_IDLE_EXIT_AFTER when PORTLESS_IDLE_EXIT=0", async () => {
+      const app = startApp(
+        "idleoff",
+        baseEnv({
+          PORTLESS_PORT: String(testPort),
+          PORTLESS_IDLE_EXIT: "0",
+          PORTLESS_IDLE_EXIT_AFTER: "30",
+        })
+      );
+      await readPid(app.pidPath);
+
+      const status = JSON.parse(
+        run(["proxy", "status", "--json"], {
+          env: baseEnv({ PORTLESS_PORT: String(testPort) }),
+        }).stdout
+      );
+      expect(status.running).toBe(true);
+      expect(status.idleExit).toBeNull();
+    }, 20_000);
+
+    it("reports the idle exit setting in proxy status", () => {
+      const env = baseEnv({ PORTLESS_PORT: String(testPort) });
+      const idleStart = run(["proxy", "start", "--idle-exit", "--idle-exit-after", "1"], { env });
+      expect(idleStart.status, idleStart.stdout + idleStart.stderr).toBe(0);
+
+      const idleJson = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+      expect(idleJson.idleExit).toBe(1);
+      expect(run(["proxy", "status"], { env }).stdout).toContain("Idle exit: 1s");
+
+      expect(run(["proxy", "stop", "-p", String(testPort)], { env }).status).toBe(0);
+
+      const plainEnv = baseEnv({
+        PORTLESS_PORT: String(testPort),
+        PORTLESS_IDLE_EXIT: "0",
+      });
+      const plainStart = run(["proxy", "start"], { env: plainEnv });
+      expect(plainStart.status, plainStart.stdout + plainStart.stderr).toBe(0);
+
+      const plainJson = JSON.parse(run(["proxy", "status", "--json"], { env: plainEnv }).stdout);
+      expect(plainJson.idleExit).toBeNull();
+      expect(run(["proxy", "status"], { env: plainEnv }).stdout).toContain("Idle exit: off");
+    }, 20_000);
+
+    it("rejects idle exit timing without idle exit", () => {
+      const result = run(["proxy", "start", "--idle-exit-after", "30"], { env: baseEnv() });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("only applies with idle exit on");
+    });
+
+    it.each([
+      ["a word", "soon"],
+      ["zero", "0"],
+      ["a value above the safe timer range", "2147484"],
+    ])("rejects %s as --idle-exit-after", (_label, value) => {
+      const result = run(["proxy", "start", "--idle-exit", "--idle-exit-after", value], {
+        env: baseEnv(),
+      });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(`Invalid --idle-exit-after value "${value}"`);
+    });
+
+    it("says a running proxy keeps its idle exit setting until it restarts", () => {
+      const env = baseEnv({ PORTLESS_PORT: String(testPort) });
+      const start = run(["proxy", "start"], { env });
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+
+      const again = run(["proxy", "start", "--idle-exit", "--idle-exit-after", "30"], { env });
+      expect(again.status).toBe(1);
+      expect(again.stderr).toContain("Proxy is already running");
+      expect(again.stderr).toContain(
+        "requested idle exit after 30s, but the running proxy has idle exit disabled"
+      );
+      expect(again.stderr).toContain(
+        "portless proxy start --no-tls --idle-exit --idle-exit-after 30"
+      );
+    });
+
+    it.each<[string, string[], Record<string, string>]>([
+      ["--idle-exit", ["--idle-exit"], {}],
+      ["--idle-exit-after", ["--idle-exit-after", "30"], {}],
+      ["PORTLESS_IDLE_EXIT=1", [], { PORTLESS_IDLE_EXIT: "1" }],
+      ["PORTLESS_IDLE_EXIT_AFTER=30", [], { PORTLESS_IDLE_EXIT_AFTER: "30" }],
+    ])("refuses %s for a service install", (_label, flags, extra) => {
+      const result = run(["service", "install", ...flags], { env: baseEnv(extra) });
+      expect(result.status).not.toBe(0);
+      expect(result.stdout + result.stderr).toMatch(/idle/i);
     });
   });
 

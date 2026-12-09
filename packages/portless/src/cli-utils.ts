@@ -595,6 +595,7 @@ export function buildProxyStartConfig(options: {
   includePort?: boolean;
   proxyPort?: number;
   skipTrust?: boolean;
+  idleExit?: number;
 }): { effectiveTld: string; effectiveTlds: string[]; args: string[] } {
   const requestedTlds =
     options.tlds && options.tlds.length > 0
@@ -669,6 +670,10 @@ export function buildProxyStartConfig(options: {
     }
   }
 
+  if (options.idleExit) {
+    args.push("--idle-exit", "--idle-exit-after", options.idleExit.toString());
+  }
+
   if (options.skipTrust) {
     args.push("--skip-trust");
   }
@@ -701,11 +706,16 @@ export interface ProxyStatus {
   bindAll: boolean | null;
   bind: ProxyBindMode | null;
   httpRedirectPort: number | null;
+  idleExit: number | null;
   stateDir: string | null;
   occupantPid: number | null;
   occupantIsPortless: boolean | null;
 }
 
+/**
+ * Build the start request an inspection reads from PORTLESS_* env. Idle exit
+ * timing cannot change the intended port, so it is dropped here.
+ */
 function parseEnvRequestForInspect(env: NodeJS.ProcessEnv): ProxyStartRequest {
   const safe: NodeJS.ProcessEnv = { ...env };
   const dropInvalidPort = (name: string): void => {
@@ -716,6 +726,7 @@ function parseEnvRequestForInspect(env: NodeJS.ProcessEnv): ProxyStartRequest {
   dropInvalidPort("PORTLESS_REDIRECT_PORT");
   const httpRedirect = safe.PORTLESS_HTTP_REDIRECT?.trim();
   if (httpRedirect === "0" || httpRedirect === "false") delete safe.PORTLESS_REDIRECT_PORT;
+  delete safe.PORTLESS_IDLE_EXIT_AFTER;
   const tld = safe.PORTLESS_TLD?.trim();
   if (tld) {
     try {
@@ -747,12 +758,14 @@ async function inspectProxyInternal(
 ): Promise<ProxyInspection> {
   const env = options?.env ?? process.env;
   const baseRequest = options?.request ?? parseEnvRequestForInspect(env);
-  const request =
-    options?.port !== undefined ? { ...baseRequest, port: options.port } : baseRequest;
+  const request = {
+    ...(options?.port !== undefined ? { ...baseRequest, port: options.port } : baseRequest),
+    idleExitAfter: undefined,
+  };
   const defaultDir = env.PORTLESS_STATE_DIR || USER_STATE_DIR;
   const defaultSettings = new ProxyState(defaultDir).read();
   const intendedMode = resolveProxyMode(request, defaultSettings, {
-    recoverCrashedState: defaultSettings.port !== null,
+    recoverCrashedState: defaultSettings.port !== null || defaultSettings.idlePort !== null,
   });
   const intendedPort = options?.port ?? intendedMode.port;
   const verifyRecordedPid = (settings: ProxySettings): number | null => {
@@ -947,6 +960,7 @@ export function toProxyStatus(inspection: ProxyInspection): ProxyStatus {
       bindAll: inspection.settings.bindAll,
       bind: inspection.stateDir === null ? null : inspection.settings.bind,
       httpRedirectPort: inspection.settings.httpRedirectPort,
+      idleExit: inspection.settings.idleExit > 0 ? inspection.settings.idleExit : null,
       stateDir: inspection.stateDir,
       occupantPid: inspection.occupantPid,
       occupantIsPortless: true,
@@ -964,6 +978,7 @@ export function toProxyStatus(inspection: ProxyInspection): ProxyStatus {
     bindAll: null,
     bind: null,
     httpRedirectPort: null,
+    idleExit: null,
     stateDir: inspection.stateDir,
     occupantPid: inspection.occupantPid,
     occupantIsPortless: inspection.occupantIsPortless,
@@ -983,6 +998,7 @@ export async function discoverState(): Promise<{
   tlds: string[];
   lanMode: boolean;
   lanIp: string | null;
+  idleExit: number;
 }> {
   const info = await inspectProxyInternal(undefined, false);
   return {
@@ -993,6 +1009,7 @@ export async function discoverState(): Promise<{
     tlds: info.settings.tlds,
     lanMode: info.settings.lanIp !== null,
     lanIp: info.running ? info.settings.lanIp : null,
+    idleExit: info.settings.idleExit,
   };
 }
 
@@ -2218,6 +2235,8 @@ const ELEVATED_PORTLESS_ENV_VARS: readonly string[] = [
   "PORTLESS_BIND_ALL",
   "PORTLESS_HTTP_REDIRECT",
   "PORTLESS_REDIRECT_PORT",
+  "PORTLESS_IDLE_EXIT",
+  "PORTLESS_IDLE_EXIT_AFTER",
   "PORTLESS_SYNC_HOSTS",
   "PORTLESS_OPENSSL_TIMEOUT_MS",
   "PORTLESS_QUIET",

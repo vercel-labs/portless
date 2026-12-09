@@ -305,6 +305,16 @@ export function parseServiceInstallConfig(
   const request: ProxyStartRequest = {};
   let stateDir = env.PORTLESS_STATE_DIR || undefined;
 
+  const envIdleExit = parseBooleanEnv(env.PORTLESS_IDLE_EXIT);
+  if (
+    envIdleExit === true ||
+    (envIdleExit !== false && Boolean(env.PORTLESS_IDLE_EXIT_AFTER?.trim()))
+  ) {
+    throw new Error(
+      "Idle exit (PORTLESS_IDLE_EXIT, PORTLESS_IDLE_EXIT_AFTER) cannot be combined with service install: the service manager restarts the proxy whenever it exits. Use portless proxy start --idle-exit without a service instead."
+    );
+  }
+
   for (const [key, field] of SERVICE_BOOLEAN_ENV) {
     const enabled = parseBooleanEnv(env[key]);
     if (enabled !== null) request[field] = enabled;
@@ -707,6 +717,7 @@ function buildServiceEnv(ctx: ServiceContext, scope?: LinuxServiceScope): Record
     PORTLESS_WILDCARD: ctx.config.useWildcard ? "1" : "0",
     PORTLESS_UNPRIVILEGED: ctx.config.unprivileged ? "1" : "0",
     PORTLESS_BIND_ALL: ctx.config.bindAll ? "1" : "0",
+    PORTLESS_IDLE_EXIT: "0",
     ...ctx.config.extraEnv,
   };
 
@@ -1697,6 +1708,9 @@ ${colors.bold("Notes:")}
   Value flags accept both --flag <value> and --flag=<value>.
   The service uses the default clean URL mode unless options or PORTLESS_*
   environment variables are provided during install.
+  Idle exit (--idle-exit, --idle-exit-after, PORTLESS_IDLE_EXIT=1, and
+  PORTLESS_IDLE_EXIT_AFTER) is not supported with service install because
+  the service manager restarts the proxy whenever it exits.
   On Linux, Node under a non-root user's home directory (such as nvm, fnm,
   volta, or mise) uses a systemd user service (systemctl --user) that resolves
   node from PATH at startup, avoiding SELinux enforcing denials. User services
