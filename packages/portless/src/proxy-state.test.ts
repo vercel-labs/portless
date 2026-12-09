@@ -5,13 +5,18 @@ import * as path from "node:path";
 import {
   BIND_FILE,
   DEFAULT_HTTP_REDIRECT_PORT,
+  DEFAULT_IDLE_EXIT_SECONDS,
   DEFAULT_TLD,
+  IDLE_EXIT_FILE,
+  IDLE_PORT_FILE,
+  MAX_IDLE_EXIT_SECONDS,
   PID_FILE,
   PORT_FILE,
   ProxyState,
   REDIRECT_PORT_FILE,
   matchedTld,
   normalizeTlds,
+  parseIdleExitSeconds,
   primaryTld,
   readProxyStateFile,
   type ProxySettings,
@@ -178,14 +183,18 @@ describe("ProxyState", () => {
       pid: null,
       startTime: null,
       port: null,
+      idlePort: null,
       tls: false,
       customCert: false,
+      customCertPath: null,
+      customKeyPath: null,
       unprivileged: false,
       bindAll: false,
       bind: "loopback",
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: null,
+      idleExit: 0,
     });
   });
 
@@ -199,6 +208,8 @@ describe("ProxyState", () => {
     state.publish({
       tls: true,
       customCert: true,
+      customCertPath: "/etc/portless/cert.pem",
+      customKeyPath: "/etc/portless/key.pem",
       unprivileged: true,
       bindAll: true,
       lanIp: "192.168.1.42",
@@ -209,14 +220,18 @@ describe("ProxyState", () => {
       pid: 4321,
       startTime: "start-time",
       port: 443,
+      idlePort: null,
       tls: true,
       customCert: true,
+      customCertPath: "/etc/portless/cert.pem",
+      customKeyPath: "/etc/portless/key.pem",
       unprivileged: true,
       bindAll: true,
       bind: "wildcard",
       lanIp: "192.168.1.42",
       tlds: ["localhost", "test"],
       httpRedirectPort: 8080,
+      idleExit: 0,
     });
     expect(state.readRawPid()).toBe("4321");
   });
@@ -225,11 +240,40 @@ describe("ProxyState", () => {
     state.publish({
       tls: false,
       customCert: true,
+      customCertPath: "/c.pem",
+      customKeyPath: "/k.pem",
       unprivileged: false,
       lanIp: null,
       tlds: [DEFAULT_TLD],
     });
     expect(state.read().customCert).toBe(false);
+
+    state.publish({
+      tls: true,
+      customCert: true,
+      customCertPath: "/c.pem",
+      customKeyPath: "/k.pem",
+      unprivileged: false,
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+    });
+    expect(fs.readFileSync(path.join(dir, "proxy.custom-cert"), "utf-8")).toBe(
+      '{"cert":"/c.pem","key":"/k.pem"}'
+    );
+    expect(state.read()).toMatchObject({
+      customCert: true,
+      customCertPath: "/c.pem",
+      customKeyPath: "/k.pem",
+    });
+  });
+
+  it("reads a legacy custom cert marker without file paths", () => {
+    fs.writeFileSync(path.join(dir, "proxy.custom-cert"), "1");
+    expect(state.read()).toMatchObject({
+      customCert: true,
+      customCertPath: null,
+      customKeyPath: null,
+    });
   });
 
   it("writes the tld files for a custom list and drops them for the default", () => {
@@ -313,14 +357,18 @@ describe("ProxyState", () => {
       pid: null,
       startTime: null,
       port: null,
+      idlePort: null,
       tls: false,
       customCert: false,
+      customCertPath: null,
+      customKeyPath: null,
       unprivileged: false,
       bindAll: false,
       bind: "loopback",
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: null,
+      idleExit: 0,
     });
     expect(() => readProxyStateFile(path.join(dir, "proxy.port"))).toThrow(
       "Refusing symlinked file"
@@ -354,6 +402,8 @@ describe("ProxyState", () => {
       state.publish({
         tls: true,
         customCert: true,
+        customCertPath: "/etc/portless/cert.pem",
+        customKeyPath: "/etc/portless/key.pem",
         unprivileged: true,
         bindAll: true,
         lanIp: "192.168.1.42",
@@ -366,14 +416,18 @@ describe("ProxyState", () => {
         pid: 1234,
         startTime: "start-time",
         port: 443,
+        idlePort: null,
         tls: true,
         customCert: true,
+        customCertPath: "/etc/portless/cert.pem",
+        customKeyPath: "/etc/portless/key.pem",
         unprivileged: true,
         bindAll: true,
         bind: "wildcard",
         lanIp: "192.168.1.42",
         tlds: ["localhost", "test"],
         httpRedirectPort: 8080,
+        idleExit: 0,
       });
     }
   );
@@ -404,25 +458,32 @@ describe("ProxyState", () => {
     state.publish({
       tls: true,
       customCert: true,
+      customCertPath: "/c.pem",
+      customKeyPath: "/k.pem",
       unprivileged: true,
       bindAll: true,
       lanIp: "192.168.1.42",
       tlds: ["local"],
       httpRedirectPort: 8080,
     });
+    fs.writeFileSync(path.join(dir, IDLE_PORT_FILE), "8080");
     state.reset();
     expect(state.read()).toEqual({
       pid: null,
       startTime: null,
       port: null,
+      idlePort: null,
       tls: true,
       customCert: false,
+      customCertPath: null,
+      customKeyPath: null,
       unprivileged: true,
       bindAll: true,
       bind: "wildcard",
       lanIp: null,
       tlds: [DEFAULT_TLD],
       httpRedirectPort: DEFAULT_HTTP_REDIRECT_PORT,
+      idleExit: 0,
     });
     expect(fs.existsSync(path.join(dir, "proxy.tld"))).toBe(false);
     expect(fs.existsSync(path.join(dir, "proxy.tlds"))).toBe(false);
@@ -430,6 +491,8 @@ describe("ProxyState", () => {
     expect(fs.existsSync(path.join(dir, "proxy.bind-all"))).toBe(true);
     expect(fs.existsSync(path.join(dir, "proxy.bind"))).toBe(false);
     expect(fs.existsSync(path.join(dir, "proxy.unprivileged"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, "proxy.custom-cert"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, IDLE_PORT_FILE))).toBe(false);
 
     state.publish({
       tls: true,
@@ -496,6 +559,142 @@ describe("ProxyState", () => {
       }
     }
     expect(state.read().httpRedirectPort).toBe(expected);
+  });
+
+  it("round-trips the idle exit period and clears it when off", () => {
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+      idleExit: 12,
+    });
+    expect(fs.readFileSync(path.join(dir, IDLE_EXIT_FILE), "utf-8")).toBe("12");
+    expect(state.read().idleExit).toBe(12);
+
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+      idleExit: 0,
+    });
+    expect(fs.existsSync(path.join(dir, IDLE_EXIT_FILE))).toBe(false);
+    expect(state.read().idleExit).toBe(0);
+  });
+
+  it("keeps a recorded idle exit period when publish omits it", () => {
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+      idleExit: 7,
+    });
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+    });
+    expect(state.read().idleExit).toBe(7);
+  });
+
+  it("reads an invalid idle exit file as off", () => {
+    for (const content of ["0", "7200abc", String(MAX_IDLE_EXIT_SECONDS + 1)]) {
+      fs.writeFileSync(path.join(dir, IDLE_EXIT_FILE), content);
+      expect(state.read().idleExit).toBe(0);
+    }
+  });
+
+  it("keeps the idle exit marker across a plain reset", () => {
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+      idleExit: 15,
+    });
+    state.reset();
+    expect(fs.existsSync(path.join(dir, IDLE_EXIT_FILE))).toBe(true);
+    expect(state.read().idleExit).toBe(15);
+  });
+
+  it("keeps every settings file across a reset that keeps settings", () => {
+    state.publishListener(4321, 443, "start-time");
+    state.publish({
+      tls: true,
+      customCert: true,
+      customCertPath: "/c.pem",
+      customKeyPath: "/k.pem",
+      unprivileged: true,
+      bindAll: true,
+      lanIp: "192.168.1.42",
+      tlds: ["local"],
+      httpRedirectPort: 8080,
+      idleExit: 9,
+    });
+    state.reset({ keepSettings: true });
+    expect(fs.existsSync(path.join(dir, "proxy.start"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, PID_FILE))).toBe(false);
+    expect(fs.existsSync(path.join(dir, PORT_FILE))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, IDLE_PORT_FILE), "utf-8")).toBe("443");
+    expect(state.read()).toEqual({
+      pid: null,
+      startTime: null,
+      port: null,
+      idlePort: 443,
+      tls: true,
+      customCert: true,
+      customCertPath: "/c.pem",
+      customKeyPath: "/k.pem",
+      unprivileged: true,
+      bindAll: true,
+      bind: "wildcard",
+      lanIp: "192.168.1.42",
+      tlds: ["local"],
+      httpRedirectPort: 8080,
+      idleExit: 9,
+    });
+  });
+
+  it("clears a remembered idle port once a live listener publishes", () => {
+    fs.writeFileSync(path.join(dir, IDLE_PORT_FILE), "8080");
+    expect(state.read().idlePort).toBe(8080);
+    state.publishListener(4321, 443, null);
+    expect(fs.existsSync(path.join(dir, IDLE_PORT_FILE))).toBe(false);
+    expect(state.read().idlePort).toBeNull();
+  });
+});
+
+describe("parseIdleExitSeconds", () => {
+  it.each([
+    ["1", 1],
+    [" 30 ", 30],
+    [String(DEFAULT_IDLE_EXIT_SECONDS), DEFAULT_IDLE_EXIT_SECONDS],
+    [String(MAX_IDLE_EXIT_SECONDS), MAX_IDLE_EXIT_SECONDS],
+  ])("parses %j", (value, expected) => {
+    expect(parseIdleExitSeconds(value)).toBe(expected);
+  });
+
+  it.each([
+    "",
+    "   ",
+    "0",
+    "-1",
+    "1.5",
+    "12abc",
+    "1e3",
+    "0x10",
+    String(MAX_IDLE_EXIT_SECONDS + 1),
+    "9007199254740993",
+  ])("rejects %j", (value) => {
+    expect(parseIdleExitSeconds(value)).toBeNull();
   });
 });
 

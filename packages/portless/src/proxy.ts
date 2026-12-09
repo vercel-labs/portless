@@ -6,6 +6,7 @@ import type { ProxyPageContext, ProxyServerOptions, RouteInfo } from "./types.js
 import { UpstreamPool } from "./upstream-pool.js";
 import { isLoopbackPeer, parsePort } from "./utils.js";
 import { renderPage } from "./pages.js";
+import { LEASE_ACK, LEASE_HEADER, LEASE_PATH } from "./idle-exit.js";
 import {
   HOSTS_SYNC_AUTH_CHALLENGE_HEADER,
   HOSTS_SYNC_AUTH_HEADER,
@@ -174,6 +175,44 @@ function handleHostsSyncRequest(
   }
   res.writeHead(204);
   res.end();
+}
+
+function handleLeaseRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  onLeaseRequest: ProxyServerOptions["onLeaseRequest"]
+): void {
+  if (
+    !isLoopbackPeer(req.socket.remoteAddress) ||
+    getSingleRawHeader(req, LEASE_HEADER) !== "1" ||
+    req.headers.origin !== undefined ||
+    req.headers["sec-fetch-site"] !== undefined
+  ) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("Forbidden");
+    return;
+  }
+  if (!onLeaseRequest) {
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("Not Found");
+    return;
+  }
+  const result = onLeaseRequest({
+    on: (event, listener) => res.on(event, listener),
+    end: () => res.end(),
+  });
+  if (result === "full") {
+    res.writeHead(429, { "Content-Type": "text/plain" });
+    res.end("Too many leases");
+    return;
+  }
+  if (result === "closing") {
+    res.writeHead(503, { "Content-Type": "text/plain", Connection: "close" });
+    res.end("Proxy is stopping");
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+  res.write(LEASE_ACK);
 }
 
 /**
@@ -401,6 +440,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     onError = (msg: string) => console.error(msg),
     onHostsSyncRequest,
     hostsSyncToken,
+    onLeaseRequest,
     tls,
     renderPage: customRenderPage,
   } = options;
@@ -459,16 +499,18 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       }
     }
 
-    const routes = getRoutes();
-
-    if (
-      req.method === "POST" &&
-      req.url === HOSTS_SYNC_PATH &&
-      isLoopbackAuthority(rawHost.toLowerCase())
-    ) {
-      handleHostsSyncRequest(req, res, onHostsSyncRequest, hostsSyncToken);
-      return;
+    if (req.method === "POST" && isLoopbackAuthority(rawHost.toLowerCase())) {
+      if (req.url === HOSTS_SYNC_PATH) {
+        handleHostsSyncRequest(req, res, onHostsSyncRequest, hostsSyncToken);
+        return;
+      }
+      if (req.url === LEASE_PATH) {
+        handleLeaseRequest(req, res, onLeaseRequest);
+        return;
+      }
     }
+
+    const routes = getRoutes();
 
     const host = extractHostname(rawHost);
 
