@@ -14,6 +14,7 @@ import {
   DEFAULT_TLD,
   ProxyState,
   defaultProxySettings,
+  hasRecoverableSession,
   normalizeTlds,
   parseTldList,
   primaryTld,
@@ -765,7 +766,7 @@ async function inspectProxyInternal(
   const defaultDir = env.PORTLESS_STATE_DIR || USER_STATE_DIR;
   const defaultSettings = new ProxyState(defaultDir).read();
   const intendedMode = resolveProxyMode(request, defaultSettings, {
-    recoverCrashedState: defaultSettings.port !== null || defaultSettings.idlePort !== null,
+    recoverCrashedState: hasRecoverableSession(defaultSettings),
   });
   const intendedPort = options?.port ?? intendedMode.port;
   const verifyRecordedPid = (settings: ProxySettings): number | null => {
