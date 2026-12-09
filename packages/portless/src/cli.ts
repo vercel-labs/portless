@@ -60,6 +60,7 @@ import {
 } from "./lan.js";
 import {
   generateHostsSyncToken,
+  readHostsSyncToken,
   removeHostsSyncToken,
   writeHostsSyncToken,
 } from "./hosts-sync-auth.js";
@@ -1774,6 +1775,15 @@ function resolveProxyStart(request: ProxyStartRequest, stateDir: string): Resolv
   });
 }
 
+function failLeaseLimit(): never {
+  console.error(
+    colors.red(
+      `Error: Proxy reached its idle-exit lease limit (${MAX_LEASES} active sessions). Stop another app or disable idle exit with PORTLESS_IDLE_EXIT=0.`
+    )
+  );
+  process.exit(1);
+}
+
 /**
  * Hold a proxy lease for this process when the proxy may idle exit. Returns
  * false when the caller should start a fresh proxy because the one answering
@@ -1782,21 +1792,16 @@ function resolveProxyStart(request: ProxyStartRequest, stateDir: string): Resolv
 async function acquireProxyLease(
   inspection: Pick<ProxyInspection, "port" | "settings" | "stateDir">
 ): Promise<boolean> {
-  if (inspection.stateDir !== null && inspection.settings.idleExit === 0) return true;
+  if (inspection.stateDir === null || inspection.settings.idleExit === 0) return true;
   for (let attempt = 0; attempt < 60; attempt++) {
     if (attempt > 0) {
       await new Promise((resolve) => setTimeout(resolve, 50));
       if (!(await isProxyRunning(inspection.port))) return false;
     }
-    const lease = await holdProxyLease(inspection.port, inspection.settings.tls);
-    if (lease === "full") {
-      console.error(
-        colors.red(
-          `Error: Proxy reached its idle-exit lease limit (${MAX_LEASES} active sessions). Stop another app or disable idle exit with PORTLESS_IDLE_EXIT=0.`
-        )
-      );
-      process.exit(1);
-    }
+    const token = readHostsSyncToken(inspection.stateDir);
+    if (!token) return true;
+    const lease = await holdProxyLease(inspection.port, inspection.settings.tls, token);
+    if (lease === "full") failLeaseLimit();
     if (lease === "unreachable") return false;
     if (lease !== "closing") return true;
   }
@@ -1899,14 +1904,9 @@ async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsurePro
   }
 
   if (discovered.idleExit > 0) {
-    const lease = await holdProxyLease(discovered.port, discovered.tls);
-    if (lease === "full") {
-      console.error(
-        colors.red(
-          `Error: Proxy reached its idle-exit lease limit (${MAX_LEASES} active sessions). Stop another app or disable idle exit with PORTLESS_IDLE_EXIT=0.`
-        )
-      );
-      process.exit(1);
+    const token = readHostsSyncToken(discovered.dir);
+    if (token && (await holdProxyLease(discovered.port, discovered.tls, token)) === "full") {
+      failLeaseLimit();
     }
   }
   return { started: true, state: discovered };

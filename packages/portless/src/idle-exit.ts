@@ -1,5 +1,6 @@
 import * as http from "node:http";
 import * as https from "node:https";
+import { HOSTS_SYNC_AUTH_HEADER } from "./hosts-sync-auth.js";
 
 /** How long an idle exit proxy keeps running after boot before any app has leased it. */
 export const IDLE_EXIT_BOOT_GRACE_MS = 30_000;
@@ -146,7 +147,11 @@ export function createIdleExitTracker(options: IdleExitTrackerOptions): {
  * Hold a lease against a running proxy, resolving once the proxy acknowledges
  * it. A held lease keeps the socket open until the caller drops it.
  */
-export function holdProxyLease(port: number, tls = false): Promise<ProxyLease> {
+export function holdProxyLease(
+  port: number,
+  tls = false,
+  token?: string | null
+): Promise<ProxyLease> {
   return new Promise((resolve) => {
     let settled = false;
     const settle = (result: ProxyLease): void => {
@@ -159,7 +164,10 @@ export function holdProxyLease(port: number, tls = false): Promise<ProxyLease> {
       port,
       path: LEASE_PATH,
       method: "POST",
-      headers: { [LEASE_HEADER]: "1" },
+      headers: {
+        [LEASE_HEADER]: "1",
+        ...(token ? { [HOSTS_SYNC_AUTH_HEADER]: token } : {}),
+      },
       agent: false,
       timeout: LEASE_TIMEOUT_MS,
       ...(tls ? { rejectUnauthorized: false } : {}),
