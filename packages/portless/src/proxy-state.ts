@@ -11,7 +11,7 @@ export const DEFAULT_HTTP_REDIRECT_PORT = 80;
 /** State file that holds the running proxy's process id. */
 export const PID_FILE = "proxy.pid";
 
-/** State file that holds the running proxy's port. */
+/** Legacy state file that held the running proxy's port. */
 export const PORT_FILE = "proxy.port";
 
 /** State file that holds the running proxy's start time. */
@@ -26,13 +26,13 @@ export const BIND_FILE = "proxy.bind";
 /** Where the proxy listens: this machine only, or every interface. */
 export type ProxyBindMode = "loopback" | "wildcard";
 
-/** State file that holds the HTTP port that redirects to HTTPS, or 0 when redirecting is off. */
+/** Legacy state file that held the HTTP port that redirects to HTTPS, or 0 when off. */
 export const REDIRECT_PORT_FILE = "proxy.redirect-port";
 
-/** State file that holds the idle exit grace period in seconds, or 0 when idle exit is off. */
+/** Legacy state file that held the idle exit grace period in seconds, or 0 when off. */
 export const IDLE_EXIT_FILE = "proxy.idle-exit";
 
-/** State file that remembers the port an idle exit proxy was listening on. */
+/** Legacy state file that remembered the port an idle exit proxy was listening on. */
 export const IDLE_PORT_FILE = "proxy.idle-port";
 
 /** Default linger seconds an idle exit proxy waits after its last lease closes. */
@@ -40,6 +40,11 @@ export const DEFAULT_IDLE_EXIT_SECONDS = 5;
 
 /** Largest idle exit period that still fits a safe Node timer delay of `seconds * 1000`. */
 export const MAX_IDLE_EXIT_SECONDS = 2_147_483;
+
+/** The one state file that holds the proxy's lifecycle and settings. */
+export const STATE_FILE = "proxy.state.json";
+
+const STATE_VERSION = 1;
 
 const START_TEMP_FILE = `${START_FILE}.tmp`;
 
@@ -52,13 +57,10 @@ const TLD_FILE = "proxy.tld";
 const TLDS_FILE = "proxy.tlds";
 const MAX_STATE_FILE_BYTES = 64 * 1024;
 
-/** Every file name the proxy owns inside a state directory. */
-export const PROXY_FILES: readonly string[] = [
-  PID_FILE,
+/** Marker files a state directory carried before the single state file. */
+const LEGACY_STATE_FILES: readonly string[] = [
   PORT_FILE,
-  START_FILE,
-  START_TEMP_FILE,
-  LOG_FILE,
+  IDLE_PORT_FILE,
   TLS_FILE,
   CUSTOM_CERT_FILE,
   UNPRIVILEGED_FILE,
@@ -66,10 +68,30 @@ export const PROXY_FILES: readonly string[] = [
   BIND_FILE,
   REDIRECT_PORT_FILE,
   IDLE_EXIT_FILE,
-  IDLE_PORT_FILE,
   TLD_FILE,
   TLDS_FILE,
   LAN_FILE,
+];
+
+/** Legacy markers that describe a proxy session rather than a sticky setting. */
+const LEGACY_SESSION_FILES: readonly string[] = [
+  TLS_FILE,
+  CUSTOM_CERT_FILE,
+  BIND_FILE,
+  LAN_FILE,
+  TLD_FILE,
+  TLDS_FILE,
+  REDIRECT_PORT_FILE,
+];
+
+/** Every file name the proxy owns inside a state directory. */
+export const PROXY_FILES: readonly string[] = [
+  STATE_FILE,
+  PID_FILE,
+  START_FILE,
+  START_TEMP_FILE,
+  LOG_FILE,
+  ...LEGACY_STATE_FILES,
   HOSTS_SYNC_AUTH_FILE,
   HOSTS_SYNC_AUTH_TEMP_FILE,
 ];
@@ -93,25 +115,49 @@ export type ProxySettings = {
   idleExit: number;
 };
 
+/** Settings that belong to one proxy session. */
+export type ProxySessionSettings = {
+  tls: boolean;
+  customCert: boolean;
+  customCertPath: string | null;
+  customKeyPath: string | null;
+  bind: ProxyBindMode;
+  lanIp: string | null;
+  tlds: string[];
+  httpRedirectPort: number | null;
+};
+
+/** Settings that outlive a session until the user changes them. */
+export type ProxyStickySettings = {
+  unprivileged: boolean;
+  unprivilegedTls: boolean;
+  bindAll: boolean;
+  idleExit: number;
+};
+
+/**
+ * What the state directory knows about the proxy: stopped with only sticky
+ * settings, running on a port, or dormant on the port an idle exit left behind.
+ */
+export type ProxyLifecycle =
+  | { state: "stopped"; sticky: ProxyStickySettings }
+  | {
+      state: "running";
+      port: number | null;
+      session: ProxySessionSettings;
+      sticky: ProxyStickySettings;
+    }
+  | {
+      state: "dormant";
+      reason: "idle";
+      port: number;
+      session: ProxySessionSettings;
+      sticky: ProxyStickySettings;
+    };
+
 /** Whether persisted settings hold a previous session to recover after a crash or idle exit. */
 export function hasRecoverableSession(settings: Pick<ProxySettings, "port" | "idlePort">): boolean {
   return settings.port !== null || settings.idlePort !== null;
-}
-
-/** Read a proxy state file through its pinned directory handle, returning null when missing. */
-export function readProxyStateFile(file: string): string | null {
-  const dir = path.dirname(file);
-  const opened = openTrustedStateDir(dir);
-  if (opened.status === "missing") return null;
-  if (opened.status !== "ok") {
-    throw new Error(`Cannot use state directory ${dir}: ${opened.error}`);
-  }
-  try {
-    const content = opened.handle.readFile(path.basename(file), MAX_STATE_FILE_BYTES);
-    return content === null ? null : content.toString("utf-8").trim();
-  } finally {
-    opened.handle.close();
-  }
 }
 
 function readText(handle: TrustedStateDir, name: string): string | null {
@@ -128,11 +174,6 @@ function removeBestEffort(handle: TrustedStateDir, name: string): void {
   } catch {
     return;
   }
-}
-
-function setMarker(handle: TrustedStateDir, name: string, enabled: boolean): void {
-  if (enabled) handle.writeAtomicFile(name, "1");
-  else removeBestEffort(handle, name);
 }
 
 function parsePort(raw: string | null): number | null {
@@ -246,24 +287,258 @@ function readTldsFrom(handle: TrustedStateDir): string[] {
   }
 }
 
-/** Record the redirect port on a pinned handle, or clear it when redirecting is off. */
-function setHttpRedirectPortOn(handle: TrustedStateDir, tls: boolean, port: number | null): void {
-  if (!tls || port === DEFAULT_HTTP_REDIRECT_PORT) {
-    removeBestEffort(handle, REDIRECT_PORT_FILE);
-    return;
-  }
-  handle.writeAtomicFile(REDIRECT_PORT_FILE, port === null ? "0" : String(port));
+/** Normalize a redirect port: null when redirecting is off, the port when it is on. */
+function redirectPortFor(tls: boolean, port: number | null | undefined): number | null {
+  if (!tls) return null;
+  const resolved = port === undefined ? DEFAULT_HTTP_REDIRECT_PORT : port;
+  return resolved !== null && resolved >= 1 && resolved <= 65535 ? resolved : null;
 }
 
-function writeTldsTo(handle: TrustedStateDir, tlds: readonly string[]): void {
-  const unique = [...new Set(tlds)];
-  if (unique.length === 1 && unique[0] === DEFAULT_TLD) {
-    removeBestEffort(handle, TLDS_FILE);
-    removeBestEffort(handle, TLD_FILE);
+/** Default sticky settings for a proxy the state directory has never recorded. */
+function defaultSticky(): ProxyStickySettings {
+  return { unprivileged: false, unprivilegedTls: false, bindAll: false, idleExit: 0 };
+}
+
+/** Default lifecycle for a proxy the state directory has never recorded. */
+function defaultLifecycle(): ProxyLifecycle {
+  return { state: "stopped", sticky: defaultSticky() };
+}
+
+/** Settings a stopped proxy keeps: only the TLS choice an unprivileged run remembers. */
+function sessionFromSticky(sticky: ProxyStickySettings): ProxySessionSettings {
+  const tls = sticky.unprivileged && sticky.unprivilegedTls;
+  return {
+    tls,
+    customCert: false,
+    customCertPath: null,
+    customKeyPath: null,
+    bind: inferBind(null, sticky.bindAll, sticky.unprivileged),
+    lanIp: null,
+    tlds: [DEFAULT_TLD],
+    httpRedirectPort: tls ? DEFAULT_HTTP_REDIRECT_PORT : null,
+  };
+}
+
+function sessionOf(lifecycle: ProxyLifecycle): ProxySessionSettings {
+  return lifecycle.state === "stopped" ? sessionFromSticky(lifecycle.sticky) : lifecycle.session;
+}
+
+/** Project a lifecycle onto the settings snapshot the rest of the CLI reads. */
+function settingsFromLifecycle(
+  lifecycle: ProxyLifecycle
+): Omit<ProxySettings, "pid" | "startTime"> {
+  const { unprivileged, bindAll, idleExit } = lifecycle.sticky;
+  if (lifecycle.state === "stopped") {
+    return {
+      port: null,
+      idlePort: null,
+      ...sessionFromSticky(lifecycle.sticky),
+      unprivileged,
+      bindAll,
+      idleExit,
+    };
+  }
+  const { session } = lifecycle;
+  return {
+    port: lifecycle.state === "running" ? lifecycle.port : null,
+    idlePort: lifecycle.state === "dormant" ? lifecycle.port : null,
+    tls: session.tls,
+    customCert: session.customCert,
+    customCertPath: session.customCertPath,
+    customKeyPath: session.customKeyPath,
+    bind: session.bind,
+    lanIp: session.lanIp,
+    tlds: session.tlds,
+    httpRedirectPort:
+      session.tls && session.httpRedirectPort !== lifecycle.port ? session.httpRedirectPort : null,
+    unprivileged,
+    bindAll,
+    idleExit,
+  };
+}
+
+/** Keep a lifecycle's state and sticky settings while replacing its session settings. */
+function lifecycleWithSession(
+  lifecycle: ProxyLifecycle,
+  session: ProxySessionSettings
+): ProxyLifecycle {
+  if (lifecycle.state === "stopped") {
+    return { state: "running", port: null, session, sticky: lifecycle.sticky };
+  }
+  return { ...lifecycle, session };
+}
+
+/** Remember a running proxy's port for the next auto-start, keeping its settings. */
+function idleLifecycle(lifecycle: ProxyLifecycle): ProxyLifecycle {
+  if (lifecycle.state !== "running" || lifecycle.port === null) return lifecycle;
+  return {
+    state: "dormant",
+    reason: "idle",
+    port: lifecycle.port,
+    session: lifecycle.session,
+    sticky: lifecycle.sticky,
+  };
+}
+
+/** Drop the session settings a stop clears, remembering what sticky settings keep. */
+function stoppedLifecycle(lifecycle: ProxyLifecycle): ProxyLifecycle {
+  const { unprivileged, bindAll, idleExit } = lifecycle.sticky;
+  const previousTls =
+    lifecycle.state === "stopped" ? lifecycle.sticky.unprivilegedTls : lifecycle.session.tls;
+  return {
+    state: "stopped",
+    sticky: { unprivileged, unprivilegedTls: unprivileged && previousTls, bindAll, idleExit },
+  };
+}
+
+/** Whether a lifecycle records nothing, so its state file can be removed outright. */
+function isDefaultStopped(lifecycle: ProxyLifecycle): boolean {
+  return (
+    lifecycle.state === "stopped" &&
+    !lifecycle.sticky.unprivileged &&
+    !lifecycle.sticky.bindAll &&
+    lifecycle.sticky.idleExit === 0
+  );
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+function sanitizePath(value: unknown, enabled: boolean): string | null {
+  return enabled && typeof value === "string" ? value : null;
+}
+
+function sanitizePort(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 65535) {
+    return null;
+  }
+  return value;
+}
+
+function sanitizeIdleExit(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) return 0;
+  return value >= 0 && value <= MAX_IDLE_EXIT_SECONDS ? value : 0;
+}
+
+function sanitizeTlds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [DEFAULT_TLD];
+  const valid = value.filter(
+    (entry): entry is string => typeof entry === "string" && validateTld(entry) === null
+  );
+  return normalizeTlds(valid);
+}
+
+/** Read session settings, replacing every value that is missing or malformed. */
+function sanitizeSession(value: unknown): ProxySessionSettings {
+  const record = asRecord(value);
+  const tls = record.tls === true;
+  const customCert = tls && record.customCert === true;
+  const bind = record.bind;
+  return {
+    tls,
+    customCert,
+    customCertPath: sanitizePath(record.customCertPath, customCert),
+    customKeyPath: sanitizePath(record.customKeyPath, customCert),
+    bind: bind === "loopback" || bind === "wildcard" ? bind : "loopback",
+    lanIp: typeof record.lanIp === "string" && record.lanIp ? record.lanIp : null,
+    tlds: sanitizeTlds(record.tlds),
+    httpRedirectPort: sanitizePort(record.httpRedirectPort),
+  };
+}
+
+/** Read sticky settings, replacing every value that is missing or malformed. */
+function sanitizeSticky(value: unknown): ProxyStickySettings {
+  const record = asRecord(value);
+  return {
+    unprivileged: record.unprivileged === true,
+    unprivilegedTls: record.unprivilegedTls === true,
+    bindAll: record.bindAll === true,
+    idleExit: sanitizeIdleExit(record.idleExit),
+  };
+}
+
+/** Parse the state file, returning null when it is not a usable version 1 record. */
+function parseStateFile(raw: string | null): ProxyLifecycle | null {
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const record = asRecord(parsed);
+  if (record.version !== STATE_VERSION) return null;
+  const sticky = sanitizeSticky(record.sticky);
+  if (record.state === "stopped") return { state: "stopped", sticky };
+  const session = sanitizeSession(record.session);
+  const port = sanitizePort(record.port);
+  if (record.state === "running") return { state: "running", port, session, sticky };
+  if (record.state === "dormant" && record.reason === "idle" && port !== null) {
+    return { state: "dormant", reason: "idle", port, session, sticky };
+  }
+  return null;
+}
+
+/** Whether a legacy directory recorded session settings on top of its port. */
+function hasLegacySession(handle: TrustedStateDir): boolean {
+  return LEGACY_SESSION_FILES.some((name) => handle.hasRegularFile(name));
+}
+
+/** Read a directory written before the single state file into the same lifecycle. */
+function readLegacyLifecycle(handle: TrustedStateDir): ProxyLifecycle {
+  const port = parsePort(readText(handle, PORT_FILE));
+  const idlePort = parsePort(readText(handle, IDLE_PORT_FILE));
+  const tls = handle.hasRegularFile(TLS_FILE);
+  const unprivileged = handle.hasRegularFile(UNPRIVILEGED_FILE);
+  const bindAll = handle.hasRegularFile(BIND_ALL_FILE);
+  const lanIp = readText(handle, LAN_FILE);
+  const { customCert, customCertPath, customKeyPath } = readCustomCertFrom(handle);
+  const sticky: ProxyStickySettings = {
+    unprivileged,
+    unprivilegedTls: unprivileged && tls,
+    bindAll,
+    idleExit: parseIdleExitSeconds(readText(handle, IDLE_EXIT_FILE) ?? "") ?? 0,
+  };
+  const session: ProxySessionSettings = {
+    tls,
+    customCert,
+    customCertPath,
+    customKeyPath,
+    bind: parseBind(readText(handle, BIND_FILE), inferBind(lanIp, bindAll, unprivileged)),
+    lanIp,
+    tlds: readTldsFrom(handle),
+    httpRedirectPort: parseHttpRedirectPort(
+      readText(handle, REDIRECT_PORT_FILE),
+      tls,
+      port ?? idlePort
+    ),
+  };
+  if (port !== null) return { state: "running", port, session, sticky };
+  if (idlePort !== null) {
+    return { state: "dormant", reason: "idle", port: idlePort, session, sticky };
+  }
+  if (hasLegacySession(handle)) return { state: "running", port: null, session, sticky };
+  return { state: "stopped", sticky };
+}
+
+/** Read the lifecycle from one pinned handle, accepting directories written before it. */
+function readLifecycleFrom(handle: TrustedStateDir): ProxyLifecycle {
+  if (!handle.hasRegularFile(STATE_FILE)) return readLegacyLifecycle(handle);
+  return parseStateFile(readText(handle, STATE_FILE)) ?? defaultLifecycle();
+}
+
+/** Replace every state file with the single state file, dropping legacy markers. */
+function writeLifecycle(handle: TrustedStateDir, lifecycle: ProxyLifecycle): void {
+  for (const name of LEGACY_STATE_FILES) removeBestEffort(handle, name);
+  if (isDefaultStopped(lifecycle)) {
+    removeBestEffort(handle, STATE_FILE);
     return;
   }
-  handle.writeAtomicFile(TLDS_FILE, unique.join("\n") + "\n");
-  handle.writeAtomicFile(TLD_FILE, unique[0] ?? DEFAULT_TLD);
+  handle.writeAtomicFile(
+    STATE_FILE,
+    `${JSON.stringify({ version: STATE_VERSION, ...lifecycle })}\n`
+  );
 }
 
 /** Build a full settings snapshot, starting from the values an empty state directory reads. */
@@ -310,19 +585,29 @@ export class ProxyState {
     }
   }
 
-  /** Read one state file, throwing instead of falling back when it is unsafe or unreadable. */
-  private readRaw(name: string): string | null {
+  /**
+   * Run `fn` on a pinned handle, returning `whenMissing` for an absent directory
+   * and throwing when the directory is unsafe or unreadable.
+   */
+  private withStrictOpen<T>(whenMissing: T, fn: (handle: TrustedStateDir) => T): T {
     const opened = openTrustedStateDir(this.dir, { followSymlinks: this.followSymlinks });
-    if (opened.status === "missing") return null;
+    if (opened.status === "missing") return whenMissing;
     if (opened.status !== "ok") {
       throw new Error(`Cannot use state directory ${this.dir}: ${opened.error}`);
     }
     try {
-      const content = opened.handle.readFile(name, MAX_STATE_FILE_BYTES);
-      return content === null ? null : content.toString("utf-8").trim();
+      return fn(opened.handle);
     } finally {
       opened.handle.close();
     }
+  }
+
+  /** Read one state file, throwing instead of falling back when it is unsafe or unreadable. */
+  private readRaw(name: string): string | null {
+    return this.withStrictOpen(null, (handle) => {
+      const content = handle.readFile(name, MAX_STATE_FILE_BYTES);
+      return content === null ? null : content.toString("utf-8").trim();
+    });
   }
 
   /**
@@ -330,55 +615,28 @@ export class ProxyState {
    * callers leave a file another proxy has taken over in place.
    */
   private removeIfMatches(name: string, expected: string): boolean {
-    const opened = openTrustedStateDir(this.dir, { followSymlinks: this.followSymlinks });
-    if (opened.status === "missing") return true;
-    if (opened.status !== "ok") {
-      throw new Error(`Cannot use state directory ${this.dir}: ${opened.error}`);
-    }
-    try {
-      const content = opened.handle.readFile(name, MAX_STATE_FILE_BYTES);
+    return this.withStrictOpen(true, (handle) => {
+      const content = handle.readFile(name, MAX_STATE_FILE_BYTES);
       if (content === null) return true;
       if (content.toString("utf-8").trim() !== expected) return false;
-      opened.handle.removeFile(name);
+      handle.removeFile(name);
       return true;
-    } finally {
-      opened.handle.close();
-    }
+    });
   }
 
   /** Read the persisted settings from one pinned handle, falling back to defaults for absent files. */
   read(): ProxySettings {
     const defaults = defaultProxySettings();
-    return this.withOpen(defaults, (handle) => {
-      const port = parsePort(readText(handle, PORT_FILE));
-      const idlePort = parsePort(readText(handle, IDLE_PORT_FILE));
-      const tls = handle.hasRegularFile(TLS_FILE);
-      const unprivileged = handle.hasRegularFile(UNPRIVILEGED_FILE);
-      const bindAll = handle.hasRegularFile(BIND_ALL_FILE);
-      const lanIp = readText(handle, LAN_FILE);
-      const { customCert, customCertPath, customKeyPath } = readCustomCertFrom(handle);
-      return {
-        pid: parsePid(readText(handle, PID_FILE)),
-        startTime: readText(handle, START_FILE),
-        port,
-        idlePort,
-        tls,
-        customCert,
-        customCertPath,
-        customKeyPath,
-        unprivileged,
-        bindAll,
-        bind: parseBind(readText(handle, BIND_FILE), inferBind(lanIp, bindAll, unprivileged)),
-        lanIp,
-        tlds: readTldsFrom(handle),
-        httpRedirectPort: parseHttpRedirectPort(
-          readText(handle, REDIRECT_PORT_FILE),
-          tls,
-          port ?? idlePort
-        ),
-        idleExit: parseIdleExitSeconds(readText(handle, IDLE_EXIT_FILE) ?? "") ?? 0,
-      };
-    });
+    return this.withOpen(defaults, (handle) => ({
+      pid: parsePid(readText(handle, PID_FILE)),
+      startTime: readText(handle, START_FILE),
+      ...settingsFromLifecycle(readLifecycleFrom(handle)),
+    }));
+  }
+
+  /** Read the lifecycle the state directory records. */
+  readLifecycle(): ProxyLifecycle {
+    return this.withOpen(defaultLifecycle(), (handle) => readLifecycleFrom(handle));
   }
 
   publishListener(pid: number, port: number, startTime: string | null): void {
@@ -391,8 +649,13 @@ export class ProxyState {
         removeBestEffort(handle, START_FILE);
       }
       handle.writeAtomicFile(PID_FILE, String(pid));
-      handle.writeAtomicFile(PORT_FILE, String(port));
-      removeBestEffort(handle, IDLE_PORT_FILE);
+      const current = readLifecycleFrom(handle);
+      writeLifecycle(handle, {
+        state: "running",
+        port,
+        session: sessionOf(current),
+        sticky: current.sticky,
+      });
     });
   }
 
@@ -411,78 +674,70 @@ export class ProxyState {
     idleExit?: number;
   }): void {
     withEnsuredStateDir(this.dir, (handle) => {
-      setMarker(handle, TLS_FILE, settings.tls);
-      if (settings.tls && settings.customCert) {
-        if (settings.customCertPath && settings.customKeyPath) {
-          handle.writeAtomicFile(
-            CUSTOM_CERT_FILE,
-            JSON.stringify({ cert: settings.customCertPath, key: settings.customKeyPath })
-          );
-        } else {
-          handle.writeAtomicFile(CUSTOM_CERT_FILE, "1");
-        }
-      } else {
-        removeBestEffort(handle, CUSTOM_CERT_FILE);
-      }
-      writeTldsTo(handle, settings.tlds);
-      if (settings.lanIp) handle.writeAtomicFile(LAN_FILE, settings.lanIp);
-      else removeBestEffort(handle, LAN_FILE);
-      setMarker(handle, UNPRIVILEGED_FILE, settings.unprivileged);
-      setMarker(handle, BIND_ALL_FILE, settings.bindAll ?? false);
-      handle.writeAtomicFile(
-        BIND_FILE,
-        settings.bind ?? inferBind(settings.lanIp, settings.bindAll ?? false, settings.unprivileged)
-      );
-      setHttpRedirectPortOn(
-        handle,
-        settings.tls,
-        settings.httpRedirectPort === undefined
-          ? DEFAULT_HTTP_REDIRECT_PORT
-          : settings.httpRedirectPort
-      );
-      if (settings.idleExit !== undefined) {
-        if (settings.idleExit > 0)
-          handle.writeAtomicFile(IDLE_EXIT_FILE, String(settings.idleExit));
-        else removeBestEffort(handle, IDLE_EXIT_FILE);
-      }
+      const current = readLifecycleFrom(handle);
+      const tls = settings.tls;
+      const customCert = tls && settings.customCert;
+      writeLifecycle(handle, {
+        state: "running",
+        port: current.state === "running" ? current.port : null,
+        session: {
+          tls,
+          customCert,
+          customCertPath: sanitizePath(settings.customCertPath, customCert),
+          customKeyPath: sanitizePath(settings.customKeyPath, customCert),
+          bind:
+            settings.bind ??
+            inferBind(settings.lanIp, settings.bindAll ?? false, settings.unprivileged),
+          lanIp: settings.lanIp,
+          tlds: normalizeTlds(settings.tlds),
+          httpRedirectPort: redirectPortFor(tls, settings.httpRedirectPort),
+        },
+        sticky: {
+          unprivileged: settings.unprivileged,
+          unprivilegedTls: settings.unprivileged && tls,
+          bindAll: settings.bindAll ?? false,
+          idleExit:
+            settings.idleExit === undefined
+              ? current.sticky.idleExit
+              : sanitizeIdleExit(settings.idleExit),
+        },
+      });
     });
   }
 
-  /** Record the HTTP port that redirects to HTTPS, or 0 when redirecting is off. */
+  /** Record the HTTP port that redirects to HTTPS, or null when redirecting is off. */
   setHttpRedirectPort(tls: boolean, port: number | null): void {
-    withEnsuredStateDir(this.dir, (handle) => setHttpRedirectPortOn(handle, tls, port));
+    withEnsuredStateDir(this.dir, (handle) => {
+      const current = readLifecycleFrom(handle);
+      const session = { ...sessionOf(current), httpRedirectPort: redirectPortFor(tls, port) };
+      writeLifecycle(handle, lifecycleWithSession(current, session));
+    });
   }
 
-  /** Record the last known LAN IP, or clear the LAN marker with null. */
+  /** Record the last known LAN IP, or clear it with null. */
   setLanIp(ip: string | null): void {
     withEnsuredStateDir(this.dir, (handle) => {
-      if (ip) handle.writeAtomicFile(LAN_FILE, ip);
-      else removeBestEffort(handle, LAN_FILE);
+      const current = readLifecycleFrom(handle);
+      const session = { ...sessionOf(current), lanIp: ip || null };
+      writeLifecycle(handle, lifecycleWithSession(current, session));
     });
   }
 
   /**
-   * Clear the runtime markers a stopped proxy leaves behind, remembering its
-   * port so the next auto-start can reuse it.
+   * Clear the state a stopped proxy leaves behind, remembering its port for the
+   * next auto-start when `keepSettings` is set.
    */
   reset(options?: { keepSettings?: boolean }): void {
     this.withOpen<void>(undefined, (handle) => {
       removeBestEffort(handle, START_FILE);
       removeBestEffort(handle, START_TEMP_FILE);
+      const current = readLifecycleFrom(handle);
       if (options?.keepSettings) {
-        const livePort = parsePort(readText(handle, PORT_FILE));
-        if (livePort !== null) handle.writeAtomicFile(IDLE_PORT_FILE, String(livePort));
         removeBestEffort(handle, PID_FILE);
-        removeBestEffort(handle, PORT_FILE);
+        writeLifecycle(handle, idleLifecycle(current));
         return;
       }
-      removeBestEffort(handle, IDLE_PORT_FILE);
-      if (!handle.hasRegularFile(UNPRIVILEGED_FILE)) removeBestEffort(handle, TLS_FILE);
-      removeBestEffort(handle, CUSTOM_CERT_FILE);
-      removeBestEffort(handle, REDIRECT_PORT_FILE);
-      removeBestEffort(handle, BIND_FILE);
-      writeTldsTo(handle, [DEFAULT_TLD]);
-      removeBestEffort(handle, LAN_FILE);
+      writeLifecycle(handle, stoppedLifecycle(current));
     });
   }
 
@@ -497,28 +752,15 @@ export class ProxyState {
   }
 
   readPort(): number | null {
-    return this.withOpen(null, (handle) => parsePort(readText(handle, PORT_FILE)));
+    return this.read().port;
   }
 
   /** Read the raw proxy port, throwing on unsafe or unreadable files. */
   readRawPort(): string | null {
-    return this.readRaw(PORT_FILE);
-  }
-
-  readTls(): boolean {
-    return this.withOpen(false, (handle) => handle.hasRegularFile(TLS_FILE));
-  }
-
-  readCustomCert(): boolean {
-    return this.withOpen(false, (handle) => handle.hasRegularFile(CUSTOM_CERT_FILE));
-  }
-
-  readUnprivileged(): boolean {
-    return this.withOpen(false, (handle) => handle.hasRegularFile(UNPRIVILEGED_FILE));
-  }
-
-  readLanIp(): string | null {
-    return this.withOpen(null, (handle) => readText(handle, LAN_FILE));
+    const hasStateFile = this.withOpen(false, (handle) => handle.hasRegularFile(STATE_FILE));
+    if (!hasStateFile) return this.readRaw(PORT_FILE);
+    const lifecycle = this.readLifecycle();
+    return lifecycle.state === "running" && lifecycle.port !== null ? String(lifecycle.port) : null;
   }
 
   /** Remove the pid file when it still records `pid`, returning false when another pid is there. */
@@ -526,9 +768,15 @@ export class ProxyState {
     return this.removeIfMatches(PID_FILE, String(pid));
   }
 
-  /** Remove the port file when it still records `port`, returning false when another port is there. */
+  /** Clear the recorded port when it still matches, returning false when another port is there. */
   removePortIfMatches(port: number): boolean {
-    return this.removeIfMatches(PORT_FILE, String(port));
+    return this.withStrictOpen(true, (handle) => {
+      const current = readLifecycleFrom(handle);
+      if (current.state !== "running" || current.port === null) return true;
+      if (current.port !== port) return false;
+      writeLifecycle(handle, { ...current, port: null });
+      return true;
+    });
   }
 
   /** Remove the recorded pid. */
@@ -536,13 +784,13 @@ export class ProxyState {
     this.withOpen<void>(undefined, (handle) => removeBestEffort(handle, PID_FILE));
   }
 
-  /** Remove the recorded port. */
+  /** Clear the recorded port. */
   clearPort(): void {
-    this.withOpen<void>(undefined, (handle) => removeBestEffort(handle, PORT_FILE));
-  }
-
-  readTlds(): string[] {
-    return this.withOpen([DEFAULT_TLD], (handle) => readTldsFrom(handle));
+    this.withOpen<void>(undefined, (handle) => {
+      const current = readLifecycleFrom(handle);
+      if (current.state !== "running") return;
+      writeLifecycle(handle, { ...current, port: null });
+    });
   }
 }
 

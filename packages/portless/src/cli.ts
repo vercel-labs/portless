@@ -4906,7 +4906,7 @@ ${colors.bold("HTTP redirect (--redirect-port, --no-http-redirect):")}
 
 ${colors.bold("Idle exit (--idle-exit, --idle-exit-after):")}
   Stops the proxy after the last app exits, waiting 5 seconds by default,
-  the remembered proxy.idle-exit wait, or the given number of seconds
+  the remembered wait in proxy.state.json, or the given number of seconds
   (1 to ${MAX_IDLE_EXIT_SECONDS}). Idle exit keeps port, TLS, TLD, LAN,
   and redirect settings so the next portless run returns on the same URLs.
   Stopped proxies keep the mode and wait; use PORTLESS_IDLE_EXIT=0 to switch back.

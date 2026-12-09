@@ -563,7 +563,7 @@ portless proxy start --bind-all
 PORTLESS_BIND_ALL=1 portless proxy start
 ```
 
-It does not enable LAN mode, does not publish mDNS records, and does not change the TLD, so `myapp.localhost` keeps its name. Every route becomes reachable by any machine that can reach the host, so use it on networks you trust. The proxy remembers the mode in `proxy.bind-all` across restarts, including after a normal `portless proxy stop`; set `PORTLESS_BIND_ALL=0` for one start to switch back.
+It does not enable LAN mode, does not publish mDNS records, and does not change the TLD, so `myapp.localhost` keeps its name. Every route becomes reachable by any machine that can reach the host, so use it on networks you trust. The proxy remembers the mode as a sticky preference in `proxy.state.json` across restarts, including after a normal `portless proxy stop`; set `PORTLESS_BIND_ALL=0` for one start to switch back.
 
 ### Idle exit
 
@@ -580,7 +580,7 @@ An idle exit keeps the remembered port, TLS, TLD, LAN, and HTTP redirect setting
 
 A proxy started with `--idle-exit` holds one open loopback lease connection per `portless run`, multi-app workspace run, and `portless compose up` session. When the process exits, including after a crash or `kill -9`, the operating system closes the connection and the countdown starts. With idle exit off, the proxy holds no lease connections. Static routes from `portless alias` and `portless compose up -d`, and self-daemonized servers whose routes stay live in `routes.json`, keep the proxy up. A proxy that never receives a lease stops 30 seconds after startup, or after the `--idle-exit-after` wait when that is longer.
 
-The setting is remembered in `proxy.idle-exit` for auto-start; set `PORTLESS_IDLE_EXIT=0` to turn it off, which also overrides an inherited `PORTLESS_IDLE_EXIT_AFTER`. Running `portless proxy start --idle-exit` against a running proxy that uses a different idle-exit setting reports a config mismatch and prints the commands that restart it with the new setting.
+The setting is remembered as a sticky preference in `proxy.state.json` for auto-start; set `PORTLESS_IDLE_EXIT=0` to turn it off, which also overrides an inherited `PORTLESS_IDLE_EXIT_AFTER`. Running `portless proxy start --idle-exit` against a running proxy that uses a different idle-exit setting reports a config mismatch and prints the commands that restart it with the new setting.
 
 ### Stop
 
@@ -678,7 +678,7 @@ Without LAN mode, the proxy and HTTP redirect listener bind only to `127.0.0.1` 
 
 `--lan` keeps any `--tld` or `PORTLESS_TLD` values in order and appends `.local` when it is missing. `portless proxy start --lan --tld com` serves `myapp.com` and `myapp.local`, with `.com` leading `PORTLESS_URL`. mDNS announces only the `.local` names; the other TLDs resolve on this machine through the hosts file. A bare `--lan` serves `.local` alone. An app's `PORTLESS_TLD` may name any TLD the running proxy serves to choose which one leads its `PORTLESS_URL`.
 
-Make it permanent by adding `export PORTLESS_LAN=1` to your shell profile. Portless saves LAN mode in `proxy.lan` while the proxy runs, and an idle exit or an unexpected proxy exit leaves it for auto-start. A normal `portless proxy stop` clears it, so the next start uses its flags and `PORTLESS_LAN`.
+Make it permanent by adding `export PORTLESS_LAN=1` to your shell profile. Portless saves LAN mode in `proxy.state.json` while the proxy runs, and an idle exit or an unexpected proxy exit leaves it for auto-start. A normal `portless proxy stop` clears it, so the next start uses its flags and `PORTLESS_LAN`.
 
 Uses `dns-sd` on macOS (built-in) and `avahi-publish-address` on Linux (`avahi-utils`). Not supported on Windows.
 
