@@ -7204,6 +7204,45 @@ describe("CLI", { timeout: 15_000 }, () => {
       );
     });
 
+    it("includes PORTLESS_IDLE_EXIT=0 in restart advice when disabling idle exit on a running proxy", () => {
+      const start = run(
+        [
+          "proxy",
+          "start",
+          "-p",
+          String(testPort),
+          "--no-tls",
+          "--idle-exit",
+          "--idle-exit-after",
+          "30",
+        ],
+        { env: baseEnv() }
+      );
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+
+      const disable = run(["proxy", "start"], {
+        env: baseEnv({ PORTLESS_IDLE_EXIT: "0" }),
+      });
+      expect(disable.status).toBe(1);
+      expect(disable.stderr).toContain(
+        "requested idle exit disabled, but the running proxy stops after 30s idle"
+      );
+      const expectedStart =
+        process.platform === "win32"
+          ? `$env:PORTLESS_IDLE_EXIT=0; portless proxy start --port ${testPort} --no-tls`
+          : `PORTLESS_IDLE_EXIT=0 portless proxy start --port ${testPort} --no-tls`;
+      expect(disable.stderr).toContain(expectedStart);
+
+      const stopped = run(["proxy", "stop", "-p", String(testPort)], { env: baseEnv() });
+      expect(stopped.status, stopped.stdout + stopped.stderr).toBe(0);
+      const restarted = run(["proxy", "start", "--port", String(testPort), "--no-tls"], {
+        env: baseEnv({ PORTLESS_IDLE_EXIT: "0" }),
+      });
+      expect(restarted.status, restarted.stdout + restarted.stderr).toBe(0);
+      const status = JSON.parse(run(["proxy", "status", "--json"], { env: baseEnv() }).stdout);
+      expect(status).toMatchObject({ running: true, port: testPort, idleExit: null });
+    });
+
     it.each<[string, string[], Record<string, string>]>([
       ["--idle-exit", ["--idle-exit"], {}],
       ["--idle-exit-after", ["--idle-exit-after", "30"], {}],

@@ -421,7 +421,8 @@ function getProxyConfigMismatchMessages(
 function printProxyConfigMismatch(
   runningPort: number,
   desiredMode: ResolvedProxyMode,
-  messages: string[]
+  messages: string[],
+  persisted?: Pick<ProxySettings, "unprivileged" | "bindAll" | "idleExit">
 ): never {
   const needsSudo =
     desiredMode.elevation !== "never" && !isWindows && runningPort < PRIVILEGED_PORT_THRESHOLD;
@@ -434,7 +435,7 @@ function printProxyConfigMismatch(
   }
   console.error(chalk.blue("Stop it first, then restart with the desired settings:"));
   console.error(chalk.cyan(`  ${needsSudo ? "sudo " : ""}portless proxy stop${portFlag}`));
-  console.error(chalk.cyan(`  ${formatProxyStartCommand(desiredMode)}`));
+  console.error(chalk.cyan(`  ${formatProxyStartCommand(desiredMode, persisted)}`));
   process.exit(1);
 }
 
@@ -486,14 +487,28 @@ function modeStartArgs(
 }
 
 /** The command that starts the proxy exactly as `mode` decided, for copy and paste. */
-function formatProxyStartCommand(mode: ResolvedProxyMode): string {
+function formatProxyStartCommand(
+  mode: ResolvedProxyMode,
+  persisted?: Pick<ProxySettings, "unprivileged" | "bindAll" | "idleExit">
+): string {
   const needsSudo =
     mode.elevation !== "never" && !isWindows && mode.port < PRIVILEGED_PORT_THRESHOLD;
+  const envOverrides: string[] = [];
+  if (persisted?.unprivileged && !mode.unprivileged) envOverrides.push("PORTLESS_UNPRIVILEGED=0");
+  if (persisted?.bindAll && !mode.bindAll) envOverrides.push("PORTLESS_BIND_ALL=0");
+  if (persisted && persisted.idleExit > 0 && mode.idleExit === 0) {
+    envOverrides.push("PORTLESS_IDLE_EXIT=0");
+  }
   const args = modeStartArgs(mode, {
     includePort: mode.port !== getDefaultPort(mode.tls),
     proxyPort: mode.port,
   });
-  return `${needsSudo ? "sudo " : ""}portless proxy start${args.length > 0 ? ` ${args.join(" ")}` : ""}`;
+  const baseCommand = `portless proxy start${args.length > 0 ? ` ${args.join(" ")}` : ""}`;
+  if (envOverrides.length === 0) return `${needsSudo ? "sudo " : ""}${baseCommand}`;
+  if (isWindows) {
+    return `${envOverrides.map((entry) => `$env:${entry}`).join("; ")}; ${baseCommand}`;
+  }
+  return `${needsSudo ? "sudo env " : ""}${envOverrides.join(" ")} ${baseCommand}`;
 }
 
 /** The TLDs PORTLESS_TLD asks for, or undefined when it is unset or invalid. */
@@ -1821,7 +1836,9 @@ async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsurePro
     inspection = await inspectProxy();
   }
 
-  const startMode = resolveProxyStart(desired.request, inspection.stateDir ?? resolveStateDir());
+  const stateDir = inspection.stateDir ?? resolveStateDir();
+  const persisted = new ProxyState(stateDir).read();
+  const startMode = resolveProxyStart(desired.request, stateDir);
   const targetCheck = inspection.running
     ? inspection
     : startMode.port === inspection.intendedPort
@@ -1836,11 +1853,14 @@ async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsurePro
   }
 
   const needsSudo = await proxyPortNeedsElevation(startMode);
-  const manualStartCommand = formatProxyStartCommand(startMode);
-  const fallbackStartCommand = formatProxyStartCommand({
-    ...startMode,
-    port: FALLBACK_PROXY_PORT,
-  });
+  const manualStartCommand = formatProxyStartCommand(startMode, persisted);
+  const fallbackStartCommand = formatProxyStartCommand(
+    {
+      ...startMode,
+      port: FALLBACK_PROXY_PORT,
+    },
+    persisted
+  );
 
   const isInteractive = !!process.stdin.isTTY && !process.env.CI;
 
@@ -2147,7 +2167,7 @@ async function runApp(
       { allowSubsetTlds: true }
     );
     if (mismatchMessages.length > 0) {
-      printProxyConfigMismatch(proxyPort, desired.mode, mismatchMessages);
+      printProxyConfigMismatch(proxyPort, desired.mode, mismatchMessages, runningSettings);
     }
     lanMode = runningSettings.lanIp !== null;
     lanIp = runningSettings.lanIp;
@@ -5222,7 +5242,7 @@ async function handleProxy(args: string[]): Promise<void> {
       checkIdleExit: true,
     });
     if (mismatchMessages.length > 0) {
-      printProxyConfigMismatch(runningPort, desiredMode, mismatchMessages);
+      printProxyConfigMismatch(runningPort, desiredMode, mismatchMessages, persisted);
     }
     if (isForeground) {
       return;
@@ -5306,7 +5326,7 @@ async function handleProxy(args: string[]): Promise<void> {
         proxyPort: desiredMode.port,
       }),
     ];
-    const recoveryCommand = formatProxyStartCommand(desiredMode);
+    const recoveryCommand = formatProxyStartCommand(desiredMode, persisted);
 
     console.log(
       colors.yellow(`Port ${desiredMode.port} requires elevated privileges. Requesting sudo...`)
