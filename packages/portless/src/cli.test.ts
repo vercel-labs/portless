@@ -7019,6 +7019,21 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(fs.existsSync(path.join(tmpDir, "proxy.pid"))).toBe(false);
     }, 30_000);
 
+    it("logs an unreadable routes file warning only once across idle countdowns", async () => {
+      const app = startApp("corruptapp", idleEnv());
+      const appPid = await readPid(app.pidPath);
+      fs.writeFileSync(path.join(tmpDir, "routes.json"), "{corrupt");
+
+      process.kill(appPid, "SIGTERM");
+      await delay(3500);
+      expect(await proxyAnswers(testPort)).toBe(true);
+      const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
+      expect(log.match(/Could not read routes for idle exit/g)?.length).toBe(1);
+
+      fs.writeFileSync(path.join(tmpDir, "routes.json"), "[]");
+      await waitForProxyStop(testPort);
+    }, 30_000);
+
     it("remembers idle exit with the rest of the settings across the next auto-start", async () => {
       const started = run(
         [
