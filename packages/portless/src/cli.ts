@@ -4819,7 +4819,7 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless proxy start --cert <path> --key <path>")}  Use a custom certificate and key
   ${colors.cyan("portless proxy start --lan --ip <address>")}  Pin the LAN IP
   ${colors.cyan("portless proxy start --skip-trust")}   Do not add the CA to the system trust store
-  ${colors.cyan("portless proxy start --idle-exit")}    Stop 5s after the last app exits
+  ${colors.cyan("portless proxy start --idle-exit")}    Stop after the last app exits (default 5s, or saved wait)
   ${colors.cyan("portless proxy start --idle-exit --idle-exit-after 60")}  Wait 60s instead
   ${colors.cyan("portless proxy start --tld test")}     Use .test instead of .localhost
   ${colors.cyan("portless proxy start --tld localhost --tld test")}  Serve both TLDs
@@ -4898,10 +4898,11 @@ ${colors.bold("HTTP redirect (--redirect-port, --no-http-redirect):")}
   off. A stopped proxy forgets both, so the next start redirects on port 80.
 
 ${colors.bold("Idle exit (--idle-exit, --idle-exit-after):")}
-  Stops the proxy 5 seconds after the last app exits, or after the given
-  number of seconds (1 to ${MAX_IDLE_EXIT_SECONDS}). Idle exit keeps port, TLS, TLD, LAN,
+  Stops the proxy after the last app exits, waiting 5 seconds by default,
+  the remembered proxy.idle-exit wait, or the given number of seconds
+  (1 to ${MAX_IDLE_EXIT_SECONDS}). Idle exit keeps port, TLS, TLD, LAN,
   and redirect settings so the next portless run returns on the same URLs.
-  Stopped proxies keep the mode; use PORTLESS_IDLE_EXIT=0 to switch back.
+  Stopped proxies keep the mode and wait; use PORTLESS_IDLE_EXIT=0 to switch back.
 `);
 }
 
