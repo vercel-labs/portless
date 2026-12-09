@@ -17,9 +17,12 @@ import {
   getProxyBindTargets,
   isMdnsAnnouncedHostname,
   needsLoopbackPeerGuard,
+  needsManagedCaTrust,
   parseProxyEnvRequest,
   resolveProxyMode,
   selectAppTlds,
+  stickyDisableEnv,
+  usesManagedCa,
   type ProxyBindMode,
   type ProxyBindTarget,
   type ProxyStartRequest,
@@ -323,5 +326,31 @@ describe("resolveProxyMode", () => {
       PORTLESS_IDLE_EXIT_AFTER: "30",
     });
     expect(resolveProxyMode(request, persisted({ idleExit: 10 })).idleExit).toBe(0);
+  });
+
+  it("identifies managed CA usage and trust requirements in one place", () => {
+    expect(usesManagedCa({ tls: false })).toBe(false);
+    expect(usesManagedCa({ tls: true })).toBe(true);
+    expect(usesManagedCa({ tls: true, customCert: true })).toBe(false);
+    expect(usesManagedCa({ tls: true, customCertPath: "/c.pem", customKeyPath: "/k.pem" })).toBe(
+      false
+    );
+    expect(needsManagedCaTrust({ tls: true, unprivileged: false, customCert: false })).toBe(true);
+    expect(needsManagedCaTrust({ tls: true, unprivileged: true, customCert: false })).toBe(false);
+    expect(needsManagedCaTrust({ tls: true, unprivileged: false, customCert: true })).toBe(false);
+  });
+
+  it("lists only sticky env overrides that turn off remembered sticky settings", () => {
+    const desired = { unprivileged: false, bindAll: false, idleExit: 0 };
+    expect(stickyDisableEnv(desired, null)).toEqual([]);
+    expect(
+      stickyDisableEnv(desired, { unprivileged: true, bindAll: true, idleExit: 30 })
+    ).toEqual(["PORTLESS_UNPRIVILEGED=0", "PORTLESS_BIND_ALL=0", "PORTLESS_IDLE_EXIT=0"]);
+    expect(
+      stickyDisableEnv(
+        { unprivileged: true, bindAll: false, idleExit: 5 },
+        { unprivileged: true, bindAll: true, idleExit: 30 }
+      )
+    ).toEqual(["PORTLESS_BIND_ALL=0"]);
   });
 });
