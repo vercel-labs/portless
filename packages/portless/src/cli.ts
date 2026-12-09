@@ -957,6 +957,7 @@ async function startProxyServer(options: {
   let cachedRoutes: RouteMapping[] = [];
   let routesMtimeMs = -1;
   let routesReloadWarningShown = false;
+  let idleExitRoutesWarningShown = false;
 
   const idleExit =
     idleExitSeconds > 0
@@ -964,12 +965,17 @@ async function startProxyServer(options: {
           graceMs: idleExitSeconds * 1000,
           hasLiveRoutes: () => {
             try {
-              return store.loadRoutes().length > 0;
+              const live = store.loadRoutes().length > 0;
+              idleExitRoutesWarningShown = false;
+              return live;
             } catch (err) {
-              const message = err instanceof Error ? err.message : String(err);
-              console.warn(
-                colors.yellow(`Could not read routes for idle exit, staying up: ${message}`)
-              );
+              if (!idleExitRoutesWarningShown) {
+                idleExitRoutesWarningShown = true;
+                const message = err instanceof Error ? err.message : String(err);
+                console.warn(
+                  colors.yellow(`Could not read routes for idle exit, staying up: ${message}`)
+                );
+              }
               return true;
             }
           },
@@ -1314,6 +1320,7 @@ async function startProxyServer(options: {
     if (lanMonitor) lanMonitor.stop();
     const stopMdns = reconcileMdns(null, [], proxyPort);
     closeAuxiliaryServers();
+    const closeServer = new Promise<void>((resolve) => server.close(() => resolve()));
     if (reason === "idle") {
       state.reset({ keepSettings: true });
     } else {
@@ -1326,7 +1333,6 @@ async function startProxyServer(options: {
       const result = cleanHostsFile();
       if (result.block === "malformed") console.warn(colors.yellow(malformedHostsMessage()));
     }
-    const closeServer = new Promise<void>((resolve) => server.close(() => resolve()));
     void Promise.all([stopMdns, closeServer]).finally(() => process.exit(0));
     // Force exit after a short timeout in case connections don't drain
     setTimeout(() => process.exit(0), EXIT_TIMEOUT_MS).unref();
