@@ -513,8 +513,8 @@ portless proxy start
     <tr>
       <td>`--idle-exit`</td>
       <td>
-        Stop the proxy 5 seconds after the last app exits. Also `PORTLESS_IDLE_EXIT=1`;
-        `PORTLESS_IDLE_EXIT=0` turns it off. See [Idle exit](#idle-exit).
+        Stop the proxy after the last app exits (5 seconds by default, or the remembered wait). Also
+        `PORTLESS_IDLE_EXIT=1`; `PORTLESS_IDLE_EXIT=0` turns it off. See [Idle exit](#idle-exit).
       </td>
     </tr>
     <tr>
@@ -567,7 +567,7 @@ It does not enable LAN mode, does not publish mDNS records, and does not change 
 
 ### Idle exit
 
-The proxy keeps running after your last app exits until you stop it. Start it with `--idle-exit` (`PORTLESS_IDLE_EXIT=1`) to stop it 5 seconds after the last app exits:
+The proxy keeps running after your last app exits until you stop it. Start it with `--idle-exit` (`PORTLESS_IDLE_EXIT=1`) to stop it after the last app exits, waiting 5 seconds by default or reusing a previously remembered wait:
 
 ```bash
 portless proxy start --idle-exit
@@ -678,7 +678,7 @@ Without LAN mode, the proxy and HTTP redirect listener bind only to `127.0.0.1` 
 
 `--lan` keeps any `--tld` or `PORTLESS_TLD` values in order and appends `.local` when it is missing. `portless proxy start --lan --tld com` serves `myapp.com` and `myapp.local`, with `.com` leading `PORTLESS_URL`. mDNS announces only the `.local` names; the other TLDs resolve on this machine through the hosts file. A bare `--lan` serves `.local` alone. An app's `PORTLESS_TLD` may name any TLD the running proxy serves to choose which one leads its `PORTLESS_URL`.
 
-Make it permanent by adding `export PORTLESS_LAN=1` to your shell profile. Portless saves LAN mode in `proxy.lan` while the proxy runs, but only an unexpected proxy exit leaves it for auto-start. A normal `portless proxy stop` clears it, so the next start uses its flags and `PORTLESS_LAN`.
+Make it permanent by adding `export PORTLESS_LAN=1` to your shell profile. Portless saves LAN mode in `proxy.lan` while the proxy runs, and an idle exit or an unexpected proxy exit leaves it for auto-start. A normal `portless proxy stop` clears it, so the next start uses its flags and `PORTLESS_LAN`.
 
 Uses `dns-sd` on macOS (built-in) and `avahi-publish-address` on Linux (`avahi-utils`). Not supported on Windows.
 

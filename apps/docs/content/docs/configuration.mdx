@@ -350,8 +350,9 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
     <tr>
       <td>`PORTLESS_IDLE_EXIT`</td>
       <td>
-        Set to `1` to stop the proxy 5 seconds after the last app exits (same as `--idle-exit`). Set
-        to `0` to turn it off, even when `PORTLESS_IDLE_EXIT_AFTER` is set.
+        Set to `1` to stop the proxy after the last app exits (5 seconds by default, or the
+        remembered wait; same as `--idle-exit`). Set to `0` to turn it off, even when
+        `PORTLESS_IDLE_EXIT_AFTER` is set.
       </td>
       <td>off</td>
     </tr>
