@@ -94,9 +94,7 @@ export type ProxySettings = {
 };
 
 /** Whether persisted settings hold a previous session to recover after a crash or idle exit. */
-export function hasRecoverableSession(
-  settings: Pick<ProxySettings, "port" | "idlePort">
-): boolean {
+export function hasRecoverableSession(settings: Pick<ProxySettings, "port" | "idlePort">): boolean {
   return settings.port !== null || settings.idlePort !== null;
 }
 
