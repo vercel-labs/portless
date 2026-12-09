@@ -510,10 +510,24 @@ portless proxy start
       <td>`--wildcard`</td>
       <td>Let any subdomain of a registered route fall back to that app, so `tenant1.myapp.localhost` routes to `myapp`. When several registered routes are parents of the host, the most specific one wins. In LAN mode, `--wildcard` applies only to local clients because mDNS does not resolve wildcard subdomains.</td>
     </tr>
+    <tr>
+      <td>`--idle-exit`</td>
+      <td>
+        Stop the proxy 5 seconds after the last app exits. Also `PORTLESS_IDLE_EXIT=1`;
+        `PORTLESS_IDLE_EXIT=0` turns it off. See [Idle exit](#idle-exit).
+      </td>
+    </tr>
+    <tr>
+      <td>`--idle-exit-after <seconds>`</td>
+      <td>
+        Seconds to wait before an idle exit, from `1` to `2147483` (default: `5`). Also
+        `PORTLESS_IDLE_EXIT_AFTER`. Requires `--idle-exit`.
+      </td>
+    </tr>
   </tbody>
 </table>
 
-When auto-starting, portless reuses the saved port, TLS, TLD, and LAN settings only after the proxy exits unexpectedly. A normal `portless proxy stop` clears them, except an unprivileged proxy keeps unprivileged mode and its HTTPS choice for auto-start and a bare `proxy start`. Explicit flags and environment variables such as `PORTLESS_PORT` and `PORTLESS_HTTPS` take priority, so `PORTLESS_PORT` starts the proxy on that port instead of the saved one.
+When auto-starting, portless reuses the saved port, TLS, TLD, and LAN settings after an idle exit or an unexpected exit. A normal `portless proxy stop` clears them, except an unprivileged proxy keeps unprivileged mode and its HTTPS choice for auto-start and a bare `proxy start`. Explicit flags and environment variables such as `PORTLESS_PORT` and `PORTLESS_HTTPS` take priority, so `PORTLESS_PORT` starts the proxy on that port instead of the saved one.
 
 Before binding, `proxy start` and `portless run` check what holds the port. When the holder is not a portless proxy, they fail at once with a message that names the port and its PID, instead of attaching to that program or waiting for a timeout. If the HTTP redirect port cannot be bound, the main HTTPS proxy keeps running and logs the failure, except on the default port `80`, where that bind failure stays silent.
 
@@ -551,6 +565,23 @@ PORTLESS_BIND_ALL=1 portless proxy start
 
 It does not enable LAN mode, does not publish mDNS records, and does not change the TLD, so `myapp.localhost` keeps its name. Every route becomes reachable by any machine that can reach the host, so use it on networks you trust. The proxy remembers the mode in `proxy.bind-all` across restarts, including after a normal `portless proxy stop`; set `PORTLESS_BIND_ALL=0` for one start to switch back.
 
+### Idle exit
+
+The proxy keeps running after your last app exits until you stop it. Start it with `--idle-exit` (`PORTLESS_IDLE_EXIT=1`) to stop it 5 seconds after the last app exits:
+
+```bash
+portless proxy start --idle-exit
+PORTLESS_IDLE_EXIT=1 portless proxy start
+```
+
+Change the wait with `--idle-exit-after <seconds>` (`PORTLESS_IDLE_EXIT_AFTER=<seconds>`), a whole number of seconds from `1` to `2147483`. The default is `5`, and the setting requires idle exit to be enabled.
+
+An idle exit keeps the remembered port, TLS, TLD, LAN, and HTTP redirect settings, and restores a custom `--cert` and `--key` certificate on the next auto-start, so the next `portless run` starts the proxy again on the same URLs. `portless proxy stop` clears those settings instead.
+
+A proxy started with `--idle-exit` holds one open loopback lease connection per `portless run`, multi-app workspace run, and `portless compose up` session. When the process exits, including after a crash or `kill -9`, the operating system closes the connection and the countdown starts. With idle exit off, the proxy holds no lease connections. Static routes from `portless alias` and `portless compose up -d`, and self-daemonized servers whose routes stay live in `routes.json`, keep the proxy up. A proxy that never receives a lease stops 30 seconds after startup, or after the `--idle-exit-after` wait when that is longer.
+
+The setting is remembered in `proxy.idle-exit` for auto-start; set `PORTLESS_IDLE_EXIT=0` to turn it off, which also overrides an inherited `PORTLESS_IDLE_EXIT_AFTER`. Running `portless proxy start --idle-exit` against a running proxy that uses a different idle-exit setting reports a config mismatch and prints the commands that restart it with the new setting.
+
 ### Stop
 
 ```bash
@@ -583,6 +614,7 @@ Reports the proxy without writing, stopping, or starting anything. It exits `0` 
   "bindAll": false,
   "bind": "loopback",
   "httpRedirectPort": 80,
+  "idleExit": null,
   "stateDir": "/Users/you/.portless",
   "occupantPid": 48123,
   "occupantIsPortless": true
@@ -602,6 +634,7 @@ Reports the proxy without writing, stopping, or starting anything. It exits `0` 
 | `bindAll`            | `true` when the proxy accepts non-loopback peers without LAN mode                                            |
 | `bind`               | Where the running proxy's listener binds, `loopback` or `wildcard`                                           |
 | `httpRedirectPort`   | Port that redirects HTTP to HTTPS, or `null` when that listener is off                                       |
+| `idleExit`           | Idle exit wait in seconds, or `null` when idle exit is off                                                   |
 | `stateDir`           | State directory that holds `ca.pem` and the route files                                                      |
 | `occupantPid`        | Process holding the port when it is not a portless proxy; the proxy's own PID while it runs                  |
 | `occupantIsPortless` | `true` when the holder is a portless proxy, `false` when it is another program, `null` when the port is free |
@@ -623,7 +656,7 @@ portless service status
 portless service uninstall
 ```
 
-Installs the proxy as an OS startup service. The default is HTTPS on port 443 with `.localhost` names, but `service install` accepts proxy options including `--port`, `--no-tls`, `--lan`, `--ip`, `--tld`, `--wildcard`, `--unprivileged`, `--bind-all`, `--no-http-redirect`, `--redirect-port`, `--cert`, and `--key`. Use `--state-dir <path>` or `PORTLESS_STATE_DIR=<path>` to choose where service state and logs are written.
+Installs the proxy as an OS startup service. The default is HTTPS on port 443 with `.localhost` names, but `service install` accepts proxy options including `--port`, `--no-tls`, `--lan`, `--ip`, `--tld`, `--wildcard`, `--unprivileged`, `--bind-all`, `--no-http-redirect`, `--redirect-port`, `--cert`, and `--key`. Use `--state-dir <path>` or `PORTLESS_STATE_DIR=<path>` to choose where service state and logs are written. It refuses `--idle-exit`, `--idle-exit-after`, `PORTLESS_IDLE_EXIT=1`, and `PORTLESS_IDLE_EXIT_AFTER`, because the service manager restarts the proxy whenever it exits.
 
 The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. `portless service status` reports the installed port, HTTPS mode, TLDs, LAN mode, wildcard mode, bind-all mode, HTTP redirect port, and state directory. macOS uses a root-owned service so port 443 can bind at boot. Windows uses a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
 
@@ -694,7 +727,7 @@ portless mcp [--tools <profiles>] [--task-grace-ms <ms>] [--elicit <categories>]
 
 Starts a stdio MCP server using line-delimited JSON-RPC. It supports MCP `2026-07-28` (`server/discover`, per-request `_meta`, tasks, skills, form elicitation, events, and `subscriptions/listen`) and legacy `initialize` revisions `2025-11-25` through `2024-11-05`, including `2025-03-26` JSON-RPC batches, `2025-11-25` tasks, and `2025-11-25`/`2025-06-18` form elicitation. The default `core` profile includes route listing, URL lookup, readiness waits, sibling environment exports, static alias management, and profile discovery. Use comma-separated profiles: `proxy` adds the `proxy_start`, `proxy_stop`, and `proxy_status` tools, `diagnostics` adds doctor, prune, and version tools, and `all` enables every tool. `default` aliases `core`; `full` aliases `all`.
 
-`proxy_start` accepts `bindAll` for the same bind-all mode as `--bind-all`, and `noHttpRedirect` or `redirectPort` for the HTTP-to-HTTPS redirect listener. `proxy_status` returns the same report as `portless proxy status`, and `json: true` prints it as one line of JSON.
+`proxy_start` accepts `bindAll` for the same bind-all mode as `--bind-all`, `noHttpRedirect` or `redirectPort` for the HTTP-to-HTTPS redirect listener, and `idleExit` with an optional `idleExitAfter` in seconds for idle exit. `proxy_status` returns the same report as `portless proxy status`, and `json: true` prints it as one line of JSON.
 
 `wait_ready` waits for a named app to register a route and start listening. Pass `path` to probe an HTTP path through the proxy, and `expectedStatus` with it to require a specific status code; otherwise any 2xx or 3xx response is accepted. `noWorktree` skips config loading and worktree naming, and `timeoutMs` defaults to 30000. The result reports `ready`, `state` (`waiting_for_route`, `waiting_for_listener`, `waiting_for_proxy`, `waiting_for_http`, `listening`, or `ready`), `url`, `elapsedMs`, and `timedOut`. A timeout returns `isError: true` with the last observed state. The tool never stops or modifies the app.
 
