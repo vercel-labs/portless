@@ -56,6 +56,7 @@ const LAN_FILE = "proxy.lan";
 const TLD_FILE = "proxy.tld";
 const TLDS_FILE = "proxy.tlds";
 const MAX_STATE_FILE_BYTES = 64 * 1024;
+const MAX_STATE_JSON_BYTES = 256 * 1024;
 
 /** Marker files a state directory carried before the single state file. */
 const LEGACY_STATE_FILES: readonly string[] = [
@@ -160,9 +161,13 @@ export function hasRecoverableSession(settings: Pick<ProxySettings, "port" | "id
   return settings.port !== null || settings.idlePort !== null;
 }
 
-function readText(handle: TrustedStateDir, name: string): string | null {
+function readText(
+  handle: TrustedStateDir,
+  name: string,
+  maxBytes = MAX_STATE_FILE_BYTES
+): string | null {
   try {
-    return handle.readFile(name, MAX_STATE_FILE_BYTES)?.toString("utf-8").trim() || null;
+    return handle.readFile(name, maxBytes)?.toString("utf-8").trim() || null;
   } catch {
     return null;
   }
@@ -525,20 +530,20 @@ function readLegacyLifecycle(handle: TrustedStateDir): ProxyLifecycle {
 /** Read the lifecycle from one pinned handle, accepting directories written before it. */
 function readLifecycleFrom(handle: TrustedStateDir): ProxyLifecycle {
   if (!handle.hasRegularFile(STATE_FILE)) return readLegacyLifecycle(handle);
-  return parseStateFile(readText(handle, STATE_FILE)) ?? defaultLifecycle();
+  return parseStateFile(readText(handle, STATE_FILE, MAX_STATE_JSON_BYTES)) ?? defaultLifecycle();
 }
 
-/** Replace every state file with the single state file, dropping legacy markers. */
+/** Commit the single state file before dropping legacy markers so a failed write keeps them. */
 function writeLifecycle(handle: TrustedStateDir, lifecycle: ProxyLifecycle): void {
-  for (const name of LEGACY_STATE_FILES) removeBestEffort(handle, name);
   if (isDefaultStopped(lifecycle)) {
     removeBestEffort(handle, STATE_FILE);
-    return;
+  } else {
+    handle.writeAtomicFile(
+      STATE_FILE,
+      `${JSON.stringify({ version: STATE_VERSION, ...lifecycle })}\n`
+    );
   }
-  handle.writeAtomicFile(
-    STATE_FILE,
-    `${JSON.stringify({ version: STATE_VERSION, ...lifecycle })}\n`
-  );
+  for (const name of LEGACY_STATE_FILES) removeBestEffort(handle, name);
 }
 
 /** Build a full settings snapshot, starting from the values an empty state directory reads. */
@@ -729,14 +734,16 @@ export class ProxyState {
    */
   reset(options?: { keepSettings?: boolean }): void {
     this.withOpen<void>(undefined, (handle) => {
-      removeBestEffort(handle, START_FILE);
-      removeBestEffort(handle, START_TEMP_FILE);
       const current = readLifecycleFrom(handle);
       if (options?.keepSettings) {
-        removeBestEffort(handle, PID_FILE);
         writeLifecycle(handle, idleLifecycle(current));
+        removeBestEffort(handle, PID_FILE);
+        removeBestEffort(handle, START_FILE);
+        removeBestEffort(handle, START_TEMP_FILE);
         return;
       }
+      removeBestEffort(handle, START_FILE);
+      removeBestEffort(handle, START_TEMP_FILE);
       writeLifecycle(handle, stoppedLifecycle(current));
     });
   }

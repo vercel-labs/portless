@@ -1588,7 +1588,10 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
       case "corrupt":
         console.error(colors.red("Corrupted PID file. Removing it."));
         state.clearPid();
-        state.reset();
+        if (!(await isProxyRunning(proxyPort))) {
+          state.clearPort();
+          state.reset();
+        }
         return true;
       case "dead":
         console.log(colors.yellow("Proxy process is no longer running. Cleaning up stale files."));

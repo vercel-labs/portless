@@ -740,6 +740,46 @@ describe("ProxyState", () => {
     );
     expect(state.read()).toEqual({ ...defaultSettings, port: 8443, tlds: ["test", "internal"] });
   });
+
+  it("keeps legacy markers intact when migrating to the state file fails", () => {
+    fs.writeFileSync(path.join(dir, PORT_FILE), "1355");
+    fs.writeFileSync(path.join(dir, "proxy.tls"), "1");
+    fs.writeFileSync(path.join(dir, "proxy.tlds"), "test\n");
+    fs.mkdirSync(path.join(dir, STATE_FILE));
+    expect(() => state.setLanIp("192.168.1.42")).toThrow();
+    expect(fs.readFileSync(path.join(dir, PORT_FILE), "utf-8")).toBe("1355");
+    expect(fs.existsSync(path.join(dir, "proxy.tls"))).toBe(true);
+    expect(fs.readFileSync(path.join(dir, "proxy.tlds"), "utf-8")).toBe("test\n");
+  });
+
+  it("keeps the pid file when writing dormant state fails during idle reset", () => {
+    fs.writeFileSync(path.join(dir, PID_FILE), "4321");
+    fs.writeFileSync(path.join(dir, PORT_FILE), "1355");
+    fs.mkdirSync(path.join(dir, STATE_FILE));
+    expect(() => state.reset({ keepSettings: true })).toThrow();
+    expect(fs.readFileSync(path.join(dir, PID_FILE), "utf-8")).toBe("4321");
+    expect(fs.readFileSync(path.join(dir, PORT_FILE), "utf-8")).toBe("1355");
+  });
+
+  it("round-trips 1,000 long TLDs through the JSON state file", () => {
+    const tlds = Array.from(
+      { length: 1000 },
+      (_, index) => `t${String(index).padStart(4, "0")}${"a".repeat(58)}`
+    );
+    state.publishListener(4321, 1355, "start");
+    state.publish({
+      tls: true,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds,
+      idleExit: 5,
+    });
+    const settings = state.read();
+    expect(settings.port).toBe(1355);
+    expect(settings.tlds).toEqual(tlds);
+    expect(settings.idleExit).toBe(5);
+  });
 });
 
 describe("parseIdleExitSeconds", () => {
