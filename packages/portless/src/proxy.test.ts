@@ -4944,6 +4944,11 @@ describe("internal hosts-sync route", () => {
 
 describe("internal lease route", () => {
   const servers: AnyServer[] = [];
+  const leaseToken = "a".repeat(64);
+  const authorizedHeaders: http.OutgoingHttpHeaders = {
+    [LEASE_HEADER]: "1",
+    [HOSTS_SYNC_AUTH_HEADER]: leaseToken,
+  };
 
   afterEach(async () => {
     for (const server of servers) {
@@ -4955,7 +4960,7 @@ describe("internal lease route", () => {
 
   function holdLease(
     server: AnyServer,
-    headers: http.OutgoingHttpHeaders = { [LEASE_HEADER]: "1" },
+    headers: http.OutgoingHttpHeaders = authorizedHeaders,
     host = "127.0.0.1"
   ): Promise<{
     status: number;
@@ -5007,12 +5012,14 @@ describe("internal lease route", () => {
   }
 
   async function startLeases(
-    onLeaseRequest: ((lease: LeaseConnection) => LeaseResult) | undefined
+    onLeaseRequest: ((lease: LeaseConnection) => LeaseResult) | undefined,
+    hostsSyncToken: string | undefined = leaseToken
   ): Promise<AnyServer> {
     const server = createProxyServer({
       getRoutes: () => [],
       proxyPort: TEST_PROXY_PORT,
       onLeaseRequest,
+      hostsSyncToken,
     });
     servers.push(server);
     await listen(server);
@@ -5052,7 +5059,7 @@ describe("internal lease route", () => {
         host: "127.0.0.1",
         path: LEASE_PATH,
         method: "POST",
-        headers: { [LEASE_HEADER]: "1" },
+        headers: authorizedHeaders,
       });
       expect(res.status).toBe(status);
       expect(res.body).toBe(message);
@@ -5066,17 +5073,20 @@ describe("internal lease route", () => {
       host: "127.0.0.1",
       path: LEASE_PATH,
       method: "POST",
-      headers: { [LEASE_HEADER]: "1" },
+      headers: authorizedHeaders,
     });
     expect(res.status).toBe(404);
   });
 
   const rejectedRequests: [string, http.OutgoingHttpHeaders][] = [
-    ["missing the lease header", {}],
-    ["a wrong lease header", { [LEASE_HEADER]: "0" }],
-    ["a duplicated lease header", { [LEASE_HEADER]: ["1", "1"] }],
-    ["a browser origin", { [LEASE_HEADER]: "1", origin: "https://attacker.example" }],
-    ["cross-site fetch metadata", { [LEASE_HEADER]: "1", "sec-fetch-site": "cross-site" }],
+    ["missing the lease header", { [HOSTS_SYNC_AUTH_HEADER]: leaseToken }],
+    ["a wrong lease header", { [LEASE_HEADER]: "0", [HOSTS_SYNC_AUTH_HEADER]: leaseToken }],
+    [
+      "a duplicated lease header",
+      { [LEASE_HEADER]: ["1", "1"], [HOSTS_SYNC_AUTH_HEADER]: leaseToken },
+    ],
+    ["a browser origin", { ...authorizedHeaders, origin: "https://attacker.example" }],
+    ["cross-site fetch metadata", { ...authorizedHeaders, "sec-fetch-site": "cross-site" }],
   ];
 
   it.each(rejectedRequests)("rejects %s", async (_name, headers) => {
@@ -5096,6 +5106,33 @@ describe("internal lease route", () => {
     expect(calls).toBe(0);
   });
 
+  const unauthorizedRequests: [string, http.OutgoingHttpHeaders][] = [
+    ["missing daemon token", { [LEASE_HEADER]: "1" }],
+    ["malformed daemon token", { [LEASE_HEADER]: "1", [HOSTS_SYNC_AUTH_HEADER]: "bad" }],
+    ["wrong daemon token", { [LEASE_HEADER]: "1", [HOSTS_SYNC_AUTH_HEADER]: "b".repeat(64) }],
+    [
+      "duplicated daemon token",
+      { [LEASE_HEADER]: "1", [HOSTS_SYNC_AUTH_HEADER]: [leaseToken, leaseToken] },
+    ],
+  ];
+
+  it.each(unauthorizedRequests)("rejects %s with 401", async (_name, headers) => {
+    let calls = 0;
+    const server = await startLeases(() => {
+      calls += 1;
+      return "held";
+    });
+    const res = await request(server, {
+      host: "127.0.0.1",
+      path: LEASE_PATH,
+      method: "POST",
+      headers,
+    });
+    expect(res.status).toBe(401);
+    expect(res.body).toBe("Unauthorized");
+    expect(calls).toBe(0);
+  });
+
   it("answers leases without reading the route table", async () => {
     const server = createProxyServer({
       getRoutes: () => {
@@ -5103,6 +5140,7 @@ describe("internal lease route", () => {
       },
       proxyPort: TEST_PROXY_PORT,
       onLeaseRequest: () => "held",
+      hostsSyncToken: leaseToken,
     });
     servers.push(server);
     await listen(server);

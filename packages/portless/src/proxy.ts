@@ -138,6 +138,22 @@ function getSingleRawHeader(req: http.IncomingMessage, name: string): string | n
   return values.length === 1 ? values[0] : null;
 }
 
+function isAuthorizedDaemonRequest(
+  req: http.IncomingMessage,
+  hostsSyncToken: string | undefined
+): boolean {
+  const suppliedToken = getSingleRawHeader(req, HOSTS_SYNC_AUTH_HEADER);
+  return (
+    req.headers.origin === undefined &&
+    req.headers["sec-fetch-site"] === undefined &&
+    suppliedToken !== null &&
+    isValidHostsSyncToken(suppliedToken) &&
+    typeof hostsSyncToken === "string" &&
+    isValidHostsSyncToken(hostsSyncToken) &&
+    crypto.timingSafeEqual(Buffer.from(suppliedToken), Buffer.from(hostsSyncToken))
+  );
+}
+
 function handleHostsSyncRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -149,16 +165,7 @@ function handleHostsSyncRequest(
     res.end("Forbidden");
     return;
   }
-  const suppliedToken = getSingleRawHeader(req, HOSTS_SYNC_AUTH_HEADER);
-  const authorized =
-    req.headers.origin === undefined &&
-    req.headers["sec-fetch-site"] === undefined &&
-    suppliedToken !== null &&
-    isValidHostsSyncToken(suppliedToken) &&
-    typeof hostsSyncToken === "string" &&
-    isValidHostsSyncToken(hostsSyncToken) &&
-    crypto.timingSafeEqual(Buffer.from(suppliedToken), Buffer.from(hostsSyncToken));
-  if (!authorized) {
+  if (!isAuthorizedDaemonRequest(req, hostsSyncToken)) {
     res.writeHead(401, { "Content-Type": "text/plain" });
     res.end("Unauthorized");
     return;
@@ -180,7 +187,8 @@ function handleHostsSyncRequest(
 function handleLeaseRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  onLeaseRequest: ProxyServerOptions["onLeaseRequest"]
+  onLeaseRequest: ProxyServerOptions["onLeaseRequest"],
+  hostsSyncToken: string | undefined
 ): void {
   if (
     !isLoopbackPeer(req.socket.remoteAddress) ||
@@ -190,6 +198,11 @@ function handleLeaseRequest(
   ) {
     res.writeHead(403, { "Content-Type": "text/plain" });
     res.end("Forbidden");
+    return;
+  }
+  if (!isAuthorizedDaemonRequest(req, hostsSyncToken)) {
+    res.writeHead(401, { "Content-Type": "text/plain" });
+    res.end("Unauthorized");
     return;
   }
   if (!onLeaseRequest) {
@@ -505,7 +518,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
         return;
       }
       if (req.url === LEASE_PATH) {
-        handleLeaseRequest(req, res, onLeaseRequest);
+        handleLeaseRequest(req, res, onLeaseRequest, hostsSyncToken);
         return;
       }
     }
