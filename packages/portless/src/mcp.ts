@@ -399,7 +399,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "proxy_start",
     "Start proxy",
-    "Start the shared portless proxy as a background daemon. Without port, HTTPS uses 443 which may need sudo; MCP cannot answer a sudo prompt, so pass unprivileged for a port below 1024 without sudo, or port (for example 1355). HTTPS may show an OS dialog to trust the local CA; pass skipTrust to skip it. Pass idleExit to stop the proxy 5 seconds after its last app exits, or idleExitAfter to change the delay; the setting is remembered for auto-start. Newly generated local CAs carry critical X.509 Name Constraints that limit certificates to localhost, local, and configured TLDs in browsers and TLS clients that enforce trust-anchor constraints. Portless replaces a constrained CA when you add a TLD it does not cover. The proxy connects to IPv4 and IPv6 loopback in parallel and uses the first successful connection. A backend listening on both families may accept an extra connection that closes without an HTTP request. Connection failures in the proxy log include each loopback address and error code. A state directory that another user owns or can write to is refused.",
+    "Start the shared portless proxy as a background daemon. Without port, HTTPS uses 443 which may need sudo; MCP cannot answer a sudo prompt, so pass unprivileged for a port below 1024 without sudo, or port (for example 1355). HTTPS may show an OS dialog to trust the local CA; pass skipTrust to skip it. Pass idleExit to stop the proxy when no apps remain, and idleExitAfter to set the wait in seconds. Newly generated local CAs carry critical X.509 Name Constraints that limit certificates to localhost, local, and configured TLDs in browsers and TLS clients that enforce trust-anchor constraints. Portless replaces a constrained CA when you add a TLD it does not cover. The proxy connects to IPv4 and IPv6 loopback in parallel and uses the first successful connection. A backend listening on both families may accept an extra connection that closes without an HTTP request. Connection failures in the proxy log include each loopback address and error code. A state directory that another user owns or can write to is refused.",
     {
       port: PORT_PROPERTY,
       noTls: { type: "boolean", description: "Serve plain HTTP instead of HTTPS." },
@@ -427,13 +427,14 @@ export const TOOLS: ToolDef[] = [
       idleExit: {
         type: "boolean",
         description:
-          "Set true to stop the proxy after its last app exits (5 seconds by default, the remembered wait, or idleExitAfter). Remembered for auto-start; set PORTLESS_IDLE_EXIT=0 to turn a remembered setting off.",
+          "Set true to stop the proxy after its last app exits, using idleExitAfter, a remembered wait, or 5 seconds by default. Remembered for auto-start; set PORTLESS_IDLE_EXIT=0 to turn it off.",
       },
       idleExitAfter: {
         type: "integer",
         minimum: 1,
         maximum: MAX_IDLE_EXIT_SECONDS,
-        description: "Seconds the proxy lingers with no apps before an idle exit. Needs idleExit.",
+        description:
+          "Seconds to wait with no apps before an idle exit. Requires idleExit or a remembered idle exit.",
       },
       https: {
         type: "boolean",

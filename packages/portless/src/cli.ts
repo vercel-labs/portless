@@ -4895,7 +4895,7 @@ ${colors.bold("Unprivileged mode (--unprivileged):")}
 ${colors.bold("HTTP redirect (--redirect-port, --no-http-redirect):")}
   With HTTPS, the proxy answers plain HTTP on port 80 by redirecting to
   HTTPS. --redirect-port moves that listener and --no-http-redirect turns it
-  off. A stopped proxy forgets both, so the next start redirects on port 80.
+  off. portless proxy stop forgets both, so the next start redirects on port 80.
 
 ${colors.bold("Idle exit (--idle-exit, --idle-exit-after):")}
   Stops the proxy after the last app exits, waiting 5 seconds by default,

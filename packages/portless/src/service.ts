@@ -1708,9 +1708,9 @@ ${colors.bold("Notes:")}
   Value flags accept both --flag <value> and --flag=<value>.
   The service uses the default clean URL mode unless options or PORTLESS_*
   environment variables are provided during install.
-  Idle exit (--idle-exit, --idle-exit-after, PORTLESS_IDLE_EXIT=1, and
-  PORTLESS_IDLE_EXIT_AFTER) is not supported with service install because
-  the service manager restarts the proxy whenever it exits.
+  Idle exit (--idle-exit, --idle-exit-after, PORTLESS_IDLE_EXIT=1, or
+  PORTLESS_IDLE_EXIT_AFTER unless PORTLESS_IDLE_EXIT=0) is not supported with
+  service install because the service manager restarts the proxy whenever it exits.
   On Linux, Node under a non-root user's home directory (such as nvm, fnm,
   volta, or mise) uses a systemd user service (systemctl --user) that resolves
   node from PATH at startup, avoiding SELinux enforcing denials. User services
