@@ -52,6 +52,14 @@ const defaultTimers: IdleExitTimers = {
   now: () => Date.now(),
 };
 
+type IdleExitState =
+  | { kind: "created" }
+  | { kind: "boot"; deadline: number }
+  | { kind: "active"; bootDeadline: number | null }
+  | { kind: "lingering" }
+  | { kind: "watching-routes" }
+  | { kind: "closed" };
+
 /**
  * Track the leases, boot grace, and linger countdown that decide when an idle
  * exit proxy stops. Call `start` once, and `closeAll` on shutdown.
@@ -66,76 +74,106 @@ export function createIdleExitTracker(options: IdleExitTrackerOptions): {
     throw new RangeError("Idle exit grace must be greater than 0");
   }
   const timers = options.timers ?? defaultTimers;
-  let closed = false;
+  let state: IdleExitState = { kind: "created" };
   let pinned = false;
-  let everLeased = false;
-  let sawLiveRoutes = false;
-  let bootUntil: number | null = null;
   const leases = new Set<LeaseConnection>();
   let timer: unknown = null;
 
-  function arm(ms: number): void {
-    timer = timers.setTimeout(expire, ms);
+  function clearTimer(): void {
+    if (timer === null) return;
+    timers.clearTimeout(timer);
+    timer = null;
+  }
+
+  function enter(next: IdleExitState): void {
+    clearTimer();
+    state = next;
+    switch (next.kind) {
+      case "boot":
+        timer = timers.setTimeout(expire, Math.max(options.graceMs, next.deadline - timers.now()));
+        return;
+      case "lingering":
+      case "watching-routes":
+        timer = timers.setTimeout(expire, options.graceMs);
+        return;
+      case "created":
+      case "active":
+      case "closed":
+        return;
+    }
+  }
+
+  function resumeIfIdle(): void {
+    if (state.kind !== "active" || leases.size > 0 || pinned) return;
+    const bootDeadline = state.bootDeadline;
+    if (bootDeadline !== null && bootDeadline - timers.now() > options.graceMs) {
+      enter({ kind: "boot", deadline: bootDeadline });
+      return;
+    }
+    enter({ kind: "lingering" });
   }
 
   function expire(): void {
     timer = null;
-    if (closed) return;
-    if (options.hasLiveRoutes()) {
-      everLeased = true;
-      sawLiveRoutes = true;
-      transition();
-      return;
+    switch (state.kind) {
+      case "boot":
+      case "lingering":
+        if (options.hasLiveRoutes()) {
+          enter({ kind: "watching-routes" });
+          return;
+        }
+        enter({ kind: "closed" });
+        options.onIdle();
+        return;
+      case "watching-routes":
+        enter(options.hasLiveRoutes() ? { kind: "watching-routes" } : { kind: "lingering" });
+        return;
+      case "created":
+      case "active":
+      case "closed":
+        return;
     }
-    if (sawLiveRoutes) {
-      sawLiveRoutes = false;
-      transition();
-      return;
-    }
-    closed = true;
-    options.onIdle();
-  }
-
-  function transition(): void {
-    if (closed) return;
-    if (timer !== null) {
-      timers.clearTimeout(timer);
-      timer = null;
-    }
-    if (leases.size > 0 || pinned || bootUntil === null) return;
-    arm(everLeased ? options.graceMs : Math.max(options.graceMs, bootUntil - timers.now()));
   }
 
   return {
     start(): void {
-      if (closed || bootUntil !== null) return;
-      bootUntil = timers.now() + Math.max(options.graceMs, IDLE_EXIT_BOOT_GRACE_MS);
-      transition();
+      if (state.kind !== "created") return;
+      const deadline = timers.now() + Math.max(options.graceMs, IDLE_EXIT_BOOT_GRACE_MS);
+      if (leases.size > 0 || pinned) {
+        enter({ kind: "active", bootDeadline: leases.size > 0 ? null : deadline });
+        return;
+      }
+      enter({ kind: "boot", deadline });
     },
     lease(connection: LeaseConnection): LeaseResult {
-      if (closed) return "closing";
+      if (state.kind === "closed") return "closing";
       if (leases.size >= MAX_LEASES) return "full";
       leases.add(connection);
-      everLeased = true;
-      sawLiveRoutes = false;
-      transition();
+      if (state.kind !== "created") enter({ kind: "active", bootDeadline: null });
       connection.on("close", () => {
-        if (!closed && leases.delete(connection)) transition();
+        if (state.kind !== "closed" && leases.delete(connection)) resumeIfIdle();
       });
       return "held";
     },
     setPinned(value: boolean): void {
-      if (closed || value === pinned) return;
+      if (state.kind === "closed" || value === pinned) return;
       pinned = value;
-      transition();
+      if (state.kind === "created") return;
+      if (pinned) {
+        const bootDeadline =
+          state.kind === "boot"
+            ? state.deadline
+            : state.kind === "active"
+              ? state.bootDeadline
+              : null;
+        enter({ kind: "active", bootDeadline });
+        return;
+      }
+      resumeIfIdle();
     },
     closeAll(): void {
-      if (closed) return;
-      closed = true;
-      if (timer !== null) {
-        timers.clearTimeout(timer);
-        timer = null;
-      }
+      if (state.kind === "closed") return;
+      enter({ kind: "closed" });
       const open = [...leases];
       leases.clear();
       for (const connection of open) connection.end();
