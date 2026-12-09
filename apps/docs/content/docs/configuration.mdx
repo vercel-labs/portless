@@ -360,7 +360,7 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
       <td>`PORTLESS_IDLE_EXIT_AFTER`</td>
       <td>
         Seconds to wait before an idle exit, from `1` to `2147483` (same as `--idle-exit-after`).
-        Requires `PORTLESS_IDLE_EXIT=1`.
+        Requires idle exit to be enabled.
       </td>
       <td>`5`</td>
     </tr>
@@ -522,7 +522,7 @@ Portless stores state (routes, PID file, port file, TLS marker) in `~/.portless`
       <td>
         Where the proxy listener binds: `loopback` for `127.0.0.1` and `::1`, or `wildcard` for
         `0.0.0.0` and `::`. A proxy started before this file existed is inferred from `proxy.lan`,
-        `proxy.bind-all`, and `proxy.unprivileged`. Cleared when the proxy stops.
+        `proxy.bind-all`, and `proxy.unprivileged`. Cleared by `portless proxy stop`.
       </td>
     </tr>
     <tr>

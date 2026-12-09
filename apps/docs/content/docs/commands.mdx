@@ -470,8 +470,8 @@ portless proxy start
       <td>`--redirect-port <number>`</td>
       <td>
         Answer plain HTTP with a redirect to HTTPS on this port instead of `80`. Also
-        `PORTLESS_REDIRECT_PORT`. A stopped proxy forgets both redirect settings, so the next start
-        uses port `80`.
+        `PORTLESS_REDIRECT_PORT`. `portless proxy stop` forgets both redirect settings, so the next
+        start uses port `80`.
       </td>
     </tr>
     <tr>
@@ -521,7 +521,7 @@ portless proxy start
       <td>`--idle-exit-after <seconds>`</td>
       <td>
         Seconds to wait before an idle exit, from `1` to `2147483` (default: `5`). Also
-        `PORTLESS_IDLE_EXIT_AFTER`. Requires `--idle-exit`.
+        `PORTLESS_IDLE_EXIT_AFTER`. Requires idle exit to be enabled.
       </td>
     </tr>
   </tbody>
@@ -656,7 +656,7 @@ portless service status
 portless service uninstall
 ```
 
-Installs the proxy as an OS startup service. The default is HTTPS on port 443 with `.localhost` names, but `service install` accepts proxy options including `--port`, `--no-tls`, `--lan`, `--ip`, `--tld`, `--wildcard`, `--unprivileged`, `--bind-all`, `--no-http-redirect`, `--redirect-port`, `--cert`, and `--key`. Use `--state-dir <path>` or `PORTLESS_STATE_DIR=<path>` to choose where service state and logs are written. It refuses `--idle-exit`, `--idle-exit-after`, `PORTLESS_IDLE_EXIT=1`, and `PORTLESS_IDLE_EXIT_AFTER`, because the service manager restarts the proxy whenever it exits.
+Installs the proxy as an OS startup service. The default is HTTPS on port 443 with `.localhost` names, but `service install` accepts proxy options including `--port`, `--no-tls`, `--lan`, `--ip`, `--tld`, `--wildcard`, `--unprivileged`, `--bind-all`, `--no-http-redirect`, `--redirect-port`, `--cert`, and `--key`. Use `--state-dir <path>` or `PORTLESS_STATE_DIR=<path>` to choose where service state and logs are written. It refuses idle exit (`--idle-exit`, `--idle-exit-after`, `PORTLESS_IDLE_EXIT=1`, or `PORTLESS_IDLE_EXIT_AFTER` unless `PORTLESS_IDLE_EXIT=0`), because the service manager restarts the proxy whenever it exits.
 
 The chosen service configuration is written into launchd, systemd, or Task Scheduler and reused after reboot. `portless service status` reports the installed port, HTTPS mode, TLDs, LAN mode, wildcard mode, bind-all mode, HTTP redirect port, and state directory. macOS uses a root-owned service so port 443 can bind at boot. Windows uses a Task Scheduler startup task that runs as SYSTEM. Installation and removal may require administrator privileges. `portless clean` automatically removes the service.
 
