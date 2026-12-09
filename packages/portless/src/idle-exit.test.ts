@@ -200,6 +200,29 @@ describe("createIdleExitTracker", () => {
     expect(onIdle).toHaveBeenCalledOnce();
   });
 
+  it("keeps a full grace after unpinning while watching live routes", () => {
+    let live = true;
+    const onIdle = vi.fn();
+    const { tracker, advance } = trackerWith({ hasLiveRoutes: () => live, onIdle });
+    const lease = new FakeLease();
+    tracker.start();
+    tracker.lease(lease);
+    lease.close();
+    advance(1000);
+    expect(onIdle).not.toHaveBeenCalled();
+
+    tracker.setPinned(true);
+    advance(5000);
+    tracker.setPinned(false);
+    live = false;
+    advance(1000);
+    expect(onIdle).not.toHaveBeenCalled();
+    advance(999);
+    expect(onIdle).not.toHaveBeenCalled();
+    advance(1);
+    expect(onIdle).toHaveBeenCalledOnce();
+  });
+
   it("refuses leases at the limit and frees slots as they close", () => {
     const { tracker, advance } = trackerWith();
     tracker.start();
