@@ -427,7 +427,7 @@ export const TOOLS: ToolDef[] = [
       idleExit: {
         type: "boolean",
         description:
-          "Set true to stop the proxy 5 seconds after its last app exits, or after idleExitAfter. Remembered for auto-start; set PORTLESS_IDLE_EXIT=0 to turn a remembered setting off.",
+          "Set true to stop the proxy after its last app exits (5 seconds by default, the remembered wait, or idleExitAfter). Remembered for auto-start; set PORTLESS_IDLE_EXIT=0 to turn a remembered setting off.",
       },
       idleExitAfter: {
         type: "integer",
