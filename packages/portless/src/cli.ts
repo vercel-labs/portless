@@ -176,6 +176,7 @@ import {
   reportHostsSync,
   syncHostsWithWarning,
   waitForProxy,
+  type HostsSyncTrigger,
   type ProxyInspection,
 } from "./cli-utils.js";
 import {
@@ -219,6 +220,7 @@ import {
 import {
   DEFAULT_APP_PORT_RANGE,
   loadConfig,
+  loadEffectiveAppConfig,
   resolveAppAllocation,
   resolveAppConfig,
   resolveScriptCommand,
@@ -863,10 +865,16 @@ function reportHostsSyncHere(
   hostnames: string[],
   port: number,
   tls: boolean,
-  lanMode: boolean
+  lanMode: boolean,
+  trigger?: (port: number, tls: boolean) => Promise<HostsSyncTrigger>
 ): Promise<void> {
-  return reportHostsSync(hostnames, port, tls, lanMode, (message) =>
-    console.warn(colors.yellow(message))
+  return reportHostsSync(
+    hostnames,
+    port,
+    tls,
+    lanMode,
+    (message) => console.warn(colors.yellow(message)),
+    trigger
   );
 }
 
@@ -2827,7 +2835,7 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless proxy start")}             Start the proxy
   ${colors.cyan("portless proxy status [--json]")}   Show whether the proxy is running and its settings
   ${colors.cyan("portless proxy stop")}              Stop the proxy
-  ${colors.cyan("portless mcp [--tools <profiles>]")} Start the stdio MCP server (2026-07-28 and legacy)
+  ${colors.cyan("portless mcp [--tools <profiles>] [--task-grace-ms <ms>] [--elicit <categories>] [--require-elicitation]")} Start the stdio MCP server with tools, skills, tasks, elicitation, and events
   ${colors.cyan("portless service install")}         Start proxy automatically when the OS starts
   ${colors.cyan("portless get <name>")}              Print URL for a service
   ${colors.cyan("portless env [name...]")}           Print shell exports for sibling processes
@@ -4118,8 +4126,10 @@ async function handleAlias(args: string[]): Promise<void> {
     upstream,
   });
   console.log(colors.green(`Alias registered: ${hostnames.join(", ")} -> 127.0.0.1:${port}`));
+  const trigger =
+    new ProxyState(dir).readPort() === null ? async () => "absent" as const : undefined;
   // Awaited: this command exits, and a warning printed after exit reaches nobody.
-  await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode);
+  await reportHostsSyncHere(hostnames, proxyPort, tls, lanMode, trigger);
 }
 
 function printHostsHelp(): void {
@@ -5436,35 +5446,7 @@ function loadAppConfig(
   options?: { throwOnInvalid?: boolean }
 ): AppConfigWithSource | null {
   try {
-    const loaded = loadConfig(cwd);
-    const root = findWorkspaceRoot(cwd);
-    const rootConfig = root && root !== cwd ? loadConfig(root) : null;
-    const rootApp = rootConfig
-      ? resolveAppConfig(rootConfig.config, rootConfig.configDir, cwd)
-      : null;
-    const rootWorktree = mergeWorktreeConfig(rootApp?.worktree);
-    const rootStrategy = rootApp?.appPortStrategy;
-    const rootRange = rootApp?.appPortRange;
-    if (!loaded) {
-      if (!rootConfig) return null;
-      const inherited: AppConfig = {
-        ...(rootWorktree ? { worktree: rootWorktree } : {}),
-        ...(rootStrategy === undefined ? {} : { appPortStrategy: rootStrategy }),
-        ...(rootRange === undefined ? {} : { appPortRange: rootRange }),
-      };
-      return Object.keys(inherited).length > 0 ? { ...inherited, source: rootConfig.source } : null;
-    }
-    const local = resolveAppConfig(loaded.config, loaded.configDir, cwd);
-    const merged: AppConfig = { ...local };
-    const mergedWorktree = mergeWorktreeConfig(rootWorktree, local.worktree);
-    if (mergedWorktree) merged.worktree = mergedWorktree;
-    if (local.appPort === undefined && local.appPortStrategy === undefined && rootStrategy) {
-      merged.appPortStrategy = rootStrategy;
-    }
-    if (local.appPortRange === undefined && rootRange !== undefined) {
-      merged.appPortRange = rootRange;
-    }
-    return { ...merged, source: loaded.source };
+    return loadEffectiveAppConfig(cwd);
   } catch (err) {
     if (err instanceof ConfigValidationError) {
       if (options?.throwOnInvalid) throw err;

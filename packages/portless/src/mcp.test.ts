@@ -1,45 +1,189 @@
 import { describe, it, expect } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { createInterface } from "node:readline";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { parse as parseYaml } from "yaml";
 import {
   TOOLS,
   PROFILES,
+  IN_PROCESS_TOOLS,
   buildArgv,
   parseToolsFlag,
   toToolResult,
   createServer,
   type ToolDef,
 } from "./mcp.js";
+import { META_RELATED_TASK } from "./mcp-tasks.js";
+import type { ElicitationCategory } from "./mcp-elicitation.js";
+import { RouteStore } from "./routes.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "../dist/cli.js");
+const SKILLS_DIR = path.resolve(__dirname, "../../../skills");
 
-async function call(profiles: string[], method: string, params?: unknown) {
-  const server = createServer(profiles);
-  const res = await server.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
-  expect(res).not.toBeNull();
-  return JSON.parse(res!) as {
-    result: {
-      tools: typeof TOOLS;
-      content: { text: string }[];
-      isError: boolean;
-      structuredContent?: unknown;
-      protocolVersion: string;
-      serverInfo: { name: string };
-      capabilities: unknown;
-      resultType: string;
-      supportedVersions: string[];
-      instructions: string;
-      ttlMs: number;
-      cacheScope: string;
-      _meta: Record<string, unknown>;
-    };
-    error?: { code: number; message: string; data?: unknown };
+type SkillEntry = {
+  uri: string;
+  frontmatter: { name: string; description: string; [key: string]: unknown };
+  resources: { uri: string; digest: string; size: number }[];
+};
+
+type McpReply = {
+  result: {
+    tools: typeof TOOLS;
+    content: { text: string }[];
+    isError: boolean;
+    structuredContent?: unknown;
+    protocolVersion: string;
+    serverInfo: { name: string };
+    capabilities: unknown;
+    resultType: string;
+    supportedVersions: string[];
+    instructions: string;
+    ttlMs: number;
+    cacheScope: string;
+    _meta: Record<string, unknown>;
+    skills: SkillEntry[];
+    skill: SkillEntry;
+    resources: { uri: string; name?: string; mimeType?: string; size?: number }[];
+    resourceTemplates: { uriTemplate: string }[];
+    contents: { uri: string; mimeType: string; text: string }[];
+    taskId: string;
+    status: string;
+    task: { taskId: string; status: string; [key: string]: unknown };
+    tasks: { taskId: string; status: string; [key: string]: unknown }[];
+    execution?: { taskSupport: string };
+    inputRequests?: Record<string, { method: string; params: Record<string, unknown> }>;
+    requestState?: string;
+    events?: Array<{
+      name?: string;
+      delivery?: string[];
+      data?: Record<string, unknown>;
+      [key: string]: unknown;
+    }>;
+    cursor?: string;
+    truncated?: boolean;
+    result?: { isError?: boolean; content?: { text: string }[]; _meta?: Record<string, unknown> };
   };
+  error?: { code: number; message: string; data?: unknown };
+};
+
+type McpServer = ReturnType<typeof createServer>;
+
+async function call(profiles: string[], method: string, params?: unknown): Promise<McpReply> {
+  const res = await createServer(profiles).handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+  );
+  expect(res).not.toBeNull();
+  return JSON.parse(res!) as McpReply;
+}
+
+async function request(
+  server: McpServer,
+  method: string,
+  params?: unknown,
+  id: string | number = 1
+): Promise<McpReply | null> {
+  const res = await server.handleLine(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+  return res === null ? null : (JSON.parse(res) as McpReply);
+}
+
+async function waitUntil(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("Timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function withStateDir(run: (dir: string) => Promise<void>): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-mcp-task-"));
+  const previous = {
+    state: process.env.PORTLESS_STATE_DIR,
+    port: process.env.PORTLESS_PORT,
+    tld: process.env.PORTLESS_TLD,
+  };
+  process.env.PORTLESS_STATE_DIR = dir;
+  delete process.env.PORTLESS_PORT;
+  delete process.env.PORTLESS_TLD;
+  try {
+    await run(dir);
+  } finally {
+    if (previous.state === undefined) delete process.env.PORTLESS_STATE_DIR;
+    else process.env.PORTLESS_STATE_DIR = previous.state;
+    if (previous.port === undefined) delete process.env.PORTLESS_PORT;
+    else process.env.PORTLESS_PORT = previous.port;
+    if (previous.tld === undefined) delete process.env.PORTLESS_TLD;
+    else process.env.PORTLESS_TLD = previous.tld;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function listen(server: net.Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return (server.address() as net.AddressInfo).port;
+}
+
+async function closeServer(server: net.Server): Promise<void> {
+  if (!server.listening) return;
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    (server as net.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+  });
+}
+
+async function waitForTask(
+  server: McpServer,
+  taskId: string,
+  params: Record<string, unknown> = {}
+): Promise<McpReply> {
+  let last: McpReply | null = null;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    last = await request(server, "tasks/get", { ...params, taskId });
+    if (last && ["completed", "failed", "cancelled"].includes(last.result.status)) return last;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Task ${taskId} did not finish: ${last?.result.status ?? "no response"}`);
+}
+
+async function withCliEntry<T>(run: () => Promise<T>): Promise<T> {
+  const previousArgv = process.argv[1];
+  const previousPnpm = process.env.PNPM_SCRIPT_SRC_DIR;
+  const previousNpmCmd = process.env.npm_command;
+  process.argv[1] = CLI_PATH;
+  delete process.env.PNPM_SCRIPT_SRC_DIR;
+  if (process.env.npm_command === "exec") delete process.env.npm_command;
+  try {
+    return await run();
+  } finally {
+    process.argv[1] = previousArgv;
+    if (previousPnpm === undefined) delete process.env.PNPM_SCRIPT_SRC_DIR;
+    else process.env.PNPM_SCRIPT_SRC_DIR = previousPnpm;
+    if (previousNpmCmd === undefined) delete process.env.npm_command;
+    else process.env.npm_command = previousNpmCmd;
+  }
+}
+
+function tamperRequestState(state: string): string {
+  const [payload, signature] = state.split(".");
+  const first = signature[0] === "A" ? "B" : "A";
+  return `${payload}.${first}${signature.slice(1)}`;
+}
+
+async function registerAlias(dir: string, name: string): Promise<void> {
+  await new RouteStore(dir).register({
+    hostnames: [`${name}.localhost`],
+    pid: 0,
+    port: 5432,
+  });
+}
+
+function hasAlias(dir: string, name: string): boolean {
+  return new RouteStore(dir).findActiveRoute(`${name}.localhost`) !== undefined;
 }
 
 /** Valid arguments built from a tool's schema: true, 1, ["sample"], or "Sample". */
@@ -56,7 +200,7 @@ function sampleArgs(tool: ToolDef, requiredOnly: boolean): Record<string, unknow
   return args;
 }
 
-const CHILD_TOOLS = TOOLS.filter((t) => t.name !== "tools_profiles");
+const CHILD_TOOLS = TOOLS.filter((t) => !IN_PROCESS_TOOLS.has(t.name));
 
 describe("tool registry", () => {
   it("has unique names, each in a non-all profile, and buildArgv covers them", () => {
@@ -68,7 +212,7 @@ describe("tool registry", () => {
     }
     for (const name of names) {
       expect(inProfile.has(name)).toBe(true);
-      if (name !== "tools_profiles") {
+      if (!IN_PROCESS_TOOLS.has(name)) {
         expect(() =>
           buildArgv(name, sampleArgs(TOOLS.find((t) => t.name === name)!, true))
         ).not.toThrow();
@@ -281,6 +425,40 @@ describe("tools/call validation", () => {
   });
 });
 
+describe("wait_ready", () => {
+  it("rejects an invalid path and expectedStatus without a path", async () => {
+    const path = await call(["core"], "tools/call", {
+      name: "wait_ready",
+      arguments: { name: "app", path: "health" },
+    });
+    expect(path.result.isError).toBe(true);
+    expect(path.result.content[0].text).toContain('path must start with "/"');
+
+    const status = await call(["core"], "tools/call", {
+      name: "wait_ready",
+      arguments: { name: "app", expectedStatus: 200 },
+    });
+    expect(status.result.isError).toBe(true);
+    expect(status.result.content[0].text).toContain("expectedStatus requires path");
+  });
+
+  it("returns the last observed state on timeout", async () => {
+    await withStateDir(async () => {
+      const res = await call(["core"], "tools/call", {
+        name: "wait_ready",
+        arguments: { name: "missing", noWorktree: true, timeoutMs: 40 },
+      });
+      expect(res.result.isError).toBe(true);
+      expect(res.result.structuredContent).toMatchObject({
+        ready: false,
+        state: "waiting_for_route",
+        timedOut: true,
+      });
+      expect(res.result.content[0].text).toContain("waiting_for_route");
+    });
+  });
+});
+
 describe("initialize and tools/list", () => {
   it("echoes a supported version and falls back to the latest", async () => {
     expect(
@@ -289,7 +467,12 @@ describe("initialize and tools/list", () => {
     const res = await call(["core"], "initialize", { protocolVersion: "1999-01-01" });
     expect(res.result.protocolVersion).toBe("2025-11-25");
     expect(res.result.serverInfo.name).toBe("portless");
-    expect(res.result.capabilities).toEqual({ tools: {} });
+    expect(res.result.capabilities).toEqual({
+      tools: {},
+      resources: {},
+      tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } } },
+      extensions: { "io.modelcontextprotocol/skills": { directoryRead: true } },
+    });
   });
 
   it("rejects a bad cursor with -32602", async () => {
@@ -314,7 +497,15 @@ describe("modern protocol", () => {
     expect(discovered.result).toMatchObject({
       resultType: "complete",
       supportedVersions: ["2026-07-28"],
-      capabilities: { tools: {} },
+      capabilities: {
+        tools: {},
+        resources: {},
+        extensions: {
+          "io.modelcontextprotocol/skills": { directoryRead: true },
+          "io.modelcontextprotocol/tasks": {},
+          "io.modelcontextprotocol/events": { listChanged: false },
+        },
+      },
       cacheScope: "public",
       _meta: { [serverInfo]: server },
     });
@@ -336,9 +527,29 @@ describe("modern protocol", () => {
     });
     expect(first.result.ttlMs).toBe(300_000);
     expect(first.result.tools).toEqual(second.result.tools);
-    expect(first.result.tools).toEqual(legacy.result.tools);
+    expect(first.result.tools.map((tool) => tool.name)).toEqual(
+      legacy.result.tools.map((tool) => tool.name)
+    );
     expect(legacy.result).not.toHaveProperty("resultType");
     expect(legacy.result).not.toHaveProperty("ttlMs");
+  });
+
+  it("adds execution only to legacy task-eligible tools", async () => {
+    const modern = await call(["all"], "tools/list", { _meta: meta });
+    expect(modern.result.tools.every((tool) => !("execution" in tool))).toBe(true);
+
+    const legacy = await call(["all"], "tools/list");
+    const tools = legacy.result.tools as (ToolDef & {
+      execution?: { taskSupport: string };
+    })[];
+    const executed = tools.filter((tool) => tool.execution !== undefined);
+    expect(executed.map((tool) => tool.name).sort()).toEqual([
+      "doctor",
+      "proxy_start",
+      "prune",
+      "wait_ready",
+    ]);
+    for (const tool of executed) expect(tool.execution).toEqual({ taskSupport: "optional" });
   });
 
   it.each([
@@ -469,6 +680,840 @@ describe("modern protocol", () => {
       _meta: { [serverInfo]: server },
     });
     expect(instance.shutdown).toBe(true);
+  });
+});
+
+describe("MCP tasks", () => {
+  const modernMeta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+  };
+  const tasksMeta = {
+    ...modernMeta,
+    "io.modelcontextprotocol/clientCapabilities": {
+      extensions: { "io.modelcontextprotocol/tasks": {} },
+    },
+  };
+
+  it("returns a task after the grace window and completes with the tool error", async () => {
+    await withStateDir(async () => {
+      const server = createServer(["core"], { taskGraceMs: 0 });
+      const created = await request(server, "tools/call", {
+        _meta: tasksMeta,
+        name: "wait_ready",
+        arguments: { name: "missing", noWorktree: true, timeoutMs: 200 },
+      });
+      expect(created!.result).toMatchObject({ resultType: "task", status: "working" });
+      const taskId = created!.result.taskId;
+      const working = await request(server, "tasks/get", { _meta: tasksMeta, taskId });
+      expect(working!.result.status).toBe("working");
+
+      const done = await waitForTask(server, taskId, { _meta: tasksMeta });
+      expect(done.result).toMatchObject({
+        status: "completed",
+        result: { resultType: "complete", isError: true },
+      });
+      expect(done.result.result?.content?.[0].text).toContain("waiting_for_route");
+    });
+  });
+
+  it("requires the tasks client capability for modern task methods", async () => {
+    const res = await request(createServer(["core"]), "tasks/get", {
+      _meta: modernMeta,
+      taskId: "missing",
+    });
+    expect(res!.error?.code).toBe(-32021);
+  });
+
+  it("cancels cooperatively and rejects modern tasks/result and tasks/list", async () => {
+    await withStateDir(async () => {
+      const server = createServer(["core"], { taskGraceMs: 0 });
+      const created = await request(server, "tools/call", {
+        _meta: tasksMeta,
+        name: "wait_ready",
+        arguments: { name: "missing", noWorktree: true, timeoutMs: 5_000 },
+      });
+      const taskId = created!.result.taskId;
+
+      const cancelled = await request(server, "tasks/cancel", { _meta: tasksMeta, taskId });
+      expect(cancelled!.result).toMatchObject({ resultType: "complete" });
+      const again = await request(server, "tasks/cancel", { _meta: tasksMeta, taskId });
+      expect(again!.result).toMatchObject({ resultType: "complete" });
+      const cancelledTask = await request(server, "tasks/get", { _meta: tasksMeta, taskId });
+      expect(cancelledTask!.result.status).toBe("cancelled");
+
+      for (const method of ["tasks/result", "tasks/list"]) {
+        const res = await request(server, method, { _meta: tasksMeta, taskId });
+        expect(res!.error?.code).toBe(-32601);
+      }
+    });
+  });
+
+  it("acknowledges subscriptions and emits task notifications", async () => {
+    await withStateDir(async () => {
+      const emitted: Record<string, unknown>[] = [];
+      const server = createServer(["core"], { taskGraceMs: 0, emit: (m) => emitted.push(m) });
+      const created = await request(server, "tools/call", {
+        _meta: tasksMeta,
+        name: "wait_ready",
+        arguments: { name: "missing", noWorktree: true, timeoutMs: 100 },
+      });
+      const taskId = created!.result.taskId;
+
+      const subscription = await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 42,
+          method: "subscriptions/listen",
+          params: { _meta: tasksMeta, notifications: { taskIds: [taskId] } },
+        })
+      );
+      expect(subscription).toBeNull();
+      const acknowledged = emitted.find(
+        (m) => m.method === "notifications/subscriptions/acknowledged"
+      );
+      expect(acknowledged).toMatchObject({
+        params: {
+          _meta: { "io.modelcontextprotocol/subscriptionId": 42 },
+          notifications: { taskIds: [taskId] },
+        },
+      });
+      await waitUntil(() => emitted.some((m) => m.method === "notifications/tasks"));
+      expect(emitted.find((m) => m.method === "notifications/tasks")).toMatchObject({
+        params: {
+          taskId,
+          status: "completed",
+          _meta: { "io.modelcontextprotocol/subscriptionId": 42 },
+        },
+      });
+    });
+  });
+
+  it("unsubscribes and cancels grace tasks without leaking tasks", async () => {
+    await withStateDir(async () => {
+      const server = createServer(["core"], { taskGraceMs: 1_000 });
+      const pending = server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: {
+            _meta: tasksMeta,
+            name: "wait_ready",
+            arguments: { name: "missing", noWorktree: true, timeoutMs: 5_000 },
+          },
+        })
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 7 },
+        })
+      );
+      expect(await pending).toBeNull();
+      expect((await request(server, "tasks/list", {}))!.result.tasks).toEqual([]);
+
+      const emitted: Record<string, unknown>[] = [];
+      const subscribed = createServer(["core"], { taskGraceMs: 0, emit: (m) => emitted.push(m) });
+      const created = await request(subscribed, "tools/call", {
+        _meta: tasksMeta,
+        name: "wait_ready",
+        arguments: { name: "missing", noWorktree: true, timeoutMs: 1_000 },
+      });
+      const taskId = created!.result.taskId;
+      await subscribed.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 88,
+          method: "subscriptions/listen",
+          params: { _meta: tasksMeta, notifications: { taskIds: [taskId] } },
+        })
+      );
+      await subscribed.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 88 },
+        })
+      );
+      await waitForTask(subscribed, taskId, { _meta: tasksMeta });
+      expect(emitted.some((m) => m.method === "notifications/tasks")).toBe(false);
+    });
+  });
+
+  it("supports legacy task creation, results, failure, and terminal cancel", async () => {
+    await withStateDir(async (dir) => {
+      const backend = net.createServer();
+      const port = await listen(backend);
+      try {
+        await new RouteStore(dir).register({
+          hostnames: ["app.localhost"],
+          pid: process.pid,
+          port,
+        });
+        const server = createServer(["core"]);
+        await request(server, "initialize", { protocolVersion: "2025-11-25" });
+
+        const created = await request(server, "tools/call", {
+          name: "wait_ready",
+          arguments: { name: "app", noWorktree: true, timeoutMs: 2_000 },
+          task: { ttl: 5_000 },
+        });
+        expect(created!.result).toMatchObject({ task: { status: "working" } });
+        const taskId = created!.result.task.taskId;
+        const listed = await request(server, "tasks/list", {});
+        expect(listed!.result.tasks.map((t) => t.taskId)).toContain(taskId);
+
+        const result = await request(server, "tasks/result", { taskId });
+        expect(result!.result).toMatchObject({ _meta: { [META_RELATED_TASK]: { taskId } } });
+        expect((await request(server, "tasks/cancel", { taskId }))!.error?.code).toBe(-32602);
+
+        const rejected = await request(server, "tools/call", {
+          name: "get",
+          arguments: { name: "app" },
+          task: {},
+        });
+        expect(rejected!.error?.code).toBe(-32601);
+
+        const failing = await request(server, "tools/call", {
+          name: "wait_ready",
+          arguments: { name: "missing", noWorktree: true, timeoutMs: 80 },
+          task: { ttl: 5_000 },
+        });
+        const failed = await waitForTask(server, failing!.result.task.taskId);
+        expect(failed.result.status).toBe("failed");
+        const failedResult = await request(server, "tasks/result", {
+          taskId: failed.result.taskId,
+        });
+        expect(failedResult!.result).toMatchObject({
+          isError: true,
+          structuredContent: { ready: false, state: "waiting_for_route", timedOut: true },
+          _meta: { [META_RELATED_TASK]: { taskId: failed.result.taskId } },
+        });
+
+        const older = createServer(["core"]);
+        await request(older, "initialize", { protocolVersion: "2025-06-18" });
+        const olderTools = (await request(older, "tools/list", {}))!.result.tools as Array<{
+          execution?: unknown;
+        }>;
+        expect(olderTools.every((tool) => tool.execution === undefined)).toBe(true);
+        expect((await request(older, "tasks/list", {}))!.error?.code).toBe(-32601);
+      } finally {
+        await closeServer(backend);
+      }
+    });
+  });
+});
+
+describe("elicitation over MCP", () => {
+  const modernElicitMeta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {
+      elicitation: { form: {} },
+    },
+  };
+  const modernPlainMeta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+  };
+  const legacyCapabilities = { elicitation: { form: {} } };
+
+  function confirmation(reply: McpReply) {
+    const entries = Object.entries(reply.result.inputRequests ?? {});
+    expect(entries).toHaveLength(1);
+    return { key: entries[0][0], request: entries[0][1], state: reply.result.requestState! };
+  }
+
+  it("round-trips MRTR state and only applies an accepted alias_remove", async () => {
+    await withStateDir(async (dir) => {
+      await registerAlias(dir, "db");
+      const server = createServer(["core"]);
+      const invoke = (extra: Record<string, unknown> = {}) =>
+        request(server, "tools/call", {
+          _meta: modernElicitMeta,
+          name: "alias_remove",
+          arguments: { name: "db" },
+          ...extra,
+        });
+
+      const initial = await invoke();
+      expect(initial!.result.resultType).toBe("input_required");
+      const first = confirmation(initial!);
+      expect(first.request.method).toBe("elicitation/create");
+      expect(first.request.params).toMatchObject({ mode: "form" });
+      expect(first.state).toEqual(expect.any(String));
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const tampered = await invoke({ requestState: tamperRequestState(first.state) });
+      expect(tampered!.error?.code).toBe(-32602);
+
+      const refreshed = await invoke({ requestState: first.state });
+      const second = confirmation(refreshed!);
+      expect(second.state).not.toBe(first.state);
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const declined = await invoke({
+        requestState: second.state,
+        inputResponses: { [second.key]: { action: "decline" } },
+      });
+      expect(declined!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "decline" } },
+      });
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const replay = await invoke({
+        requestState: second.state,
+        inputResponses: { [second.key]: { action: "accept", content: { approve: true } } },
+      });
+      expect(replay!.error?.code).toBe(-32602);
+
+      const cancelStart = confirmation((await invoke())!);
+      const cancelled = await invoke({
+        requestState: cancelStart.state,
+        inputResponses: { [cancelStart.key]: { action: "cancel" } },
+      });
+      expect(cancelled!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "cancel" } },
+      });
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const acceptStart = confirmation((await invoke())!);
+      const accepted = await withCliEntry(() =>
+        invoke({
+          requestState: acceptStart.state,
+          inputResponses: {
+            [acceptStart.key]: { action: "accept", content: { approve: true } },
+          },
+        })
+      );
+      expect(accepted!.result.resultType).toBe("complete");
+      expect(accepted!.result.isError).toBe(false);
+      expect(hasAlias(dir, "db")).toBe(false);
+    });
+  });
+
+  it("requires elicitation when configured", async () => {
+    const modern = createServer(["core"], { requireElicitation: true });
+    const modernRes = await request(modern, "tools/call", {
+      _meta: modernPlainMeta,
+      name: "alias_remove",
+      arguments: { name: "db" },
+    });
+    expect(modernRes!.error).toMatchObject({
+      code: -32021,
+      data: { requiredCapabilities: { elicitation: { form: {} } } },
+    });
+
+    const legacy = createServer(["core"], { requireElicitation: true });
+    await request(legacy, "initialize", { protocolVersion: "2025-11-25" });
+    const legacyRes = await request(legacy, "tools/call", {
+      name: "alias_remove",
+      arguments: { name: "db" },
+    });
+    expect(legacyRes!.result).toMatchObject({
+      isError: true,
+      structuredContent: { elicitation: { decision: "unsupported" } },
+    });
+
+    const prevLan = process.env.PORTLESS_LAN;
+    process.env.PORTLESS_LAN = "1";
+    try {
+      const netModern = createServer(["proxy"], {
+        elicitCategories: new Set<ElicitationCategory>(["network"]),
+        requireElicitation: true,
+      });
+      const inheritedModern = await request(netModern, "tools/call", {
+        _meta: modernPlainMeta,
+        name: "proxy_start",
+        arguments: {},
+      });
+      expect(inheritedModern!.error?.code).toBe(-32021);
+
+      const netLegacy = createServer(["proxy"], {
+        elicitCategories: new Set<ElicitationCategory>(["network"]),
+        requireElicitation: true,
+      });
+      await request(netLegacy, "initialize", { protocolVersion: "2025-11-25" });
+      const inheritedLegacy = await request(netLegacy, "tools/call", {
+        name: "proxy_start",
+        arguments: {},
+      });
+      expect(inheritedLegacy!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "unsupported" } },
+      });
+
+      const forbidden = await request(netModern, "tools/call", {
+        _meta: modernElicitMeta,
+        name: "proxy_start",
+        arguments: { extraArgs: ["--", "--lan-ip-auto", "192.168.1.5"] },
+      });
+      expect(forbidden!.result.isError).toBe(true);
+      expect(forbidden!.result.content[0].text).toContain("--lan-ip-auto");
+
+      const portOverride = await request(netModern, "tools/call", {
+        _meta: modernElicitMeta,
+        name: "proxy_stop",
+        arguments: { port: 9999, extraArgs: ["--port", "1355"] },
+      });
+      expect(portOverride!.result.isError).toBe(true);
+      expect(portOverride!.result.content[0].text).toContain("--port");
+    } finally {
+      if (prevLan === undefined) delete process.env.PORTLESS_LAN;
+      else process.env.PORTLESS_LAN = prevLan;
+    }
+  });
+
+  it("answers legacy elicitation/create over stdio for decline and accept", async () => {
+    await withStateDir(async (dir) => {
+      await registerAlias(dir, "db");
+      const emitted: Record<string, unknown>[] = [];
+      const server = createServer(["core"], { emit: (message) => emitted.push(message) });
+      await request(server, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: legacyCapabilities,
+      });
+
+      const pending = server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "alias_remove", arguments: { name: "db" } },
+        })
+      );
+      await waitUntil(() => emitted.some((message) => message.method === "elicitation/create"));
+      const ask = emitted.find((message) => message.method === "elicitation/create") as {
+        id: string;
+        params: { message: string };
+      };
+      expect(ask.params.message).toContain('the alias "db"');
+      await server.handleLine(
+        JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { action: "decline" } })
+      );
+      const declined = JSON.parse((await pending)!) as McpReply;
+      expect(declined.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "decline" } },
+      });
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      const before = emitted.length;
+      const accepted = await withCliEntry(async () => {
+        const nextPending = server.handleLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "alias_remove", arguments: { name: "db" } },
+          })
+        );
+        await waitUntil(() =>
+          emitted.slice(before).some((message) => message.method === "elicitation/create")
+        );
+        const nextAsk = emitted
+          .slice(before)
+          .find((message) => message.method === "elicitation/create") as { id: string };
+        await server.handleLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: nextAsk.id,
+            result: { action: "accept", content: { approve: true } },
+          })
+        );
+        return JSON.parse((await nextPending)!) as McpReply;
+      });
+      expect(accepted.result.isError).toBe(false);
+      expect(hasAlias(dir, "db")).toBe(false);
+    });
+  });
+
+  it("links legacy task elicitation to its task", async () => {
+    await withStateDir(async () => {
+      const emitted: Record<string, unknown>[] = [];
+      const server = createServer(["all"], { emit: (message) => emitted.push(message) });
+      await request(server, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: legacyCapabilities,
+      });
+      const created = await request(server, "tools/call", {
+        name: "prune",
+        arguments: {},
+        task: { ttl: 5_000 },
+      });
+      const taskId = created!.result.task.taskId;
+      await waitUntil(() => emitted.some((message) => message.method === "elicitation/create"));
+      const ask = emitted.find((message) => message.method === "elicitation/create") as {
+        id: string;
+        params: { _meta?: Record<string, { taskId?: string }> };
+      };
+      expect(ask.params._meta?.[META_RELATED_TASK]).toEqual({ taskId });
+      await server.handleLine(
+        JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { action: "decline" } })
+      );
+      const failed = await waitForTask(server, taskId);
+      expect(failed.result.status).toBe("failed");
+    });
+  });
+
+  it("cancels pending elicitation/create immediately on notifications/cancelled", async () => {
+    await withStateDir(async (dir) => {
+      await new RouteStore(dir).register({ hostnames: ["db.localhost"], port: 5432, pid: 0 });
+      const emitted: Record<string, unknown>[] = [];
+      const server = createServer(["all"], {
+        elicitationTimeoutMs: 30_000,
+        emit: (message) => emitted.push(message),
+      });
+      await request(server, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: legacyCapabilities,
+      });
+
+      const startedAt = Date.now();
+      const pendingCall = request(server, "tools/call", {
+        name: "alias_remove",
+        arguments: { name: "db" },
+      });
+      await waitUntil(() => emitted.some((message) => message.method === "elicitation/create"));
+      const directAsk = emitted.find((message) => message.method === "elicitation/create") as {
+        id: string;
+      };
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: directAsk.id },
+        })
+      );
+      const cancelledDirect = await pendingCall;
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(cancelledDirect!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "cancel" } },
+      });
+      expect(hasAlias(dir, "db")).toBe(true);
+
+      emitted.length = 0;
+      const taskStartedAt = Date.now();
+      const created = await request(server, "tools/call", {
+        name: "prune",
+        arguments: {},
+        task: { ttl: 30_000 },
+      });
+      const taskId = created!.result.task.taskId;
+      await waitUntil(() => emitted.some((message) => message.method === "elicitation/create"));
+      const taskAsk = emitted.find((message) => message.method === "elicitation/create") as {
+        id: string;
+      };
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: taskAsk.id },
+        })
+      );
+      const taskDone = await waitForTask(server, taskId);
+      expect(Date.now() - taskStartedAt).toBeLessThan(2_000);
+      expect(taskDone.result.status).toBe("failed");
+      const taskResult = await request(server, "tasks/result", { taskId });
+      expect(taskResult!.result).toMatchObject({
+        isError: true,
+        structuredContent: { elicitation: { decision: "cancel" } },
+      });
+    });
+  });
+
+  it("does not elicit non-gated calls or empty categories", async () => {
+    await withStateDir(async (dir) => {
+      await withCliEntry(async () => {
+        const server = createServer(["core"]);
+        const added = await request(server, "tools/call", {
+          _meta: modernElicitMeta,
+          name: "alias_add",
+          arguments: { name: "db", port: 5432 },
+        });
+        expect(added!.result.inputRequests).toBeUndefined();
+        expect(added!.result.isError).toBe(false);
+        expect(hasAlias(dir, "db")).toBe(true);
+
+        const listed = await request(server, "tools/call", {
+          _meta: modernElicitMeta,
+          name: "list",
+          arguments: {},
+        });
+        expect(listed!.result.inputRequests).toBeUndefined();
+
+        const bypass = createServer(["core"], { elicitCategories: new Set<ElicitationCategory>() });
+        const removed = await request(bypass, "tools/call", {
+          _meta: modernElicitMeta,
+          name: "alias_remove",
+          arguments: { name: "db" },
+        });
+        expect(removed!.result.inputRequests).toBeUndefined();
+        expect(removed!.result.isError).toBe(false);
+      });
+      expect(hasAlias(dir, "db")).toBe(false);
+    });
+  });
+});
+
+describe("events over MCP", () => {
+  const modern = {
+    _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {},
+    },
+  };
+
+  it("lists route and readiness events with poll and push delivery", async () => {
+    const listed = await call(["core"], "events/list", modern);
+    expect(listed.result.resultType).toBe("complete");
+    const events = listed.result.events as Array<{ name: string; delivery: string[] }>;
+    expect(events.map((event) => event.name)).toEqual(["route_changed", "app_readiness_changed"]);
+    for (const event of events) expect(event.delivery).toEqual(["poll", "push"]);
+  });
+
+  it("polls real route additions and removals and truncates unknown cursors", async () => {
+    await withStateDir(async (dir) => {
+      const server = createServer(["core"]);
+      const first = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+      });
+      expect(first!.result).toMatchObject({
+        resultType: "complete",
+        events: [],
+        truncated: false,
+      });
+      const start = first!.result.cursor!;
+
+      await new RouteStore(dir).register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 3000,
+      });
+      const added = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+        cursor: start,
+      });
+      expect(added!.result.events).toContainEqual(
+        expect.objectContaining({
+          name: "route_changed",
+          data: expect.objectContaining({ change: "added", hostname: "app.localhost" }),
+        })
+      );
+      const addedCursor = added!.result.cursor!;
+
+      new RouteStore(dir).remove(["app.localhost"], process.pid);
+      const removed = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+        cursor: addedCursor,
+      });
+      expect(removed!.result.events).toContainEqual(
+        expect.objectContaining({
+          name: "route_changed",
+          data: expect.objectContaining({ change: "removed", hostname: "app.localhost" }),
+        })
+      );
+
+      const unknown = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+        cursor: "evt_999",
+      });
+      expect(unknown!.result).toMatchObject({ resultType: "complete", truncated: true });
+    });
+  });
+
+  it("streams route events and stops on cancellation", async () => {
+    await withStateDir(async (dir) => {
+      const emitted: Record<string, unknown>[] = [];
+      const server = createServer(["core"], { emit: (message) => emitted.push(message) });
+      const reply = await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "events/stream",
+          params: { ...modern, name: "route_changed", cursor: null },
+        })
+      );
+      expect(reply).toBeNull();
+      const active = emitted.find((message) => message.method === "notifications/events/active") as
+        | { params: { cursor: string } }
+        | undefined;
+      expect(active).toMatchObject({
+        params: {
+          cursor: expect.any(String),
+          _meta: { "io.modelcontextprotocol/subscriptionId": 9 },
+        },
+      });
+      const initialCursor = active!.params.cursor;
+
+      await new RouteStore(dir).register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 3000,
+      });
+      await waitUntil(() =>
+        emitted.some((message) => message.method === "notifications/events/event")
+      );
+      expect(
+        emitted.find((message) => message.method === "notifications/events/event")
+      ).toMatchObject({
+        params: {
+          name: "route_changed",
+          data: { change: "added", hostname: "app.localhost" },
+          _meta: { "io.modelcontextprotocol/subscriptionId": 9 },
+        },
+      });
+
+      const before = emitted.length;
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 9 },
+        })
+      );
+      new RouteStore(dir).remove(["app.localhost"], process.pid);
+      const after = await request(server, "events/poll", {
+        ...modern,
+        name: "route_changed",
+        cursor: initialCursor,
+      });
+      expect(after!.result.events).toContainEqual(
+        expect.objectContaining({
+          name: "route_changed",
+          data: expect.objectContaining({ change: "removed", hostname: "app.localhost" }),
+        })
+      );
+      expect(emitted.length).toBe(before);
+    });
+  });
+
+  it("rejects unsupported, unknown, and legacy event requests", async () => {
+    const server = createServer(["core"]);
+    for (const method of ["events/subscribe", "events/unsubscribe"]) {
+      const res = await request(server, method, modern);
+      expect(res!.error?.code).toBe(-32026);
+    }
+    const unknown = await request(server, "events/poll", {
+      ...modern,
+      name: "unknown",
+    });
+    expect(unknown!.error?.code).toBe(-32023);
+
+    const legacy = createServer(["core"]);
+    const initialized = await request(legacy, "initialize", { protocolVersion: "2025-11-25" });
+    const extensions = (
+      initialized!.result.capabilities as { extensions?: Record<string, unknown> }
+    ).extensions;
+    expect(extensions?.["io.modelcontextprotocol/events"]).toBeUndefined();
+    const legacyList = await request(legacy, "events/list", {});
+    expect(legacyList!.error?.code).toBe(-32601);
+  });
+});
+
+describe("skills over MCP", () => {
+  const SKILL_NAMES = ["oauth", "portless"] as const;
+  const skillsExtension = { "io.modelcontextprotocol/skills": { directoryRead: true } };
+  const modern = {
+    _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {},
+    },
+  };
+  const skillUri = (name: string) => `skill://${name}/SKILL.md`;
+  function checkout(name: string) {
+    const text = fs.readFileSync(path.join(SKILLS_DIR, name, "SKILL.md"), "utf8");
+    const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+    const frontmatter = parseYaml(match![1]) as {
+      name: string;
+      description: string;
+    };
+    return { text, frontmatter, uri: skillUri(name) };
+  }
+  it("advertises skills on modern discovery and 2025-11-25 initialize only", async () => {
+    const legacyCapabilities = {
+      tools: {},
+      resources: {},
+      tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } } },
+      extensions: skillsExtension,
+    };
+    const modernCapabilities = {
+      tools: {},
+      resources: {},
+      extensions: {
+        ...skillsExtension,
+        "io.modelcontextprotocol/tasks": {},
+        "io.modelcontextprotocol/events": { listChanged: false },
+      },
+    };
+    expect((await call(["core"], "server/discover", modern)).result.capabilities).toEqual(
+      modernCapabilities
+    );
+    expect(
+      (await call(["core"], "initialize", { protocolVersion: "2025-11-25" })).result.capabilities
+    ).toEqual(legacyCapabilities);
+    expect(
+      (await call(["core"], "initialize", { protocolVersion: "2025-06-18" })).result.capabilities
+    ).toEqual({ tools: {}, resources: {} });
+    expect((await call(["core"], "skills/list")).result).toMatchObject({
+      resultType: "complete",
+      cacheScope: "public",
+      ttlMs: expect.any(Number),
+    });
+  });
+  it("round-trips manifests and exact checkout bytes", async () => {
+    const listed = await call(["core"], "skills/list", modern);
+    expect(listed.result.skills.map((skill) => skill.uri).sort()).toEqual(
+      SKILL_NAMES.map(skillUri).sort()
+    );
+    for (const name of SKILL_NAMES) {
+      const { text, frontmatter, uri } = checkout(name);
+      const digest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
+      const resources = [{ uri, digest, size: Buffer.byteLength(text) }];
+      const entry = { uri, frontmatter, resources };
+      expect(listed.result.skills.find((skill) => skill.uri === uri)).toEqual(entry);
+      expect((await call(["core"], "skills/get", { ...modern, uri })).result.skill).toEqual(entry);
+      expect((await call(["core"], "resources/read", { ...modern, uri })).result.contents).toEqual([
+        { uri, mimeType: "text/markdown", text },
+      ]);
+    }
+    const resources = await call(["diagnostics"], "resources/list");
+    const resourceUris = resources.result.resources.map(({ uri }) => uri).sort();
+    expect(resourceUris).toEqual(SKILL_NAMES.map(skillUri));
+    const legacyRead = await call(["core"], "resources/read", { uri: skillUri("oauth") });
+    expect(legacyRead.result).not.toHaveProperty("resultType");
+  });
+  it("reads skill directories and returns no resource templates", async () => {
+    expect(
+      (await call(["core"], "resources/directory/read", { ...modern, uri: "skill://oauth" })).result
+    ).toMatchObject({
+      resultType: "complete",
+      resources: [{ uri: skillUri("oauth"), name: "SKILL.md", mimeType: "text/markdown" }],
+    });
+    expect((await call(["core"], "resources/templates/list", modern)).result).toMatchObject({
+      resultType: "complete",
+      resourceTemplates: [],
+    });
+  });
+  it.each([
+    ["skills/get", { uri: "skill://missing/SKILL.md" }],
+    ["skills/get", { uri: "skill://oauth/../portless/SKILL.md" }],
+    ["resources/read", { uri: "skill://missing/SKILL.md" }],
+    ["resources/directory/read", { uri: skillUri("oauth") }],
+    ["resources/directory/read", { uri: "skill://missing" }],
+    ["skills/list", { cursor: "abc" }],
+    ["skills/list", { cursor: 3 }],
+  ])("rejects invalid %s input %j", async (method, params) => {
+    expect((await call(["core"], method, { ...modern, ...params })).error?.code).toBe(-32602);
   });
 });
 
@@ -845,4 +1890,80 @@ describe("portless mcp end to end", () => {
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
   }, 40_000);
+
+  it("answers inline methods while a slow wait_ready runs", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-mcp-concurrent-"));
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      PORTLESS_STATE_DIR: stateDir,
+      PORTLESS: "0",
+      NO_COLOR: "1",
+    };
+    delete env.PNPM_SCRIPT_SRC_DIR;
+    if (env.npm_command === "exec") delete env.npm_command;
+    const child = spawn(process.execPath, [CLI_PATH, "mcp"], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const iterator = lines[Symbol.asyncIterator]();
+    const send = (message: Record<string, unknown>) => {
+      child.stdin.write(JSON.stringify(message) + "\n");
+    };
+    const next = async () => {
+      const line = await iterator.next();
+      expect(line.done, stderr).toBeFalsy();
+      return JSON.parse(line.value!);
+    };
+    try {
+      send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25" },
+      });
+      expect((await next()).id).toBe(1);
+
+      send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "wait_ready",
+          arguments: { name: "missing", noWorktree: true, timeoutMs: 1_500 },
+        },
+      });
+      send({ jsonrpc: "2.0", id: 3, method: "ping" });
+      send({ jsonrpc: "2.0", id: 4, method: "tools/list" });
+      send({ jsonrpc: "2.0", id: 5, method: "tasks/get", params: { taskId: "missing" } });
+
+      const inline = [await next(), await next(), await next()];
+      expect(inline.map((response) => response.id).sort()).toEqual([3, 4, 5]);
+      expect(inline.find((response) => response.id === 5).error.code).toBe(-32602);
+
+      const slow = await next();
+      expect(slow.id).toBe(2);
+      expect(slow.result.structuredContent).toMatchObject({
+        ready: false,
+        state: "waiting_for_route",
+        timedOut: true,
+      });
+
+      send({ jsonrpc: "2.0", id: 6, method: "shutdown" });
+      expect((await next()).id).toBe(6);
+      expect(await closed, stderr).toBe(0);
+    } finally {
+      clearTimeout(timer);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      lines.close();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

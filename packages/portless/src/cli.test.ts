@@ -3565,6 +3565,42 @@ describe("CLI", { timeout: 15_000 }, () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
+
+    it("skips probing the proxy port when the state directory records no proxy", async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-alias-no-proxy-"));
+      let requests = 0;
+      const server = http.createServer((_req, res) => {
+        requests += 1;
+        res.end("foreign");
+      });
+      try {
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const address = server.address() as net.AddressInfo;
+        const env: Record<string, string | undefined> = {
+          ...process.env,
+          NO_COLOR: "1",
+          PORTLESS_STATE_DIR: tmpDir,
+          PORTLESS_HTTPS: "0",
+          PORTLESS_PORT: String(address.port),
+        };
+        delete env.PNPM_SCRIPT_SRC_DIR;
+        if (env.npm_command === "exec") delete env.npm_command;
+        const status = await new Promise<number | null>((resolve, reject) => {
+          const child = spawn(process.execPath, [CLI_PATH, "alias", "mydb", "5432"], {
+            env,
+            stdio: "ignore",
+          });
+          child.on("error", reject);
+          child.on("close", (code) => resolve(code));
+        });
+        expect(status).toBe(0);
+        expect(requests).toBe(0);
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("hosts subcommand", () => {
@@ -7207,7 +7243,7 @@ describe("CLI", { timeout: 15_000 }, () => {
 
     afterEach(() => {
       run(["proxy", "stop"], { env: env() });
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5 });
     });
 
     it("leads with the PORTLESS_TLD the proxy serves for get and env", () => {
@@ -7239,39 +7275,36 @@ describe("CLI", { timeout: 15_000 }, () => {
     });
 
     it("exports PORTLESS_URL and peer URLs under the served PORTLESS_TLD in workspace multi-app mode", async () => {
-      const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-ws-tld-"));
-      try {
+      const wsDir = path.join(tmpDir, "workspace");
+      fs.mkdirSync(wsDir);
+      fs.writeFileSync(
+        path.join(wsDir, "package.json"),
+        JSON.stringify({ name: "ws-root", private: true, workspaces: ["packages/*"] })
+      );
+      const dumpEnvScript =
+        'node -e "console.log(JSON.stringify({url:process.env.PORTLESS_URL,web:process.env.PORTLESS_URL_WEB_WS_ROOT,api:process.env.PORTLESS_URL_API_WS_ROOT}))"';
+      for (const pkg of ["web", "api"]) {
+        const pkgDir = path.join(wsDir, "packages", pkg);
+        fs.mkdirSync(pkgDir, { recursive: true });
         fs.writeFileSync(
-          path.join(wsDir, "package.json"),
-          JSON.stringify({ name: "ws-root", private: true, workspaces: ["packages/*"] })
+          path.join(pkgDir, "package.json"),
+          JSON.stringify({ name: pkg, scripts: { dev: dumpEnvScript } })
         );
-        const dumpEnvScript =
-          'node -e "console.log(JSON.stringify({url:process.env.PORTLESS_URL,web:process.env.PORTLESS_URL_WEB_WS_ROOT,api:process.env.PORTLESS_URL_API_WS_ROOT}))"';
-        for (const pkg of ["web", "api"]) {
-          const pkgDir = path.join(wsDir, "packages", pkg);
-          fs.mkdirSync(pkgDir, { recursive: true });
-          fs.writeFileSync(
-            path.join(pkgDir, "package.json"),
-            JSON.stringify({ name: pkg, scripts: { dev: dumpEnvScript } })
-          );
-        }
-
-        const start = run(["proxy", "start", "--tld", "com", "--tld", "local"], { env: env() });
-        expect(start.status, start.stdout + start.stderr).toBe(0);
-        await waitForHttpHeader(testPort, "X-Portless", "1");
-
-        const result = run(["--no-worktree"], {
-          cwd: wsDir,
-          env: { ...env(), PORTLESS_TLD: "local" },
-        });
-        expect(result.status, result.stdout + result.stderr).toBe(0);
-        expect(result.stdout).toContain(`"url":"http://web.ws-root.local:${testPort}"`);
-        expect(result.stdout).toContain(`"api":"http://api.ws-root.local:${testPort}"`);
-        expect(result.stdout).toContain(`"url":"http://api.ws-root.local:${testPort}"`);
-        expect(result.stdout).toContain(`"web":"http://web.ws-root.local:${testPort}"`);
-      } finally {
-        fs.rmSync(wsDir, { recursive: true, force: true });
       }
+
+      const start = run(["proxy", "start", "--tld", "com", "--tld", "local"], { env: env() });
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+      await waitForHttpHeader(testPort, "X-Portless", "1");
+
+      const result = run(["--no-worktree"], {
+        cwd: wsDir,
+        env: { ...env(), PORTLESS_TLD: "local" },
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain(`"url":"http://web.ws-root.local:${testPort}"`);
+      expect(result.stdout).toContain(`"api":"http://api.ws-root.local:${testPort}"`);
+      expect(result.stdout).toContain(`"url":"http://api.ws-root.local:${testPort}"`);
+      expect(result.stdout).toContain(`"web":"http://web.ws-root.local:${testPort}"`);
     });
   });
 

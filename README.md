@@ -67,11 +67,13 @@ Install the [Portless skill](https://skills.sh/vercel-labs/portless) to teach yo
 npx skills add vercel-labs/portless
 ```
 
-Add the [MCP server](https://portless.sh/commands#mcp-server) to let a client list routes and look up URLs. Use the CLI to start dev servers.
+Add the [MCP server](https://portless.sh/commands#mcp-server) to let a client list routes, look up URLs, and wait for an app to be ready. Clients that support MCP Tasks can receive long-running calls as tasks, and `--task-grace-ms` sets how long a call can run before the server returns a task. Destructive and network-changing tool calls ask for confirmation through form elicitation when the client supports it; `--elicit` chooses the categories. Clients on MCP `2026-07-28` can also poll or stream route and readiness change events. Use the CLI to start dev servers.
 
 ```json
 { "mcpServers": { "portless": { "command": "portless", "args": ["mcp"] } } }
 ```
+
+Clients that support [Skills over MCP](https://modelcontextprotocol.io/extensions/skills/overview) can load the bundled `portless` and `oauth` skills from the MCP server in every tool profile.
 
 ## Documentation
 
