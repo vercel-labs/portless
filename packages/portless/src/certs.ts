@@ -94,11 +94,10 @@ const CA_SHA1_PATTERN = /^[0-9a-f]{40}$/;
 const LINUX_ANCHOR_LOCK = ".portless-ca-anchor.lock";
 /** Longest wait for the kernel to grant the lock before reporting a timeout. */
 const LINUX_ANCHOR_LOCK_TIMEOUT_MS = 5_000;
-/**
- * Extra wait past the kernel's own timeout. `flock -w` gives up on its own, so
- * this only bounds the wait when the `flock` process never returns.
- */
-const LINUX_ANCHOR_LOCK_DEADLINE_GRACE_MS = 1_000;
+/** Longest a single non-blocking lock attempt may run before it is killed. */
+const LINUX_ANCHOR_LOCK_ATTEMPT_TIMEOUT_MS = 1_000;
+/** Pause between non-blocking attempts while another process holds the lock. */
+const LINUX_ANCHOR_LOCK_RETRY_MS = 25;
 
 interface ReplacedCAEntry {
   sha256: string;
@@ -1355,33 +1354,61 @@ function openLinuxAnchorLock(config: LinuxCATrustConfig): number {
   return fd;
 }
 
+const LINUX_ANCHOR_LOCK_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+/** Sleep the calling thread without handing the wait to another process. */
+function sleepSync(ms: number): void {
+  Atomics.wait(LINUX_ANCHOR_LOCK_SLEEP_BUFFER, 0, 0, ms);
+}
+
 /**
- * Take the kernel lock on `fd`, or throw. `flock -w` gives up on its own, and
- * the process timeout only bounds a child that never returns, so this thread
- * cannot wait forever.
+ * Take the kernel lock on `fd`, or throw. The lock is polled with non-blocking
+ * `flock -n` attempts against one monotonic deadline. A blocking child would
+ * outlive this process when this process is killed: it keeps the inherited
+ * descriptor and stays asleep behind whoever holds the lock, with no way left
+ * to stop it. Non-blocking attempts return as soon as the lock is taken, so a
+ * killed waiter leaves nothing behind and the deadline lives in this thread.
+ * `flock -w` is not used because BusyBox does not support it.
  */
 function lockLinuxAnchor(fd: number, config: LinuxCATrustConfig): void {
   const flockPath = resolveExecutable("flock");
   if (flockPath === null) {
     throw linuxAnchorLockError(config.certDir, "flock is required to serialize CA updates");
   }
-  const result = spawnSync(flockPath, ["-w", String(LINUX_ANCHOR_LOCK_TIMEOUT_MS / 1000), "3"], {
-    stdio: ["ignore", "ignore", "pipe", fd],
-    timeout: LINUX_ANCHOR_LOCK_TIMEOUT_MS + LINUX_ANCHOR_LOCK_DEADLINE_GRACE_MS,
-    killSignal: "SIGKILL",
-  });
-  if (result.status === 0) return;
-  // `flock` reports an expired wait with status 1 and no message, while real
-  // failures carry their own diagnostics, which are more useful than a timeout.
-  const detail = String(result.stderr ?? "").trim();
-  if (detail !== "") throw linuxAnchorLockError(config.certDir, detail);
-  if (result.status === 1 || result.error !== undefined) {
-    throw linuxAnchorLockTimeoutError(config.certDir);
+  const deadline = performance.now() + LINUX_ANCHOR_LOCK_TIMEOUT_MS;
+  for (;;) {
+    // The deadline is checked before every attempt, and no attempt may run
+    // past it, so the lock is never taken once the wait has expired.
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw linuxAnchorLockTimeoutError(config.certDir);
+    const result = spawnSync(flockPath, ["-n", "3"], {
+      stdio: ["ignore", "ignore", "pipe", fd],
+      timeout: Math.ceil(Math.min(LINUX_ANCHOR_LOCK_ATTEMPT_TIMEOUT_MS, remaining)),
+      killSignal: "SIGKILL",
+    });
+    if (result.status === 0) return;
+    // Real failures carry their own diagnostics, which are more useful than a
+    // timeout, so they are reported before the lock is retried.
+    const detail = String(result.stderr ?? "").trim();
+    if (detail !== "") throw linuxAnchorLockError(config.certDir, detail);
+    if (result.error !== undefined) {
+      // An attempt cut short by the end of the wait is an expired wait.
+      if (performance.now() >= deadline) throw linuxAnchorLockTimeoutError(config.certDir);
+      throw linuxAnchorLockError(
+        config.certDir,
+        `flock did not finish: ${trustErrorDetail(result.error)}`
+      );
+    }
+    // util-linux and BusyBox both report a lock another process holds with a
+    // silent status 1; any other status is a real failure.
+    if (result.status !== 1 || result.signal !== null) {
+      throw linuxAnchorLockError(
+        config.certDir,
+        `flock exited with status ${String(result.status)}${result.signal === null ? "" : ` (${result.signal})`}`
+      );
+    }
+    sleepSync(Math.max(0, Math.min(LINUX_ANCHOR_LOCK_RETRY_MS, deadline - performance.now())));
   }
-  throw linuxAnchorLockError(
-    config.certDir,
-    `flock exited with status ${String(result.status)}${result.signal === null ? "" : ` (${result.signal})`}`
-  );
 }
 
 /**

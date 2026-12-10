@@ -1451,6 +1451,13 @@ function withDarwin<T>(run: () => T): T {
   return withPlatform("darwin", run);
 }
 
+/**
+ * Tests that drive a Linux or macOS trust store shell out to `flock`, flush
+ * directories, and read POSIX permissions, so they only run where the host
+ * provides those tools.
+ */
+const itPosix = it.skipIf(process.platform === "win32");
+
 function sha1(cert: crypto.X509Certificate): string {
   return cert.fingerprint.replace(/:/g, "").toUpperCase();
 }
@@ -2069,7 +2076,7 @@ describe("macOS CA trust", () => {
     expect(JSON.parse(fs.readFileSync(historyPath, "utf-8"))).toHaveLength(16);
   });
 
-  it("installs the new CA if it rotates after the initial macOS trust check", () => {
+  itPosix("installs the new CA if it rotates after the initial macOS trust check", () => {
     const { caPath } = ensureCerts(tmpDir);
     const first = readCert(caPath);
     const keychain = simulateKeychain(false);
@@ -2197,7 +2204,7 @@ describe("macOS CA trust", () => {
     );
   });
 
-  it.each([false, true])("installs only the current CA as root (rotate: %s)", (rotate) => {
+  itPosix.each([false, true])("installs only the current CA as root (rotate: %s)", (rotate) => {
     const { caPath } = ensureCerts(tmpDir);
     const first = readCert(caPath);
     const second = readCert(replaceCA(tmpDir).caPath);
@@ -2821,40 +2828,43 @@ describe("untrustCA", () => {
     expect(withPlatform("win32", () => hasRemainingCATrust(tmpDir, { windows }))).toBe(true);
   });
 
-  it("journals a trusted Chrome NSS CA when ca.pem is corrupt before a rotation (#672)", () => {
-    const first = readCert(ensureCerts(tmpDir).caPath);
-    const config = {
-      certDir: path.join(tmpDir, "linux-trust"),
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [],
-    };
-    const nss = simulateNSS();
-    nss.seed(first);
-    const linux = {
-      configs: [config],
-      activeConfig: config,
-      nss: nss.nss,
-      runUpdate: () => undefined,
-    };
-    fs.writeFileSync(path.join(tmpDir, "ca.pem"), "not a certificate");
+  itPosix(
+    "journals a trusted Chrome NSS CA when ca.pem is corrupt before a rotation (#672)",
+    () => {
+      const first = readCert(ensureCerts(tmpDir).caPath);
+      const config = {
+        certDir: path.join(tmpDir, "linux-trust"),
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [],
+      };
+      const nss = simulateNSS();
+      nss.seed(first);
+      const linux = {
+        configs: [config],
+        activeConfig: config,
+        nss: nss.nss,
+        runUpdate: () => undefined,
+      };
+      fs.writeFileSync(path.join(tmpDir, "ca.pem"), "not a certificate");
 
-    withPlatform("linux", () => replaceCA(tmpDir, { linux }));
+      withPlatform("linux", () => replaceCA(tmpDir, { linux }));
 
-    const history = JSON.parse(
-      fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8")
-    ) as Array<{ sha256: string; sha1?: string }>;
-    expect(history).toContainEqual({
-      sha256: sha256Hex(first),
-      sha1: first.fingerprint.replace(/:/g, "").toLowerCase(),
-    });
-    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+      const history = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8")
+      ) as Array<{ sha256: string; sha1?: string }>;
+      expect(history).toContainEqual({
+        sha256: sha256Hex(first),
+        sha1: first.fingerprint.replace(/:/g, "").toLowerCase(),
+      });
+      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
 
-    expect(withPlatform("linux", () => untrustCA(tmpDir, { linux }))).toEqual({ removed: true });
-    expect(nss.nicknames()).toEqual([]);
-    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
-  });
+      expect(withPlatform("linux", () => untrustCA(tmpDir, { linux }))).toEqual({ removed: true });
+      expect(nss.nicknames()).toEqual([]);
+      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+    }
+  );
 
-  it("journals a trusted keychain CA when ca.pem is corrupt before a rotation (#672)", () => {
+  itPosix("journals a trusted keychain CA when ca.pem is corrupt before a rotation (#672)", () => {
     const keychain = simulateKeychain(false);
     const first = readCert(ensureCerts(tmpDir).caPath);
     keychain.seed(keychain.loginKeychain, first);
@@ -2875,7 +2885,7 @@ describe("untrustCA", () => {
     expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(false);
   });
 
-  it("fails closed after a rotation cannot identify a corrupt ca.pem (#672)", () => {
+  itPosix("fails closed after a rotation cannot identify a corrupt ca.pem (#672)", () => {
     const first = readCert(ensureCerts(tmpDir).caPath);
     const config = {
       certDir: path.join(tmpDir, "linux-trust"),
@@ -2907,7 +2917,7 @@ describe("untrustCA", () => {
     expect(fs.existsSync(overflowPath)).toBe(true);
   });
 
-  it("marks rotation uncertain when the Chrome NSS database cannot be read (#672)", () => {
+  itPosix("marks rotation uncertain when the Chrome NSS database cannot be read (#672)", () => {
     const first = readCert(ensureCerts(tmpDir).caPath);
     const config = {
       certDir: path.join(tmpDir, "linux-trust"),
@@ -3000,53 +3010,56 @@ describe("untrustCA", () => {
     expect(fsync.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("marks the history overflowed when a WSL rotation cannot attribute a Windows root (#672)", () => {
-    const first = readCert(ensureCerts(tmpDir).caPath);
-    const thumbprint = first.fingerprint.replace(/:/g, "").toLowerCase();
-    const store = new Set<string>([thumbprint]);
-    const windows = {
-      command: "certutil.exe",
-      translatePath: (commandPath: string) => commandPath,
-      run: vi.fn((_command: string, args: string[]) => {
-        if (args[0] === "-store") {
-          return [...store]
-            .map(
-              (fingerprint) =>
-                `================ Certificate ================\nSubject: CN=portless Local CA\nCert Hash(sha1): ${fingerprint}`
-            )
-            .join("\n");
-        }
-        return "";
-      }),
-    };
-    const config = {
-      certDir: path.join(tmpDir, "linux-trust"),
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [],
-    };
-    const linux = { configs: [config], activeConfig: config, runUpdate: () => undefined };
-    fs.writeFileSync(path.join(tmpDir, "ca.pem"), "not a certificate");
-    const overflowPath = path.join(tmpDir, "ca.history-overflow");
-    const previousWsl = process.env.WSL_DISTRO_NAME;
-    process.env.WSL_DISTRO_NAME = "Ubuntu";
-    try {
-      withPlatform("linux", () => replaceCA(tmpDir, { linux, windows }));
+  itPosix(
+    "marks the history overflowed when a WSL rotation cannot attribute a Windows root (#672)",
+    () => {
+      const first = readCert(ensureCerts(tmpDir).caPath);
+      const thumbprint = first.fingerprint.replace(/:/g, "").toLowerCase();
+      const store = new Set<string>([thumbprint]);
+      const windows = {
+        command: "certutil.exe",
+        translatePath: (commandPath: string) => commandPath,
+        run: vi.fn((_command: string, args: string[]) => {
+          if (args[0] === "-store") {
+            return [...store]
+              .map(
+                (fingerprint) =>
+                  `================ Certificate ================\nSubject: CN=portless Local CA\nCert Hash(sha1): ${fingerprint}`
+              )
+              .join("\n");
+          }
+          return "";
+        }),
+      };
+      const config = {
+        certDir: path.join(tmpDir, "linux-trust"),
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [],
+      };
+      const linux = { configs: [config], activeConfig: config, runUpdate: () => undefined };
+      fs.writeFileSync(path.join(tmpDir, "ca.pem"), "not a certificate");
+      const overflowPath = path.join(tmpDir, "ca.history-overflow");
+      const previousWsl = process.env.WSL_DISTRO_NAME;
+      process.env.WSL_DISTRO_NAME = "Ubuntu";
+      try {
+        withPlatform("linux", () => replaceCA(tmpDir, { linux, windows }));
 
-      // The Root store lists thumbprints only, so the replaced CA cannot be
-      // journaled and cleanup has to treat any portless root as unattributable.
-      expect(fs.existsSync(overflowPath)).toBe(true);
-      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux, windows }))).toBe(
-        true
-      );
-      expect(withPlatform("linux", () => untrustCA(tmpDir, { linux, windows })).removed).toBe(
-        false
-      );
-      expect(store.has(thumbprint)).toBe(true);
-    } finally {
-      if (previousWsl === undefined) delete process.env.WSL_DISTRO_NAME;
-      else process.env.WSL_DISTRO_NAME = previousWsl;
+        // The Root store lists thumbprints only, so the replaced CA cannot be
+        // journaled and cleanup has to treat any portless root as unattributable.
+        expect(fs.existsSync(overflowPath)).toBe(true);
+        expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux, windows }))).toBe(
+          true
+        );
+        expect(withPlatform("linux", () => untrustCA(tmpDir, { linux, windows })).removed).toBe(
+          false
+        );
+        expect(store.has(thumbprint)).toBe(true);
+      } finally {
+        if (previousWsl === undefined) delete process.env.WSL_DISTRO_NAME;
+        else process.env.WSL_DISTRO_NAME = previousWsl;
+      }
     }
-  });
+  );
 
   it("keeps tracked Windows roots when the store cannot be pruned without ca.pem", () => {
     ensureCerts(tmpDir);
@@ -3407,60 +3420,63 @@ describe("untrustCA", () => {
     }
   );
 
-  it("does not remove a Linux CA source an emptied profile cannot prove it owns (#672)", () => {
-    const { caPath } = ensureCerts(tmpDir);
-    const caPem = fs.readFileSync(caPath, "utf-8");
-    const trustDir = path.join(tmpDir, "linux-trust");
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const installedCA = path.join(trustDir, "portless-ca.crt");
-    const config = {
-      certDir: trustDir,
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    const linux = { configs: [config], activeConfig: config, nss: { database: null } };
-    fs.mkdirSync(trustDir);
-    fs.copyFileSync(caPath, installedCA);
-    fs.copyFileSync(caPath, bundlePath);
-    fs.rmSync(caPath);
-    fs.rmSync(path.join(tmpDir, "ca-key.pem"));
-    const runUpdate = vi.fn<(command: string) => void>();
+  itPosix(
+    "does not remove a Linux CA source an emptied profile cannot prove it owns (#672)",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const caPem = fs.readFileSync(caPath, "utf-8");
+      const trustDir = path.join(tmpDir, "linux-trust");
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const installedCA = path.join(trustDir, "portless-ca.crt");
+      const config = {
+        certDir: trustDir,
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      const linux = { configs: [config], activeConfig: config, nss: { database: null } };
+      fs.mkdirSync(trustDir);
+      fs.copyFileSync(caPath, installedCA);
+      fs.copyFileSync(caPath, bundlePath);
+      fs.rmSync(caPath);
+      fs.rmSync(path.join(tmpDir, "ca-key.pem"));
+      const runUpdate = vi.fn<(command: string) => void>();
 
-    // The CA is still in the anchor and the bundle, and what remains of this
-    // profile no longer identifies it, so cleanup must not report it removed.
-    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+      // The CA is still in the anchor and the bundle, and what remains of this
+      // profile no longer identifies it, so cleanup must not report it removed.
+      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
 
-    const result = withPlatform("linux", () =>
-      untrustCA(tmpDir, { linux: { ...linux, runUpdate } })
-    );
+      const result = withPlatform("linux", () =>
+        untrustCA(tmpDir, { linux: { ...linux, runUpdate } })
+      );
 
-    expect(result.removed).toBe(false);
-    expect(result.error).toContain("cannot attribute");
-    expect(fs.readFileSync(installedCA, "utf-8")).toBe(caPem);
-    expect(fs.readFileSync(bundlePath, "utf-8")).toBe(caPem);
-    expect(runUpdate).not.toHaveBeenCalled();
-    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+      expect(result.removed).toBe(false);
+      expect(result.error).toContain("cannot attribute");
+      expect(fs.readFileSync(installedCA, "utf-8")).toBe(caPem);
+      expect(fs.readFileSync(bundlePath, "utf-8")).toBe(caPem);
+      expect(runUpdate).not.toHaveBeenCalled();
+      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
 
-    // Rotating the same state must not publish a new pair while leaving the
-    // replaced anchor and bundle entry untracked. The server leaf files are the
-    // only remaining evidence that a CA existed, so the rotation has to mark
-    // the history uncertain instead of treating this as a fresh directory.
-    const overflowPath = path.join(tmpDir, "ca.history-overflow");
-    withPlatform("linux", () => replaceCA(tmpDir, { linux }));
+      // Rotating the same state must not publish a new pair while leaving the
+      // replaced anchor and bundle entry untracked. The server leaf files are the
+      // only remaining evidence that a CA existed, so the rotation has to mark
+      // the history uncertain instead of treating this as a fresh directory.
+      const overflowPath = path.join(tmpDir, "ca.history-overflow");
+      withPlatform("linux", () => replaceCA(tmpDir, { linux }));
 
-    expect(fs.existsSync(overflowPath)).toBe(true);
-    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+      expect(fs.existsSync(overflowPath)).toBe(true);
+      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
 
-    const afterRotation = withPlatform("linux", () =>
-      untrustCA(tmpDir, { linux: { ...linux, runUpdate } })
-    );
+      const afterRotation = withPlatform("linux", () =>
+        untrustCA(tmpDir, { linux: { ...linux, runUpdate } })
+      );
 
-    expect(afterRotation.removed).toBe(false);
-    expect(afterRotation.error).toContain("ca.history-overflow");
-    expect(fs.readFileSync(installedCA, "utf-8")).toBe(caPem);
-    expect(fs.readFileSync(bundlePath, "utf-8")).toBe(caPem);
-    expect(fs.existsSync(overflowPath)).toBe(true);
-  });
+      expect(afterRotation.removed).toBe(false);
+      expect(afterRotation.error).toContain("ca.history-overflow");
+      expect(fs.readFileSync(installedCA, "utf-8")).toBe(caPem);
+      expect(fs.readFileSync(bundlePath, "utf-8")).toBe(caPem);
+      expect(fs.existsSync(overflowPath)).toBe(true);
+    }
+  );
 
   it("fails closed when a Chrome NSS entry outlives an unprovable Linux CA (#672)", () => {
     const { caPath } = ensureCerts(tmpDir);
@@ -3527,41 +3543,44 @@ describe("untrustCA", () => {
     expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
   });
 
-  it("removes the Linux distro CA source and Chrome NSS entry after ca.pem is deleted (#672)", () => {
-    const { caPath } = ensureCerts(tmpDir);
-    const current = readCert(caPath);
-    const trustDir = path.join(tmpDir, "linux-trust");
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const installed = path.join(trustDir, "portless-ca.crt");
-    const config = {
-      certDir: trustDir,
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    fs.mkdirSync(trustDir);
-    fs.copyFileSync(caPath, installed);
-    fs.copyFileSync(caPath, bundlePath);
-    const nss = simulateNSS();
-    nss.seed(current);
-    const linux = { configs: [config], activeConfig: config, nss: nss.nss };
-    fs.rmSync(caPath);
-    const runUpdate = vi.fn<(command: string) => void>(() => {
-      fs.writeFileSync(bundlePath, "");
-    });
+  itPosix(
+    "removes the Linux distro CA source and Chrome NSS entry after ca.pem is deleted (#672)",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const current = readCert(caPath);
+      const trustDir = path.join(tmpDir, "linux-trust");
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const installed = path.join(trustDir, "portless-ca.crt");
+      const config = {
+        certDir: trustDir,
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      fs.mkdirSync(trustDir);
+      fs.copyFileSync(caPath, installed);
+      fs.copyFileSync(caPath, bundlePath);
+      const nss = simulateNSS();
+      nss.seed(current);
+      const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+      fs.rmSync(caPath);
+      const runUpdate = vi.fn<(command: string) => void>(() => {
+        fs.writeFileSync(bundlePath, "");
+      });
 
-    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
 
-    const result = withPlatform("linux", () =>
-      untrustCA(tmpDir, { linux: { ...linux, runUpdate } })
-    );
+      const result = withPlatform("linux", () =>
+        untrustCA(tmpDir, { linux: { ...linux, runUpdate } })
+      );
 
-    expect(result).toEqual({ removed: true });
-    expect(fs.existsSync(installed)).toBe(false);
-    expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
-    expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
-    expect(nss.nicknames()).toEqual([]);
-    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
-  });
+      expect(result).toEqual({ removed: true });
+      expect(fs.existsSync(installed)).toBe(false);
+      expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
+      expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+      expect(nss.nicknames()).toEqual([]);
+      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+    }
+  );
 
   it("keeps Linux identity when the owned Chrome NSS entry cannot be deleted (#672)", () => {
     const { caPath } = ensureCerts(tmpDir);
@@ -3699,7 +3718,7 @@ describe("untrustCA", () => {
     expect(isCATrustRefreshPending(profileA)).toBe(false);
   });
 
-  it("does not unlink a Linux anchor another profile replaces during removal (#672)", () => {
+  itPosix("does not unlink a Linux anchor another profile replaces during removal (#672)", () => {
     const { caPath } = ensureCerts(tmpDir);
     const trustDir = path.join(tmpDir, "linux-trust");
     const installed = path.join(trustDir, "portless-ca.crt");
@@ -3823,25 +3842,28 @@ describe("untrustCA", () => {
     expect(nss.nicknames()).toEqual([nssNicknameFor(current)]);
   });
 
-  it("removes the orphaned Linux CA source proven by the issued server certificate (#672)", () => {
-    const { caPath } = ensureCerts(tmpDir);
-    const trustDir = path.join(tmpDir, "linux-trust");
-    const installedCA = path.join(trustDir, "portless-ca.crt");
-    const config = { certDir: trustDir, updateCommand: "refresh-linux-trust", bundlePaths: [] };
-    fs.mkdirSync(trustDir);
-    fs.copyFileSync(caPath, installedCA);
-    fs.rmSync(caPath);
-    fs.rmSync(path.join(tmpDir, "ca-key.pem"));
-    fs.writeFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "1\n");
-    const runUpdate = vi.fn<(command: string) => void>();
+  itPosix(
+    "removes the orphaned Linux CA source proven by the issued server certificate (#672)",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const trustDir = path.join(tmpDir, "linux-trust");
+      const installedCA = path.join(trustDir, "portless-ca.crt");
+      const config = { certDir: trustDir, updateCommand: "refresh-linux-trust", bundlePaths: [] };
+      fs.mkdirSync(trustDir);
+      fs.copyFileSync(caPath, installedCA);
+      fs.rmSync(caPath);
+      fs.rmSync(path.join(tmpDir, "ca-key.pem"));
+      fs.writeFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "1\n");
+      const runUpdate = vi.fn<(command: string) => void>();
 
-    const result = untrustCALinux(tmpDir, { configs: [config], activeConfig: config, runUpdate });
+      const result = untrustCALinux(tmpDir, { configs: [config], activeConfig: config, runUpdate });
 
-    expect(result).toEqual({ removed: true });
-    expect(fs.existsSync(installedCA)).toBe(false);
-    expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
-    expect(isCATrustRefreshPending(tmpDir)).toBe(false);
-  });
+      expect(result).toEqual({ removed: true });
+      expect(fs.existsSync(installedCA)).toBe(false);
+      expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+      expect(isCATrustRefreshPending(tmpDir)).toBe(false);
+    }
+  );
 
   it.skipIf(process.platform === "win32")(
     "fails closed when damaged identity files hide a leftover Linux CA (#672)",
@@ -3927,7 +3949,7 @@ describe("untrustCA", () => {
     expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
   });
 
-  it("removes Linux trust for an empty ca.pem identified by ca-key.pem (#672)", () => {
+  itPosix("removes Linux trust for an empty ca.pem identified by ca-key.pem (#672)", () => {
     const { caPath } = ensureCerts(tmpDir);
     const trustDir = path.join(tmpDir, "linux-trust");
     const bundlePath = path.join(tmpDir, "ca-certificates.crt");
@@ -4030,77 +4052,83 @@ describe("untrustCA", () => {
     expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
   });
 
-  it("removes the Linux distro CA source after ca.pem is deleted without a refresh marker (#672)", () => {
-    const { caPath } = ensureCerts(tmpDir);
-    const trustDir = path.join(tmpDir, "linux-trust");
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const installedCA = path.join(trustDir, "portless-ca.crt");
-    const config = {
-      certDir: trustDir,
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    fs.mkdirSync(trustDir);
-    fs.copyFileSync(caPath, installedCA);
-    fs.copyFileSync(caPath, bundlePath);
-    fs.rmSync(caPath);
-    expect(isCATrustRefreshPending(tmpDir)).toBe(false);
-    const runUpdate = vi.fn<(command: string) => void>(() => {
-      fs.writeFileSync(bundlePath, "");
-    });
+  itPosix(
+    "removes the Linux distro CA source after ca.pem is deleted without a refresh marker (#672)",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const trustDir = path.join(tmpDir, "linux-trust");
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const installedCA = path.join(trustDir, "portless-ca.crt");
+      const config = {
+        certDir: trustDir,
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      fs.mkdirSync(trustDir);
+      fs.copyFileSync(caPath, installedCA);
+      fs.copyFileSync(caPath, bundlePath);
+      fs.rmSync(caPath);
+      expect(isCATrustRefreshPending(tmpDir)).toBe(false);
+      const runUpdate = vi.fn<(command: string) => void>(() => {
+        fs.writeFileSync(bundlePath, "");
+      });
 
-    const result = withPlatform("linux", () =>
-      untrustCA(tmpDir, { linux: { configs: [config], activeConfig: config, runUpdate } })
-    );
+      const result = withPlatform("linux", () =>
+        untrustCA(tmpDir, { linux: { configs: [config], activeConfig: config, runUpdate } })
+      );
 
-    expect(result).toEqual({ removed: true });
-    expect(fs.existsSync(installedCA)).toBe(false);
-    expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
-    expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
-    expect(isCATrustRefreshPending(tmpDir)).toBe(false);
-  });
+      expect(result).toEqual({ removed: true });
+      expect(fs.existsSync(installedCA)).toBe(false);
+      expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
+      expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+      expect(isCATrustRefreshPending(tmpDir)).toBe(false);
+    }
+  );
 
-  it("keeps the Linux CA unremoved when the bundle still trusts it without ca.pem (#672)", () => {
-    const { caPath } = ensureCerts(tmpDir);
-    const trustDir = path.join(tmpDir, "linux-trust");
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const installedCA = path.join(trustDir, "portless-ca.crt");
-    const config = {
-      certDir: trustDir,
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    fs.mkdirSync(trustDir);
-    fs.copyFileSync(caPath, installedCA);
-    fs.copyFileSync(caPath, bundlePath);
-    fs.rmSync(caPath);
+  itPosix(
+    "keeps the Linux CA unremoved when the bundle still trusts it without ca.pem (#672)",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const trustDir = path.join(tmpDir, "linux-trust");
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const installedCA = path.join(trustDir, "portless-ca.crt");
+      const config = {
+        certDir: trustDir,
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      fs.mkdirSync(trustDir);
+      fs.copyFileSync(caPath, installedCA);
+      fs.copyFileSync(caPath, bundlePath);
+      fs.rmSync(caPath);
 
-    const noopUpdate = vi.fn<(command: string) => void>();
-    const first = withPlatform("linux", () =>
-      untrustCA(tmpDir, {
-        linux: { configs: [config], activeConfig: config, runUpdate: noopUpdate },
-      })
-    );
+      const noopUpdate = vi.fn<(command: string) => void>();
+      const first = withPlatform("linux", () =>
+        untrustCA(tmpDir, {
+          linux: { configs: [config], activeConfig: config, runUpdate: noopUpdate },
+        })
+      );
 
-    expect(first.removed).toBe(false);
-    expect(first.error).toContain("CA still trusted");
-    expect(fs.existsSync(installedCA)).toBe(false);
-    expect(noopUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
-    expect(isCATrustRefreshPending(tmpDir)).toBe(true);
+      expect(first.removed).toBe(false);
+      expect(first.error).toContain("CA still trusted");
+      expect(fs.existsSync(installedCA)).toBe(false);
+      expect(noopUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+      expect(isCATrustRefreshPending(tmpDir)).toBe(true);
 
-    const realUpdate = vi.fn<(command: string) => void>(() => {
-      fs.writeFileSync(bundlePath, "");
-    });
-    const second = withPlatform("linux", () =>
-      untrustCA(tmpDir, {
-        linux: { configs: [config], activeConfig: config, runUpdate: realUpdate },
-      })
-    );
+      const realUpdate = vi.fn<(command: string) => void>(() => {
+        fs.writeFileSync(bundlePath, "");
+      });
+      const second = withPlatform("linux", () =>
+        untrustCA(tmpDir, {
+          linux: { configs: [config], activeConfig: config, runUpdate: realUpdate },
+        })
+      );
 
-    expect(second).toEqual({ removed: true });
-    expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
-    expect(isCATrustRefreshPending(tmpDir)).toBe(false);
-  });
+      expect(second).toEqual({ removed: true });
+      expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
+      expect(isCATrustRefreshPending(tmpDir)).toBe(false);
+    }
+  );
 
   it("reports Linux distro trust left by a deleted ca.pem (#672)", () => {
     const { caPath } = ensureCerts(tmpDir);
@@ -4258,41 +4286,44 @@ describe("untrustCA", () => {
     }
   );
 
-  it("dispatches and completes Linux trust removal for a deleted ca.pem with ca-key.pem (#672)", () => {
-    const { caPath } = ensureCerts(tmpDir);
-    const trustDir = path.join(tmpDir, "linux-trust");
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const installedCA = path.join(trustDir, "portless-ca.crt");
-    const config = {
-      certDir: trustDir,
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    const linux = { configs: [config], activeConfig: config };
-    fs.mkdirSync(trustDir);
-    fs.copyFileSync(caPath, installedCA);
-    fs.copyFileSync(caPath, bundlePath);
-    fs.rmSync(caPath);
-    const runUpdate = vi.fn<(command: string) => void>(() => {
-      fs.writeFileSync(bundlePath, "");
-    });
-    const untrust = vi.fn((stateDir: string) =>
-      untrustCA(stateDir, { linux: { ...linux, runUpdate } })
-    );
-    const trustMayRemain = (stateDir: string) =>
-      withPlatform("linux", () => hasRemainingCATrust(stateDir, { linux }));
+  itPosix(
+    "dispatches and completes Linux trust removal for a deleted ca.pem with ca-key.pem (#672)",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const trustDir = path.join(tmpDir, "linux-trust");
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const installedCA = path.join(trustDir, "portless-ca.crt");
+      const config = {
+        certDir: trustDir,
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      const linux = { configs: [config], activeConfig: config };
+      fs.mkdirSync(trustDir);
+      fs.copyFileSync(caPath, installedCA);
+      fs.copyFileSync(caPath, bundlePath);
+      fs.rmSync(caPath);
+      const runUpdate = vi.fn<(command: string) => void>(() => {
+        fs.writeFileSync(bundlePath, "");
+      });
+      const untrust = vi.fn((stateDir: string) =>
+        untrustCA(stateDir, { linux: { ...linux, runUpdate } })
+      );
+      const trustMayRemain = (stateDir: string) =>
+        withPlatform("linux", () => hasRemainingCATrust(stateDir, { linux }));
 
-    const results = withPlatform("linux", () =>
-      attemptCATrustRemovalForCleanup([tmpDir], untrust, trustMayRemain)
-    );
+      const results = withPlatform("linux", () =>
+        attemptCATrustRemovalForCleanup([tmpDir], untrust, trustMayRemain)
+      );
 
-    expect(untrust).toHaveBeenCalledWith(tmpDir);
-    expect(results.get(tmpDir)).toEqual({ removed: true });
-    expect(fs.existsSync(installedCA)).toBe(false);
-    expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
-    expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
-    expect(isCATrustRefreshPending(tmpDir)).toBe(false);
-  });
+      expect(untrust).toHaveBeenCalledWith(tmpDir);
+      expect(results.get(tmpDir)).toEqual({ removed: true });
+      expect(fs.existsSync(installedCA)).toBe(false);
+      expect(fs.readFileSync(bundlePath, "utf-8")).toBe("");
+      expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+      expect(isCATrustRefreshPending(tmpDir)).toBe(false);
+    }
+  );
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     "does not report the Linux CA removed when the bundle cannot be read without ca.pem (#672)",
@@ -4321,7 +4352,7 @@ describe("untrustCA", () => {
     }
   );
 
-  it("retries a failed Linux trust refresh after the source certificate is gone", () => {
+  itPosix("retries a failed Linux trust refresh after the source certificate is gone", () => {
     const { caPath } = ensureCerts(tmpDir);
     const trustDir = path.join(tmpDir, "linux-trust");
     const installedCA = path.join(trustDir, "portless-ca.crt");
@@ -4358,24 +4389,29 @@ describe("untrustCA", () => {
     expect(runUpdate).toHaveBeenNthCalledWith(2, "refresh-linux-trust");
   });
 
-  it("removes the previous Linux trust source after rotating the CA without trusting it", () => {
-    const { caPath } = ensureCerts(tmpDir);
-    const trustDir = fs.mkdtempSync(path.join(tmpDir, "linux-trust-"));
-    const installedCA = path.join(trustDir, "portless-ca.crt");
-    const config = { certDir: trustDir, updateCommand: "refresh-linux-trust", bundlePaths: [] };
-    fs.copyFileSync(caPath, installedCA);
-    const rotated = replaceCA(tmpDir, { tlds: ["test"] });
-    expect(readCert(installedCA).fingerprint256).not.toBe(readCert(rotated.caPath).fingerprint256);
-    const runUpdate = vi.fn(() => {
+  itPosix(
+    "removes the previous Linux trust source after rotating the CA without trusting it",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const trustDir = fs.mkdtempSync(path.join(tmpDir, "linux-trust-"));
+      const installedCA = path.join(trustDir, "portless-ca.crt");
+      const config = { certDir: trustDir, updateCommand: "refresh-linux-trust", bundlePaths: [] };
+      fs.copyFileSync(caPath, installedCA);
+      const rotated = replaceCA(tmpDir, { tlds: ["test"] });
+      expect(readCert(installedCA).fingerprint256).not.toBe(
+        readCert(rotated.caPath).fingerprint256
+      );
+      const runUpdate = vi.fn(() => {
+        expect(fs.existsSync(installedCA)).toBe(false);
+      });
+
+      const result = untrustCALinux(tmpDir, { configs: [config], activeConfig: config, runUpdate });
+
+      expect(result).toEqual({ removed: true });
       expect(fs.existsSync(installedCA)).toBe(false);
-    });
-
-    const result = untrustCALinux(tmpDir, { configs: [config], activeConfig: config, runUpdate });
-
-    expect(result).toEqual({ removed: true });
-    expect(fs.existsSync(installedCA)).toBe(false);
-    expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
-  });
+      expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
+    }
+  );
 
   it("preserves an unrelated Linux trust source named portless-ca.crt", () => {
     ensureCerts(tmpDir);
@@ -4488,7 +4524,7 @@ describe("untrustCA", () => {
     }
   );
 
-  it("prunes replaced Chrome NSS entries as Linux ensureTrust rotates the CA (#672)", () => {
+  itPosix("prunes replaced Chrome NSS entries as Linux ensureTrust rotates the CA (#672)", () => {
     const bundlePath = path.join(tmpDir, "ca-certificates.crt");
     const config = {
       certDir: path.join(tmpDir, "linux-trust"),
@@ -4771,32 +4807,35 @@ describe("untrustCA", () => {
     expect(fs.existsSync(path.join(tmpDir, "ca.history-overflow"))).toBe(false);
   });
 
-  it("keeps the current CA trusted with a hint when replaced Chrome NSS entries cannot be removed (#672)", () => {
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const config = {
-      certDir: path.join(tmpDir, "linux-trust"),
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    const nss = simulateNSS({ failDelete: true });
-    const replaced = readCert(ensureCerts(tmpDir).caPath);
-    nss.seed(replaced);
-    const current = readCert(replaceCA(tmpDir).caPath);
-    const runUpdate = vi.fn<(command: string) => void>(() => {
-      fs.writeFileSync(bundlePath, fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8"));
-    });
-    const linux = { configs: [config], activeConfig: config, nss: nss.nss, runUpdate };
+  itPosix(
+    "keeps the current CA trusted with a hint when replaced Chrome NSS entries cannot be removed (#672)",
+    () => {
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const config = {
+        certDir: path.join(tmpDir, "linux-trust"),
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      const nss = simulateNSS({ failDelete: true });
+      const replaced = readCert(ensureCerts(tmpDir).caPath);
+      nss.seed(replaced);
+      const current = readCert(replaceCA(tmpDir).caPath);
+      const runUpdate = vi.fn<(command: string) => void>(() => {
+        fs.writeFileSync(bundlePath, fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8"));
+      });
+      const linux = { configs: [config], activeConfig: config, nss: nss.nss, runUpdate };
 
-    const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux }));
+      const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux }));
 
-    expect(result.state).toBe("installed");
-    expect(result.stores).toEqual({ system: "trusted", browser: "trusted" });
-    expect(result.hint).toContain(
-      "Could not remove earlier portless CAs from the Chrome/Chromium NSS database"
-    );
-    expect(nss.nicknames()).toEqual([nssNicknameFor(replaced), nssNicknameFor(current)]);
-    expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(true);
-  });
+      expect(result.state).toBe("installed");
+      expect(result.stores).toEqual({ system: "trusted", browser: "trusted" });
+      expect(result.hint).toContain(
+        "Could not remove earlier portless CAs from the Chrome/Chromium NSS database"
+      );
+      expect(nss.nicknames()).toEqual([nssNicknameFor(replaced), nssNicknameFor(current)]);
+      expect(fs.existsSync(path.join(tmpDir, "ca.history.json"))).toBe(true);
+    }
+  );
 
   it("fails closed on a symlinked ca.history-overflow without touching NSS or the marker (#672)", () => {
     const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
@@ -4911,142 +4950,148 @@ describe("untrustCA", () => {
     expect(entries).toHaveLength(41);
   });
 
-  it("prunes replaced Windows roots on WSL even when Linux NSS certutil is unavailable (#672)", () => {
-    const first = ensureCerts(tmpDir);
-    const firstCert = readCert(first.caPath);
-    const firstSha1 = firstCert.fingerprint.replace(/:/g, "").toLowerCase();
-    const firstSha256 = sha256Hex(firstCert);
-    const trustDir = path.join(tmpDir, "linux-trust");
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const nssDir = path.join(tmpDir, "nssdb");
-    fs.mkdirSync(trustDir);
-    fs.mkdirSync(nssDir);
-    fs.writeFileSync(path.join(nssDir, "cert9.db"), "");
-    const config = {
-      certDir: trustDir,
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    const windowsStore = new Set<string>([firstSha1]);
-    const windows = {
-      command: "certutil.exe",
-      translatePath: (p: string) => p,
-      run: vi.fn((_command: string, args: string[]) => {
-        if (args[0] === "-store") {
-          return [...windowsStore]
-            .map((fingerprint) => `Cert Hash(sha1): ${fingerprint}`)
-            .join("\n");
-        }
-        if (args[0] === "-addstore") {
-          windowsStore.add(readCert(args[3]).fingerprint.replace(/:/g, "").toLowerCase());
+  itPosix(
+    "prunes replaced Windows roots on WSL even when Linux NSS certutil is unavailable (#672)",
+    () => {
+      const first = ensureCerts(tmpDir);
+      const firstCert = readCert(first.caPath);
+      const firstSha1 = firstCert.fingerprint.replace(/:/g, "").toLowerCase();
+      const firstSha256 = sha256Hex(firstCert);
+      const trustDir = path.join(tmpDir, "linux-trust");
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const nssDir = path.join(tmpDir, "nssdb");
+      fs.mkdirSync(trustDir);
+      fs.mkdirSync(nssDir);
+      fs.writeFileSync(path.join(nssDir, "cert9.db"), "");
+      const config = {
+        certDir: trustDir,
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      const windowsStore = new Set<string>([firstSha1]);
+      const windows = {
+        command: "certutil.exe",
+        translatePath: (p: string) => p,
+        run: vi.fn((_command: string, args: string[]) => {
+          if (args[0] === "-store") {
+            return [...windowsStore]
+              .map((fingerprint) => `Cert Hash(sha1): ${fingerprint}`)
+              .join("\n");
+          }
+          if (args[0] === "-addstore") {
+            windowsStore.add(readCert(args[3]).fingerprint.replace(/:/g, "").toLowerCase());
+            return "";
+          }
+          if (args[0] === "-delstore") {
+            windowsStore.delete(args[3].toLowerCase());
+            return "";
+          }
           return "";
-        }
-        if (args[0] === "-delstore") {
-          windowsStore.delete(args[3].toLowerCase());
-          return "";
-        }
-        return "";
-      }),
-    };
+        }),
+      };
 
-    replaceCA(tmpDir, { tlds: ["test"] });
-    const currentCert = readCert(path.join(tmpDir, "ca.pem"));
-    const currentSha1 = currentCert.fingerprint.replace(/:/g, "").toLowerCase();
-    const linux = {
-      configs: [config],
-      activeConfig: config,
-      runUpdate: () => {
-        fs.copyFileSync(path.join(tmpDir, "ca.pem"), bundlePath);
-      },
-      nss: { database: nssDir, certutilPath: null },
-    };
+      replaceCA(tmpDir, { tlds: ["test"] });
+      const currentCert = readCert(path.join(tmpDir, "ca.pem"));
+      const currentSha1 = currentCert.fingerprint.replace(/:/g, "").toLowerCase();
+      const linux = {
+        configs: [config],
+        activeConfig: config,
+        runUpdate: () => {
+          fs.copyFileSync(path.join(tmpDir, "ca.pem"), bundlePath);
+        },
+        nss: { database: nssDir, certutilPath: null },
+      };
 
-    const previousWsl = process.env.WSL_DISTRO_NAME;
-    process.env.WSL_DISTRO_NAME = "Ubuntu";
-    try {
-      const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux, windows }));
-      expect(result.state).toBe("installed");
-      expect(result.stores.browser).toBe("unavailable");
-      expect([...windowsStore]).toEqual([currentSha1]);
-      const history = JSON.parse(
-        fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8")
-      ) as Array<{ sha256: string; sha1?: string }>;
-      expect(history).toEqual([{ sha256: firstSha256 }]);
-    } finally {
-      if (previousWsl === undefined) delete process.env.WSL_DISTRO_NAME;
-      else process.env.WSL_DISTRO_NAME = previousWsl;
+      const previousWsl = process.env.WSL_DISTRO_NAME;
+      process.env.WSL_DISTRO_NAME = "Ubuntu";
+      try {
+        const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux, windows }));
+        expect(result.state).toBe("installed");
+        expect(result.stores.browser).toBe("unavailable");
+        expect([...windowsStore]).toEqual([currentSha1]);
+        const history = JSON.parse(
+          fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8")
+        ) as Array<{ sha256: string; sha1?: string }>;
+        expect(history).toEqual([{ sha256: firstSha256 }]);
+      } finally {
+        if (previousWsl === undefined) delete process.env.WSL_DISTRO_NAME;
+        else process.env.WSL_DISTRO_NAME = previousWsl;
+      }
     }
-  });
+  );
 
-  it("keeps the replaced CA sha256 when WSL Windows pruning succeeds but a Linux bundle still trusts it (#672)", () => {
-    const first = ensureCerts(tmpDir);
-    const firstCert = readCert(first.caPath);
-    const firstPem = fs.readFileSync(first.caPath, "utf-8");
-    const firstSha1 = firstCert.fingerprint.replace(/:/g, "").toLowerCase();
-    const firstSha256 = sha256Hex(firstCert);
-    const trustDir = path.join(tmpDir, "linux-trust");
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const config = {
-      certDir: trustDir,
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    const nss = simulateNSS();
-    nss.seed(firstCert);
-    const windowsStore = new Set<string>([firstSha1]);
-    const windows = {
-      command: "certutil.exe",
-      translatePath: (p: string) => p,
-      run: vi.fn((_command: string, args: string[]) => {
-        if (args[0] === "-store") {
-          return [...windowsStore]
-            .map((fingerprint) => `Cert Hash(sha1): ${fingerprint}`)
-            .join("\n");
-        }
-        if (args[0] === "-addstore") {
-          windowsStore.add(readCert(args[3]).fingerprint.replace(/:/g, "").toLowerCase());
+  itPosix(
+    "keeps the replaced CA sha256 when WSL Windows pruning succeeds but a Linux bundle still trusts it (#672)",
+    () => {
+      const first = ensureCerts(tmpDir);
+      const firstCert = readCert(first.caPath);
+      const firstPem = fs.readFileSync(first.caPath, "utf-8");
+      const firstSha1 = firstCert.fingerprint.replace(/:/g, "").toLowerCase();
+      const firstSha256 = sha256Hex(firstCert);
+      const trustDir = path.join(tmpDir, "linux-trust");
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const config = {
+        certDir: trustDir,
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      const nss = simulateNSS();
+      nss.seed(firstCert);
+      const windowsStore = new Set<string>([firstSha1]);
+      const windows = {
+        command: "certutil.exe",
+        translatePath: (p: string) => p,
+        run: vi.fn((_command: string, args: string[]) => {
+          if (args[0] === "-store") {
+            return [...windowsStore]
+              .map((fingerprint) => `Cert Hash(sha1): ${fingerprint}`)
+              .join("\n");
+          }
+          if (args[0] === "-addstore") {
+            windowsStore.add(readCert(args[3]).fingerprint.replace(/:/g, "").toLowerCase());
+            return "";
+          }
+          if (args[0] === "-delstore") {
+            windowsStore.delete(args[3].toLowerCase());
+            return "";
+          }
           return "";
-        }
-        if (args[0] === "-delstore") {
-          windowsStore.delete(args[3].toLowerCase());
-          return "";
-        }
-        return "";
-      }),
-    };
+        }),
+      };
 
-    replaceCA(tmpDir, { tlds: ["test"] });
-    const currentCert = readCert(path.join(tmpDir, "ca.pem"));
-    const currentPem = fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8");
-    const currentSha1 = currentCert.fingerprint.replace(/:/g, "").toLowerCase();
-    const linux = {
-      configs: [config],
-      activeConfig: config,
-      // The distro refresh leaves the replaced CA in the compiled bundle.
-      runUpdate: () => {
-        fs.writeFileSync(bundlePath, `${currentPem}${firstPem}`);
-      },
-      nss: nss.nss,
-    };
+      replaceCA(tmpDir, { tlds: ["test"] });
+      const currentCert = readCert(path.join(tmpDir, "ca.pem"));
+      const currentPem = fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8");
+      const currentSha1 = currentCert.fingerprint.replace(/:/g, "").toLowerCase();
+      const linux = {
+        configs: [config],
+        activeConfig: config,
+        // The distro refresh leaves the replaced CA in the compiled bundle.
+        runUpdate: () => {
+          fs.writeFileSync(bundlePath, `${currentPem}${firstPem}`);
+        },
+        nss: nss.nss,
+      };
 
-    const previousWsl = process.env.WSL_DISTRO_NAME;
-    process.env.WSL_DISTRO_NAME = "Ubuntu";
-    try {
-      const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux, windows }));
-      expect(result.state).toBe("installed");
-      expect(result.stores).toEqual({ system: "trusted", browser: "trusted" });
-      // NSS pruning succeeded, but the Windows root was still removed.
-      expect(nss.nicknames()).toEqual([nssNicknameFor(currentCert)]);
-      expect([...windowsStore]).toEqual([currentSha1]);
-      const history = JSON.parse(
-        fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8")
-      ) as Array<{ sha256: string; sha1?: string }>;
-      expect(history).toEqual([{ sha256: firstSha256 }]);
-    } finally {
-      if (previousWsl === undefined) delete process.env.WSL_DISTRO_NAME;
-      else process.env.WSL_DISTRO_NAME = previousWsl;
+      const previousWsl = process.env.WSL_DISTRO_NAME;
+      process.env.WSL_DISTRO_NAME = "Ubuntu";
+      try {
+        const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux, windows }));
+        expect(result.state).toBe("installed");
+        expect(result.stores).toEqual({ system: "trusted", browser: "trusted" });
+        // NSS pruning succeeded, but the Windows root was still removed.
+        expect(nss.nicknames()).toEqual([nssNicknameFor(currentCert)]);
+        expect([...windowsStore]).toEqual([currentSha1]);
+        const history = JSON.parse(
+          fs.readFileSync(path.join(tmpDir, "ca.history.json"), "utf-8")
+        ) as Array<{ sha256: string; sha1?: string }>;
+        expect(history).toEqual([{ sha256: firstSha256 }]);
+      } finally {
+        if (previousWsl === undefined) delete process.env.WSL_DISTRO_NAME;
+        else process.env.WSL_DISTRO_NAME = previousWsl;
+      }
     }
-  });
+  );
 
   it("keeps the replaced CA sha256 when WSL cleanup fails to delete its NSS entry (#672)", () => {
     const bundlePath = path.join(tmpDir, "ca-certificates.crt");
@@ -5256,41 +5301,44 @@ describe("untrustCA", () => {
     expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
   });
 
-  it("preserves a foreign Chrome NSS CA during Linux ensureTrust after overflow (#672)", () => {
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const config = {
-      certDir: path.join(tmpDir, "linux-trust"),
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
-    const other = readCert(ensureCerts(otherDir).caPath);
-    ensureCerts(tmpDir);
-    for (let rotation = 0; rotation < 17; rotation += 1) replaceCA(tmpDir);
-    const current = readCert(path.join(tmpDir, "ca.pem"));
-    const currentPem = fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8");
-    const nss = simulateNSS();
-    nss.seed(other);
-    const linux = {
-      configs: [config],
-      activeConfig: config,
-      nss: nss.nss,
-      runUpdate: () => {
-        fs.writeFileSync(bundlePath, currentPem);
-      },
-    };
-    const overflowPath = path.join(tmpDir, "ca.history-overflow");
+  itPosix(
+    "preserves a foreign Chrome NSS CA during Linux ensureTrust after overflow (#672)",
+    () => {
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const config = {
+        certDir: path.join(tmpDir, "linux-trust"),
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+      const other = readCert(ensureCerts(otherDir).caPath);
+      ensureCerts(tmpDir);
+      for (let rotation = 0; rotation < 17; rotation += 1) replaceCA(tmpDir);
+      const current = readCert(path.join(tmpDir, "ca.pem"));
+      const currentPem = fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8");
+      const nss = simulateNSS();
+      nss.seed(other);
+      const linux = {
+        configs: [config],
+        activeConfig: config,
+        nss: nss.nss,
+        runUpdate: () => {
+          fs.writeFileSync(bundlePath, currentPem);
+        },
+      };
+      const overflowPath = path.join(tmpDir, "ca.history-overflow");
 
-    const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux }));
+      const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux }));
 
-    expect(result.state).toBe("installed");
-    expect(result.stores).toEqual({ system: "trusted", browser: "trusted" });
-    expect(result.hint).toContain(
-      "Could not remove earlier portless CAs from the Chrome/Chromium NSS database"
-    );
-    expect(nss.nicknames()).toEqual([nssNicknameFor(other), nssNicknameFor(current)]);
-    expect(fs.existsSync(overflowPath)).toBe(true);
-  });
+      expect(result.state).toBe("installed");
+      expect(result.stores).toEqual({ system: "trusted", browser: "trusted" });
+      expect(result.hint).toContain(
+        "Could not remove earlier portless CAs from the Chrome/Chromium NSS database"
+      );
+      expect(nss.nicknames()).toEqual([nssNicknameFor(other), nssNicknameFor(current)]);
+      expect(fs.existsSync(overflowPath)).toBe(true);
+    }
+  );
 
   it("keeps a foreign portless-ca.crt when overflow and a pending refresh leave no CA identity (#672)", () => {
     const config = {
@@ -5325,7 +5373,7 @@ describe("untrustCA", () => {
     expect(fs.existsSync(refreshPath)).toBe(true);
   });
 
-  it("does not accumulate sha256-only history rows across WSL rotations (#672)", () => {
+  itPosix("does not accumulate sha256-only history rows across WSL rotations (#672)", () => {
     const bundlePath = path.join(tmpDir, "ca-certificates.crt");
     const config = {
       certDir: path.join(tmpDir, "linux-trust"),
@@ -5429,95 +5477,101 @@ describe("untrustCA", () => {
     }
   });
 
-  it("keeps the current history row and prunes dead sha256-only rows without NSS on WSL (#672)", () => {
-    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
-    const config = {
-      certDir: path.join(tmpDir, "linux-trust"),
-      updateCommand: "refresh-linux-trust",
-      bundlePaths: [bundlePath],
-    };
-    fs.mkdirSync(config.certDir, { recursive: true });
-    fs.writeFileSync(bundlePath, "");
-    ensureCerts(tmpDir);
-    const current = readCert(path.join(tmpDir, "ca.pem"));
-    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
-    const gone = readCert(ensureCerts(otherDir).caPath);
-    const historyPath = path.join(tmpDir, "ca.history.json");
-    const currentRow = {
-      sha256: sha256Hex(current),
-      sha1: current.fingerprint.replace(/:/g, "").toLowerCase(),
-    };
-    fs.writeFileSync(historyPath, JSON.stringify([currentRow, { sha256: sha256Hex(gone) }]), {
-      mode: 0o600,
-    });
-    const windowsStore = new Set<string>();
-    const windows = {
-      command: "certutil.exe",
-      translatePath: (p: string) => p,
-      run: vi.fn((_command: string, args: string[]) => {
-        if (args[0] === "-store") {
-          return [...windowsStore]
-            .map((fingerprint) => `Cert Hash(sha1): ${fingerprint}`)
-            .join("\n");
-        }
-        if (args[0] === "-addstore") {
-          windowsStore.add(readCert(args[3]).fingerprint.replace(/:/g, "").toLowerCase());
-          return "";
-        }
-        if (args[0] === "-delstore") {
-          windowsStore.delete(args[3].toLowerCase());
-          return "";
-        }
-        return "";
-      }),
-    };
-    const previousWsl = process.env.WSL_DISTRO_NAME;
-    process.env.WSL_DISTRO_NAME = "Ubuntu";
-    try {
-      const linux = {
-        configs: [config],
-        activeConfig: config,
-        // Fresh WSL setup: Chrome never created an NSS database.
-        nss: { database: path.join(tmpDir, "missing-nssdb"), certutilPath: "certutil" },
-        runUpdate: () =>
-          fs.writeFileSync(bundlePath, fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8")),
+  itPosix(
+    "keeps the current history row and prunes dead sha256-only rows without NSS on WSL (#672)",
+    () => {
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const config = {
+        certDir: path.join(tmpDir, "linux-trust"),
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
       };
+      fs.mkdirSync(config.certDir, { recursive: true });
+      fs.writeFileSync(bundlePath, "");
+      ensureCerts(tmpDir);
+      const current = readCert(path.join(tmpDir, "ca.pem"));
+      const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+      const gone = readCert(ensureCerts(otherDir).caPath);
+      const historyPath = path.join(tmpDir, "ca.history.json");
+      const currentRow = {
+        sha256: sha256Hex(current),
+        sha1: current.fingerprint.replace(/:/g, "").toLowerCase(),
+      };
+      fs.writeFileSync(historyPath, JSON.stringify([currentRow, { sha256: sha256Hex(gone) }]), {
+        mode: 0o600,
+      });
+      const windowsStore = new Set<string>();
+      const windows = {
+        command: "certutil.exe",
+        translatePath: (p: string) => p,
+        run: vi.fn((_command: string, args: string[]) => {
+          if (args[0] === "-store") {
+            return [...windowsStore]
+              .map((fingerprint) => `Cert Hash(sha1): ${fingerprint}`)
+              .join("\n");
+          }
+          if (args[0] === "-addstore") {
+            windowsStore.add(readCert(args[3]).fingerprint.replace(/:/g, "").toLowerCase());
+            return "";
+          }
+          if (args[0] === "-delstore") {
+            windowsStore.delete(args[3].toLowerCase());
+            return "";
+          }
+          return "";
+        }),
+      };
+      const previousWsl = process.env.WSL_DISTRO_NAME;
+      process.env.WSL_DISTRO_NAME = "Ubuntu";
+      try {
+        const linux = {
+          configs: [config],
+          activeConfig: config,
+          // Fresh WSL setup: Chrome never created an NSS database.
+          nss: { database: path.join(tmpDir, "missing-nssdb"), certutilPath: "certutil" },
+          runUpdate: () =>
+            fs.writeFileSync(bundlePath, fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8")),
+        };
 
-      const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux, windows }));
+        const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux, windows }));
 
-      expect(result.state).toBe("installed");
-      // The dead row is pruned even though it is the only non-current row and
-      // has no SHA-1, and the current CA's row survives the rewrite.
-      expect(JSON.parse(fs.readFileSync(historyPath, "utf-8"))).toEqual([currentRow]);
-    } finally {
-      if (previousWsl === undefined) delete process.env.WSL_DISTRO_NAME;
-      else process.env.WSL_DISTRO_NAME = previousWsl;
+        expect(result.state).toBe("installed");
+        // The dead row is pruned even though it is the only non-current row and
+        // has no SHA-1, and the current CA's row survives the rewrite.
+        expect(JSON.parse(fs.readFileSync(historyPath, "utf-8"))).toEqual([currentRow]);
+      } finally {
+        if (previousWsl === undefined) delete process.env.WSL_DISTRO_NAME;
+        else process.env.WSL_DISTRO_NAME = previousWsl;
+      }
     }
-  });
+  );
 
-  it("keeps the old CA when the replaced-CA record cannot be flushed to its directory (#672)", () => {
-    const { caPath } = ensureCerts(tmpDir);
-    const keyPath = path.join(tmpDir, "ca-key.pem");
-    const originalCa = fs.readFileSync(caPath, "utf-8");
-    const originalKey = fs.readFileSync(keyPath, "utf-8");
-    const fsync = vi.mocked(fs.fsyncSync);
-    const eio = Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
-    fsync.mockImplementation((fd: number) => {
-      if (actualFs.fstatSync(fd).isDirectory()) throw eio;
-      return actualFs.fsyncSync(fd);
-    });
+  itPosix(
+    "keeps the old CA when the replaced-CA record cannot be flushed to its directory (#672)",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const keyPath = path.join(tmpDir, "ca-key.pem");
+      const originalCa = fs.readFileSync(caPath, "utf-8");
+      const originalKey = fs.readFileSync(keyPath, "utf-8");
+      const fsync = vi.mocked(fs.fsyncSync);
+      const eio = Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+      fsync.mockImplementation((fd: number) => {
+        if (actualFs.fstatSync(fd).isDirectory()) throw eio;
+        return actualFs.fsyncSync(fd);
+      });
 
-    try {
-      expect(() => replaceCA(tmpDir)).toThrow(/Could not record/);
-    } finally {
-      fsync.mockImplementation(actualFs.fsyncSync as typeof fs.fsyncSync);
+      try {
+        expect(() => replaceCA(tmpDir)).toThrow(/Could not record/);
+      } finally {
+        fsync.mockImplementation(actualFs.fsyncSync as typeof fs.fsyncSync);
+      }
+
+      // A row that was renamed but never flushed is visible on read-back, yet it
+      // is not durable, so neither identity file may be replaced.
+      expect(fs.readFileSync(caPath, "utf-8")).toBe(originalCa);
+      expect(fs.readFileSync(keyPath, "utf-8")).toBe(originalKey);
     }
-
-    // A row that was renamed but never flushed is visible on read-back, yet it
-    // is not durable, so neither identity file may be replaced.
-    expect(fs.readFileSync(caPath, "utf-8")).toBe(originalCa);
-    expect(fs.readFileSync(keyPath, "utf-8")).toBe(originalKey);
-  });
+  );
 
   it("rotates when the filesystem cannot sync a directory at all (#672)", () => {
     const { caPath } = ensureCerts(tmpDir);
@@ -5582,7 +5636,7 @@ describe("untrustCA", () => {
     expect(fs.readFileSync(keyPath, "utf-8")).toBe(originalKey);
   });
 
-  it("accepts the overflow marker on a retry once its directory can be flushed (#672)", () => {
+  itPosix("accepts the overflow marker on a retry once its directory can be flushed (#672)", () => {
     const first = readCert(ensureCerts(tmpDir).caPath);
     const keyPath = path.join(tmpDir, "ca-key.pem");
     const originalKey = fs.readFileSync(keyPath, "utf-8");
@@ -5697,7 +5751,37 @@ describe("untrustCA", () => {
       harnessPath,
       `import * as fs from "node:fs";
 import * as path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawnSync as runSync } from "node:child_process";
+
+// With ANCHOR_LOCK_FAKE_FLOCK=<n>, time is virtual: it only advances when the
+// lock sleeps between attempts, and the nth flock attempt is the first that
+// takes the lock. Each attempt is logged with its virtual start time and its
+// process timeout, so a run is fully deterministic.
+const fakeFlockSuccess = Number(process.env.ANCHOR_LOCK_FAKE_FLOCK ?? "0");
+const attemptLog = process.env.ANCHOR_LOCK_ATTEMPT_LOG ?? "";
+let virtualNow = 0;
+let flockAttempts = 0;
+const performance = {
+  now: (): number => (fakeFlockSuccess > 0 ? virtualNow : globalThis.performance.now()),
+};
+const Atomics = {
+  wait: (buffer: Int32Array, index: number, value: number, ms: number): string => {
+    if (fakeFlockSuccess === 0) return globalThis.Atomics.wait(buffer, index, value, ms);
+    virtualNow += ms;
+    return "timed-out";
+  },
+};
+function spawnSync(command: string, args: string[], options: { timeout?: number }) {
+  if (fakeFlockSuccess === 0) return runSync(command, args, options as never);
+  flockAttempts += 1;
+  fs.appendFileSync(attemptLog, \`\${virtualNow} \${options.timeout}\\n\`);
+  return {
+    status: flockAttempts >= fakeFlockSuccess ? 0 : 1,
+    signal: null,
+    stderr: "",
+    error: undefined,
+  };
+}
 
 ${constants}
 
@@ -5745,7 +5829,43 @@ if (mode === "measure") {
     return harnessPath;
   }
 
-  it("runs one Linux anchor critical section at a time across processes (#672)", async () => {
+  /** Whether `pid` is gone. A zombie no longer runs, so it counts as exited. */
+  function processExited(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+      throw error;
+    }
+    try {
+      const stat = actualFs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      throw error;
+    }
+  }
+
+  /**
+   * A `flock` wrapper that appends its PID to `pidLog` and then execs the real
+   * `flock`, so the PID it records is the `flock` process itself.
+   */
+  function recordingFlock(dirPath: string, pidLog: string): string {
+    const realFlock = spawnSync("sh", ["-c", "command -v flock"], {
+      encoding: "utf8",
+    }).stdout.trim();
+    expect(realFlock).not.toBe("");
+    const binDir = path.join(dirPath, "recording-flock-bin");
+    actualFs.mkdirSync(binDir);
+    actualFs.writeFileSync(
+      path.join(binDir, "flock"),
+      `#!/bin/sh\necho $$ >> '${pidLog}'\nexec '${realFlock}' "$@"\n`,
+      { mode: 0o755 }
+    );
+    return binDir;
+  }
+
+  itPosix("runs one Linux anchor critical section at a time across processes (#672)", async () => {
     const trustDir = path.join(tmpDir, "linux-trust");
     fs.mkdirSync(trustDir);
     const logPath = path.join(tmpDir, "anchor-lock.log");
@@ -5783,7 +5903,7 @@ if (mode === "measure") {
     expect(fs.lstatSync(path.join(trustDir, ".portless-ca-anchor.lock")).isFile()).toBe(true);
   });
 
-  it("releases the Linux anchor lock when its holder is killed (#672)", () => {
+  itPosix("releases the Linux anchor lock when its holder is killed (#672)", () => {
     const trustDir = path.join(tmpDir, "linux-trust");
     fs.mkdirSync(trustDir);
     const harness = anchorLockHarness(tmpDir);
@@ -5810,7 +5930,7 @@ if (mode === "measure") {
     expect(fs.lstatSync(path.join(trustDir, ".portless-ca-anchor.lock")).isFile()).toBe(true);
   });
 
-  it("times out while another live process holds the Linux anchor lock (#672)", async () => {
+  itPosix("times out while another live process holds the Linux anchor lock (#672)", async () => {
     const trustDir = path.join(tmpDir, "linux-trust");
     fs.mkdirSync(trustDir);
     const holdLog = path.join(tmpDir, "held.txt");
@@ -5840,7 +5960,130 @@ if (mode === "measure") {
     expect(fs.existsSync(path.join(tmpDir, "blocked.txt"))).toBe(false);
   });
 
-  it("keeps the Linux anchor lock file after a removal (#672)", () => {
+  it.skipIf(process.platform !== "linux")(
+    "leaves no flock child waiting when a process waiting for the Linux anchor lock is killed (#672)",
+    async () => {
+      const trustDir = path.join(tmpDir, "linux-trust");
+      fs.mkdirSync(trustDir);
+      const holdLog = path.join(tmpDir, "held.txt");
+      const holder = spawn(
+        process.execPath,
+        [anchorLockHarness(tmpDir), trustDir, holdLog, "hold", "10000"],
+        { stdio: "ignore" }
+      );
+      try {
+        // Wait for the holder to enter its critical section.
+        for (let attempt = 0; attempt < 400 && !fs.existsSync(holdLog); attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        expect(fs.existsSync(holdLog)).toBe(true);
+
+        const pidLog = path.join(tmpDir, "flock-pids.txt");
+        const binDir = recordingFlock(tmpDir, pidLog);
+        const recorded = (): number[] =>
+          fs.existsSync(pidLog)
+            ? fs.readFileSync(pidLog, "utf8").trim().split("\n").filter(Boolean).map(Number)
+            : [];
+        const waiterLog = path.join(tmpDir, "waiter.txt");
+        const waiter = spawn(
+          process.execPath,
+          [anchorLockHarness(tmpDir, 30_000), trustDir, waiterLog, "measure"],
+          { stdio: "ignore", env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` } }
+        );
+        // Kill the waiter only once it has launched flock against the held
+        // lock more than once, so it is known to be contending for it.
+        for (let attempt = 0; attempt < 500 && recorded().length < 2; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        expect(recorded().length).toBeGreaterThanOrEqual(2);
+        expect(waiter.exitCode).toBeNull();
+        const exited = new Promise((resolve) => waiter.on("exit", resolve));
+        waiter.kill("SIGKILL");
+        await exited;
+
+        // A flock child left asleep behind the live holder would still be
+        // running here, holding the inherited lock descriptor.
+        const pids = recorded();
+        let running = pids.filter((pid) => !processExited(pid));
+        for (let attempt = 0; attempt < 100 && running.length > 0; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          running = pids.filter((pid) => !processExited(pid));
+        }
+
+        expect(running).toEqual([]);
+        expect(holder.exitCode).toBeNull();
+        expect(processExited(holder.pid ?? 0)).toBe(false);
+        expect(fs.existsSync(waiterLog)).toBe(false);
+      } finally {
+        holder.kill("SIGKILL");
+      }
+    }
+  );
+
+  /** Run the lock in virtual time against a fake flock that succeeds on attempt `success`. */
+  function runVirtualAnchorLock(timeoutMs: number, success: number) {
+    const trustDir = path.join(tmpDir, `linux-trust-${success}`);
+    fs.mkdirSync(trustDir);
+    // The fake never runs flock, but the lock still has to resolve one.
+    const binDir = path.join(tmpDir, `fake-flock-bin-${success}`);
+    fs.mkdirSync(binDir);
+    fs.writeFileSync(path.join(binDir, "flock"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const attemptLog = path.join(tmpDir, `attempts-${success}.txt`);
+    fs.writeFileSync(attemptLog, "");
+    const resultLog = path.join(tmpDir, `virtual-${success}.txt`);
+    const run = spawnSync(
+      process.execPath,
+      [anchorLockHarness(tmpDir, timeoutMs), trustDir, resultLog, "measure"],
+      {
+        encoding: "utf8",
+        timeout: 20_000,
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          ANCHOR_LOCK_FAKE_FLOCK: String(success),
+          ANCHOR_LOCK_ATTEMPT_LOG: attemptLog,
+        },
+      }
+    );
+    const attempts = fs
+      .readFileSync(attemptLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.split(" ").map(Number));
+    return { run, attempts, locked: fs.existsSync(resultLog) };
+  }
+
+  itPosix("does not attempt the Linux anchor lock once its deadline has passed (#672)", () => {
+    // Attempts start every 25 ms of virtual time. The fifth starts at 100 ms
+    // with 10 ms left, then the wait sleeps to the 110 ms deadline, where a
+    // sixth attempt would take the lock.
+    const { run, attempts, locked } = runVirtualAnchorLock(110, 6);
+
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain(
+      "Timed out waiting for another process to update the Linux CA source"
+    );
+    expect(locked).toBe(false);
+    // Each attempt's process timeout is capped to the time left before the deadline.
+    expect(attempts).toEqual([
+      [0, 110],
+      [25, 85],
+      [50, 60],
+      [75, 35],
+      [100, 10],
+    ]);
+  });
+
+  itPosix("takes the Linux anchor lock on the last attempt before its deadline (#672)", () => {
+    const { run, attempts, locked } = runVirtualAnchorLock(110, 5);
+
+    expect(run.status).toBe(0);
+    expect(locked).toBe(true);
+    expect(attempts.map(([started]) => started)).toEqual([0, 25, 50, 75, 100]);
+  });
+
+  itPosix("keeps the Linux anchor lock file after a removal (#672)", () => {
     const { caPath } = ensureCerts(tmpDir);
     const trustDir = path.join(tmpDir, "linux-trust");
     const installed = path.join(trustDir, "portless-ca.crt");
@@ -5914,7 +6157,7 @@ if (mode === "measure") {
     });
   }
 
-  it("does not follow a symlinked Linux anchor lock path (#672)", () => {
+  itPosix("does not follow a symlinked Linux anchor lock path (#672)", () => {
     const { caPath } = ensureCerts(tmpDir);
     const trustDir = path.join(tmpDir, "linux-trust");
     const installed = path.join(trustDir, "portless-ca.crt");
@@ -6040,8 +6283,9 @@ if (mode === "measure") {
       const [argv, childFdPath] = fs.readFileSync(flockLog, "utf8").trim().split("\n");
       // The lock file reaches flock as inherited descriptor 3, never as a
       // pathname it would reopen, so the type check and the kernel lock refer
-      // to the one inode that was opened.
-      expect(argv).toBe("-w 5 3");
+      // to the one inode that was opened. The attempt is non-blocking: BusyBox
+      // has no `-w`, and the retry deadline lives in this thread.
+      expect(argv).toBe("-n 3");
       expect(childFdPath).toBe(fs.realpathSync(lockPath));
       expect(fs.statSync(lockPath).isFile()).toBe(true);
     }
