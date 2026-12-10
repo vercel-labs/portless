@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-  BIND_FILE,
   DEFAULT_HTTP_REDIRECT_PORT,
   DEFAULT_IDLE_EXIT_SECONDS,
   DEFAULT_TLD,
@@ -14,11 +13,11 @@ import {
   PORT_FILE,
   ProxyState,
   REDIRECT_PORT_FILE,
+  STATE_FILE,
   matchedTld,
   normalizeTlds,
   parseIdleExitSeconds,
   primaryTld,
-  readProxyStateFile,
   type ProxySettings,
 } from "./proxy-state.js";
 
@@ -30,6 +29,39 @@ vi.mock("node:fs", async (importOriginal) => {
 const actualFs = await vi.importActual<typeof import("node:fs")>("node:fs");
 
 type PublishOptions = Parameters<ProxyState["publish"]>[0];
+
+const defaultSettings: ProxySettings = {
+  pid: null,
+  startTime: null,
+  port: null,
+  idlePort: null,
+  tls: false,
+  customCert: false,
+  customCertPath: null,
+  customKeyPath: null,
+  unprivileged: false,
+  bindAll: false,
+  bind: "loopback",
+  lanIp: null,
+  tlds: [DEFAULT_TLD],
+  httpRedirectPort: null,
+  idleExit: 0,
+};
+
+const legacyFiles = [
+  PORT_FILE,
+  IDLE_PORT_FILE,
+  "proxy.tls",
+  "proxy.custom-cert",
+  "proxy.unprivileged",
+  "proxy.bind-all",
+  "proxy.bind",
+  REDIRECT_PORT_FILE,
+  IDLE_EXIT_FILE,
+  "proxy.tld",
+  "proxy.tlds",
+  "proxy.lan",
+];
 
 const scalarCases: Array<
   [string, string, string, (settings: ProxySettings) => number | null, number | null]
@@ -43,95 +75,77 @@ const scalarCases: Array<
   ["an empty pid", PID_FILE, "", (settings) => settings.pid, null],
 ];
 
-const bindCases: Array<[string, Partial<PublishOptions> | null, boolean, string]> = [
-  ["no recorded state", null, false, "loopback"],
-  ["a legacy unprivileged marker", { unprivileged: true }, true, "wildcard"],
-  ["a legacy LAN marker", { lanIp: "192.168.1.42" }, true, "wildcard"],
-  ["an explicit loopback bind", { unprivileged: true, bind: "loopback" }, false, "loopback"],
-  ["an explicit wildcard bind", { bind: "wildcard" }, false, "wildcard"],
+const bindCases: Array<[string, Partial<PublishOptions> | null, string]> = [
+  ["no recorded state", null, "loopback"],
+  ["an unprivileged run", { unprivileged: true }, "wildcard"],
+  ["a LAN address", { lanIp: "192.168.1.42" }, "wildcard"],
+  ["an explicit loopback bind", { unprivileged: true, bind: "loopback" }, "loopback"],
+  ["an explicit wildcard bind", { bind: "wildcard" }, "wildcard"],
 ];
 
 const redirectCases: Array<{
   name: string;
   publish: Partial<PublishOptions>;
-  portFile?: string;
-  redirectFile?: string;
+  port?: number;
   set?: [boolean, number | null];
-  file?: string | null;
   expected: number | null;
 }> = [
-  { name: "TLS off", publish: { tls: false, httpRedirectPort: 8080 }, file: null, expected: null },
-  {
-    name: "the default HTTPS port",
-    publish: {},
-    portFile: "443",
-    file: null,
-    expected: DEFAULT_HTTP_REDIRECT_PORT,
-  },
+  { name: "TLS off", publish: { tls: false, httpRedirectPort: 8080 }, expected: null },
+  { name: "the default HTTPS port", publish: {}, port: 443, expected: DEFAULT_HTTP_REDIRECT_PORT },
   {
     name: "a custom redirect port",
     publish: { httpRedirectPort: 8080 },
-    portFile: "443",
-    file: "8080",
+    port: 443,
     expected: 8080,
   },
-  {
-    name: "a disabled listener",
-    publish: { httpRedirectPort: null },
-    portFile: "443",
-    file: "0",
-    expected: null,
-  },
+  { name: "a disabled listener", publish: { httpRedirectPort: null }, port: 443, expected: null },
   {
     name: "an explicit port 80",
     publish: { httpRedirectPort: DEFAULT_HTTP_REDIRECT_PORT },
-    portFile: "443",
-    file: null,
+    port: 443,
     expected: DEFAULT_HTTP_REDIRECT_PORT,
   },
   {
     name: "a redirect that collides with the proxy port",
     publish: { httpRedirectPort: 8080 },
-    portFile: "8080",
-    file: "8080",
+    port: 8080,
     expected: null,
-  },
-  {
-    name: "a corrupt redirect file",
-    publish: {},
-    portFile: "443",
-    redirectFile: "99999",
-    expected: DEFAULT_HTTP_REDIRECT_PORT,
   },
   {
     name: "a listener disabled directly",
     publish: {},
-    portFile: "443",
+    port: 443,
     set: [true, null],
-    file: "0",
     expected: null,
   },
   {
     name: "a redirect port set directly",
     publish: {},
-    portFile: "443",
+    port: 443,
     set: [true, 8080],
-    file: "8080",
     expected: 8080,
   },
   {
-    name: "a listener turned off directly",
+    name: "a listener turned off despite TLS",
     publish: {},
-    portFile: "443",
+    port: 443,
     set: [false, 8080],
-    file: null,
-    expected: DEFAULT_HTTP_REDIRECT_PORT,
+    expected: null,
   },
 ];
 
 describe("ProxyState", () => {
   let dir: string;
   let state: ProxyState;
+
+  function expectNoLegacyFiles(): void {
+    for (const name of legacyFiles) expect(fs.existsSync(path.join(dir, name))).toBe(false);
+  }
+
+  function readStateFile(): Record<string, unknown> {
+    const content = fs.readFileSync(path.join(dir, STATE_FILE), "utf-8");
+    return JSON.parse(content) as Record<string, unknown>;
+  }
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-proxy-state-"));
@@ -167,7 +181,7 @@ describe("ProxyState", () => {
     if (process.platform !== "win32") {
       const uid = Number(process.env.SUDO_UID);
       const gid = Number(process.env.SUDO_GID);
-      expect(fchown.mock.calls.length).toBeGreaterThanOrEqual(9);
+      expect(fchown.mock.calls.length).toBeGreaterThanOrEqual(4);
       for (const [, targetUid, targetGid] of fchown.mock.calls) {
         expect(targetUid).toBe(uid);
         expect(targetGid).toBe(gid);
@@ -179,22 +193,10 @@ describe("ProxyState", () => {
   });
 
   it("reads defaults from an empty directory", () => {
-    expect(state.read()).toEqual({
-      pid: null,
-      startTime: null,
-      port: null,
-      idlePort: null,
-      tls: false,
-      customCert: false,
-      customCertPath: null,
-      customKeyPath: null,
-      unprivileged: false,
-      bindAll: false,
-      bind: "loopback",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-      httpRedirectPort: null,
-      idleExit: 0,
+    expect(state.read()).toEqual(defaultSettings);
+    expect(state.readLifecycle()).toEqual({
+      state: "stopped",
+      sticky: { unprivileged: false, unprivilegedTls: false, bindAll: false, idleExit: 0 },
     });
   });
 
@@ -234,6 +236,9 @@ describe("ProxyState", () => {
       idleExit: 0,
     });
     expect(state.readRawPid()).toBe("4321");
+    expect(state.readRawPort()).toBe("443");
+    expect(readStateFile()).toMatchObject({ version: 1, state: "running", port: 443 });
+    expectNoLegacyFiles();
   });
 
   it("stores a custom cert only alongside TLS", () => {
@@ -257,14 +262,15 @@ describe("ProxyState", () => {
       lanIp: null,
       tlds: [DEFAULT_TLD],
     });
-    expect(fs.readFileSync(path.join(dir, "proxy.custom-cert"), "utf-8")).toBe(
-      '{"cert":"/c.pem","key":"/k.pem"}'
-    );
     expect(state.read()).toMatchObject({
       customCert: true,
       customCertPath: "/c.pem",
       customKeyPath: "/k.pem",
     });
+    expect(state.readLifecycle()).toMatchObject({
+      session: { customCert: true, customCertPath: "/c.pem", customKeyPath: "/k.pem" },
+    });
+    expectNoLegacyFiles();
   });
 
   it("reads a legacy custom cert marker without file paths", () => {
@@ -276,7 +282,7 @@ describe("ProxyState", () => {
     });
   });
 
-  it("writes the tld files for a custom list and drops them for the default", () => {
+  it("keeps the tld list in the state file and drops it for the default", () => {
     state.publish({
       tls: false,
       customCert: false,
@@ -284,8 +290,9 @@ describe("ProxyState", () => {
       lanIp: null,
       tlds: ["localhost", "test"],
     });
-    expect(fs.readFileSync(path.join(dir, "proxy.tld"), "utf-8")).toBe("localhost");
-    expect(fs.readFileSync(path.join(dir, "proxy.tlds"), "utf-8")).toBe("localhost\ntest\n");
+    expect(state.readLifecycle()).toMatchObject({ session: { tlds: ["localhost", "test"] } });
+    expect(state.read().tlds).toEqual(["localhost", "test"]);
+    expectNoLegacyFiles();
 
     state.publish({
       tls: false,
@@ -294,8 +301,7 @@ describe("ProxyState", () => {
       lanIp: null,
       tlds: [DEFAULT_TLD],
     });
-    expect(fs.existsSync(path.join(dir, "proxy.tld"))).toBe(false);
-    expect(fs.existsSync(path.join(dir, "proxy.tlds"))).toBe(false);
+    expect(state.readLifecycle()).toMatchObject({ session: { tlds: [DEFAULT_TLD] } });
     expect(state.read().tlds).toEqual([DEFAULT_TLD]);
   });
 
@@ -317,62 +323,13 @@ describe("ProxyState", () => {
     }
   });
 
-  it("reads individual settings without parsing persisted TLDs", () => {
-    fs.writeFileSync(path.join(dir, "proxy.tlds"), JSON.stringify(["invalid name"]));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      expect(state.readPort()).toBeNull();
-      expect(state.readTls()).toBe(false);
-      expect(state.readCustomCert()).toBe(false);
-      expect(state.readUnprivileged()).toBe(false);
-      expect(state.readLanIp()).toBeNull();
-      expect(warn).not.toHaveBeenCalled();
-      expect(state.readTlds()).toEqual([DEFAULT_TLD]);
-      expect(warn).toHaveBeenCalledOnce();
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
   it.skipIf(process.platform === "win32")("ignores symlinked proxy state files", () => {
     const target = path.join(dir, "private-data");
     fs.writeFileSync(target, "sensitive.example");
-    for (const name of [
-      "proxy.tlds",
-      "proxy.tld",
-      "proxy.lan",
-      "proxy.tls",
-      "proxy.custom-cert",
-      "proxy.port",
-      "proxy.unprivileged",
-      "proxy.pid",
-      "proxy.start",
-      "proxy.bind-all",
-      "proxy.bind",
-      "proxy.redirect-port",
-    ]) {
+    for (const name of [...legacyFiles, STATE_FILE, PID_FILE, "proxy.start"]) {
       fs.symlinkSync(target, path.join(dir, name));
     }
-    expect(state.read()).toEqual({
-      pid: null,
-      startTime: null,
-      port: null,
-      idlePort: null,
-      tls: false,
-      customCert: false,
-      customCertPath: null,
-      customKeyPath: null,
-      unprivileged: false,
-      bindAll: false,
-      bind: "loopback",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
-      httpRedirectPort: null,
-      idleExit: 0,
-    });
-    expect(() => readProxyStateFile(path.join(dir, "proxy.port"))).toThrow(
-      "Refusing symlinked file"
-    );
+    expect(state.read()).toEqual(defaultSettings);
     expect(() => state.readRawPort()).toThrow("Refusing symlinked file");
     expect(() => state.readRawPid()).toThrow("Refusing symlinked file");
     expect(fs.readFileSync(target, "utf-8")).toBe("sensitive.example");
@@ -383,20 +340,7 @@ describe("ProxyState", () => {
     () => {
       const target = path.join(dir, "private-data");
       fs.writeFileSync(target, "sensitive data");
-      const files = [
-        "proxy.pid",
-        "proxy.port",
-        "proxy.start",
-        "proxy.tls",
-        "proxy.custom-cert",
-        "proxy.unprivileged",
-        "proxy.bind-all",
-        "proxy.bind",
-        "proxy.redirect-port",
-        "proxy.lan",
-        "proxy.tld",
-        "proxy.tlds",
-      ];
+      const files = [...legacyFiles, STATE_FILE, PID_FILE, "proxy.start"];
       for (const name of files) fs.symlinkSync(target, path.join(dir, name));
       state.publishListener(1234, 443, "start-time");
       state.publish({
@@ -411,7 +355,9 @@ describe("ProxyState", () => {
         httpRedirectPort: 8080,
       });
       expect(fs.readFileSync(target, "utf-8")).toBe("sensitive data");
-      for (const name of files) expect(fs.lstatSync(path.join(dir, name)).isFile()).toBe(true);
+      expect(fs.readdirSync(dir).sort()).toEqual(
+        [STATE_FILE, PID_FILE, "proxy.start", "private-data"].sort()
+      );
       expect(state.read()).toEqual({
         pid: 1234,
         startTime: "start-time",
@@ -436,25 +382,30 @@ describe("ProxyState", () => {
     fs.writeFileSync(path.join(dir, "proxy.tlds"), Buffer.alloc(64 * 1024 + 1, "a"));
     fs.mkdirSync(path.join(dir, "proxy.port"));
     fs.mkdirSync(path.join(dir, "proxy.tls"));
-    expect(state.readTlds()).toEqual([DEFAULT_TLD]);
+    expect(state.read()).toEqual(defaultSettings);
     expect(state.readPort()).toBeNull();
-    expect(state.readTls()).toBe(false);
   });
 
   it("removes temporary state files after a failed replacement", () => {
-    fs.mkdirSync(path.join(dir, "proxy.lan"));
+    fs.mkdirSync(path.join(dir, STATE_FILE));
     expect(() => state.setLanIp("10.0.0.5")).toThrow();
-    expect(fs.readdirSync(dir)).toEqual(["proxy.lan"]);
+    expect(fs.readdirSync(dir)).toEqual([STATE_FILE]);
   });
 
-  it("writes and clears the LAN marker", () => {
+  it("writes and clears the LAN IP in the state file", () => {
     state.setLanIp("10.0.0.5");
-    expect(fs.readFileSync(path.join(dir, "proxy.lan"), "utf-8")).toBe("10.0.0.5");
+    expect(state.read().lanIp).toBe("10.0.0.5");
+    expect(state.readLifecycle()).toMatchObject({
+      state: "running",
+      port: null,
+      session: { lanIp: "10.0.0.5" },
+    });
+    expectNoLegacyFiles();
     state.setLanIp(null);
     expect(state.read().lanIp).toBeNull();
   });
 
-  it("reset keeps the TLS marker only while unprivileged mode is remembered", () => {
+  it("reset keeps TLS only while unprivileged mode is remembered", () => {
     state.publish({
       tls: true,
       customCert: true,
@@ -485,14 +436,11 @@ describe("ProxyState", () => {
       httpRedirectPort: DEFAULT_HTTP_REDIRECT_PORT,
       idleExit: 0,
     });
-    expect(fs.existsSync(path.join(dir, "proxy.tld"))).toBe(false);
-    expect(fs.existsSync(path.join(dir, "proxy.tlds"))).toBe(false);
-    expect(fs.existsSync(path.join(dir, "proxy.redirect-port"))).toBe(false);
-    expect(fs.existsSync(path.join(dir, "proxy.bind-all"))).toBe(true);
-    expect(fs.existsSync(path.join(dir, "proxy.bind"))).toBe(false);
-    expect(fs.existsSync(path.join(dir, "proxy.unprivileged"))).toBe(true);
-    expect(fs.existsSync(path.join(dir, "proxy.custom-cert"))).toBe(false);
-    expect(fs.existsSync(path.join(dir, IDLE_PORT_FILE))).toBe(false);
+    expect(state.readLifecycle()).toEqual({
+      state: "stopped",
+      sticky: { unprivileged: true, unprivilegedTls: true, bindAll: true, idleExit: 0 },
+    });
+    expectNoLegacyFiles();
 
     state.publish({
       tls: true,
@@ -503,9 +451,10 @@ describe("ProxyState", () => {
     });
     state.reset();
     expect(state.read().tls).toBe(false);
+    expect(fs.existsSync(path.join(dir, STATE_FILE))).toBe(false);
   });
 
-  it.each(bindCases)("resolves the bind mode from %s", (_name, published, legacy, expected) => {
+  it.each(bindCases)("resolves the bind mode from %s", (_name, published, expected) => {
     if (published) {
       state.publish({
         tls: false,
@@ -515,8 +464,6 @@ describe("ProxyState", () => {
         tlds: [DEFAULT_TLD],
         ...published,
       });
-      if (legacy) fs.rmSync(path.join(dir, BIND_FILE));
-      else expect(fs.readFileSync(path.join(dir, BIND_FILE), "utf-8")).toBe(expected);
     }
     expect(state.read().bind).toBe(expected);
   });
@@ -540,7 +487,8 @@ describe("ProxyState", () => {
   });
 
   it.each(redirectCases)("resolves the HTTP redirect port for $name", (testCase) => {
-    const { publish, portFile, redirectFile, set, file, expected } = testCase;
+    const { publish, port, set, expected } = testCase;
+    if (port !== undefined) state.publishListener(4321, port, null);
     state.publish({
       tls: true,
       customCert: false,
@@ -549,15 +497,7 @@ describe("ProxyState", () => {
       tlds: [DEFAULT_TLD],
       ...publish,
     });
-    if (portFile) fs.writeFileSync(path.join(dir, PORT_FILE), portFile);
-    if (redirectFile) fs.writeFileSync(path.join(dir, REDIRECT_PORT_FILE), redirectFile);
     if (set) state.setHttpRedirectPort(...set);
-    if (file !== undefined) {
-      expect(fs.existsSync(path.join(dir, REDIRECT_PORT_FILE))).toBe(file !== null);
-      if (file !== null) {
-        expect(fs.readFileSync(path.join(dir, REDIRECT_PORT_FILE), "utf-8")).toBe(file);
-      }
-    }
     expect(state.read().httpRedirectPort).toBe(expected);
   });
 
@@ -570,8 +510,9 @@ describe("ProxyState", () => {
       tlds: [DEFAULT_TLD],
       idleExit: 12,
     });
-    expect(fs.readFileSync(path.join(dir, IDLE_EXIT_FILE), "utf-8")).toBe("12");
+    expect(state.readLifecycle()).toMatchObject({ sticky: { idleExit: 12 } });
     expect(state.read().idleExit).toBe(12);
+    expect(fs.existsSync(path.join(dir, IDLE_EXIT_FILE))).toBe(false);
 
     state.publish({
       tls: false,
@@ -581,7 +522,7 @@ describe("ProxyState", () => {
       tlds: [DEFAULT_TLD],
       idleExit: 0,
     });
-    expect(fs.existsSync(path.join(dir, IDLE_EXIT_FILE))).toBe(false);
+    expect(state.readLifecycle()).toMatchObject({ sticky: { idleExit: 0 } });
     expect(state.read().idleExit).toBe(0);
   });
 
@@ -611,7 +552,7 @@ describe("ProxyState", () => {
     }
   });
 
-  it("keeps the idle exit marker across a plain reset", () => {
+  it("keeps the idle exit period across a plain reset", () => {
     state.publish({
       tls: false,
       customCert: false,
@@ -621,11 +562,15 @@ describe("ProxyState", () => {
       idleExit: 15,
     });
     state.reset();
-    expect(fs.existsSync(path.join(dir, IDLE_EXIT_FILE))).toBe(true);
+    expect(state.readLifecycle()).toEqual({
+      state: "stopped",
+      sticky: { unprivileged: false, unprivilegedTls: false, bindAll: false, idleExit: 15 },
+    });
     expect(state.read().idleExit).toBe(15);
+    expect(fs.existsSync(path.join(dir, IDLE_EXIT_FILE))).toBe(false);
   });
 
-  it("keeps every settings file across a reset that keeps settings", () => {
+  it("keeps every setting across a reset that keeps settings", () => {
     state.publishListener(4321, 443, "start-time");
     state.publish({
       tls: true,
@@ -642,8 +587,15 @@ describe("ProxyState", () => {
     state.reset({ keepSettings: true });
     expect(fs.existsSync(path.join(dir, "proxy.start"))).toBe(false);
     expect(fs.existsSync(path.join(dir, PID_FILE))).toBe(false);
-    expect(fs.existsSync(path.join(dir, PORT_FILE))).toBe(false);
-    expect(fs.readFileSync(path.join(dir, IDLE_PORT_FILE), "utf-8")).toBe("443");
+    expect(state.readLifecycle()).toMatchObject({
+      state: "dormant",
+      reason: "idle",
+      port: 443,
+      session: { tls: true, customCert: true, lanIp: "192.168.1.42", tlds: ["local"] },
+      sticky: { unprivileged: true, bindAll: true, idleExit: 9 },
+    });
+    expect(readStateFile()).toMatchObject({ version: 1, state: "dormant", reason: "idle" });
+    expectNoLegacyFiles();
     expect(state.read()).toEqual({
       pid: null,
       startTime: null,
@@ -669,6 +621,164 @@ describe("ProxyState", () => {
     state.publishListener(4321, 443, null);
     expect(fs.existsSync(path.join(dir, IDLE_PORT_FILE))).toBe(false);
     expect(state.read().idlePort).toBeNull();
+  });
+
+  it("reads the lifecycle from legacy marker files", () => {
+    fs.writeFileSync(path.join(dir, PORT_FILE), "1355");
+    fs.writeFileSync(path.join(dir, "proxy.tls"), "1");
+    fs.writeFileSync(path.join(dir, "proxy.unprivileged"), "1");
+    fs.writeFileSync(path.join(dir, IDLE_EXIT_FILE), "12");
+    expect(state.readLifecycle()).toEqual({
+      state: "running",
+      port: 1355,
+      session: {
+        tls: true,
+        customCert: false,
+        customCertPath: null,
+        customKeyPath: null,
+        bind: "wildcard",
+        lanIp: null,
+        tlds: [DEFAULT_TLD],
+        httpRedirectPort: DEFAULT_HTTP_REDIRECT_PORT,
+      },
+      sticky: { unprivileged: true, unprivilegedTls: true, bindAll: false, idleExit: 12 },
+    });
+    expect(state.read()).toMatchObject({ port: 1355, tls: true, unprivileged: true });
+  });
+
+  it("migrates legacy marker files to the state file on write", () => {
+    fs.writeFileSync(path.join(dir, PORT_FILE), "1355");
+    fs.writeFileSync(path.join(dir, "proxy.tls"), "1");
+    fs.writeFileSync(path.join(dir, "proxy.unprivileged"), "1");
+    state.publishListener(4321, 1355, null);
+    expect(fs.existsSync(path.join(dir, STATE_FILE))).toBe(true);
+    expectNoLegacyFiles();
+    expect(state.readLifecycle()).toMatchObject({
+      state: "running",
+      port: 1355,
+      session: { tls: true },
+      sticky: { unprivileged: true, unprivilegedTls: true },
+    });
+    expect(state.read()).toMatchObject({ pid: 4321, port: 1355, tls: true, unprivileged: true });
+  });
+
+  it("prefers the state file over legacy markers", () => {
+    state.publishListener(4321, 443, null);
+    fs.writeFileSync(path.join(dir, PORT_FILE), "9999");
+    fs.writeFileSync(path.join(dir, "proxy.tls"), "1");
+    expect(state.read()).toMatchObject({ port: 443, tls: false });
+    expect(state.read().idlePort).toBeNull();
+  });
+
+  it("records the HTTP redirect port in the state file", () => {
+    state.publishListener(4321, 443, null);
+    state.publish({
+      tls: true,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+      httpRedirectPort: 8080,
+    });
+    expect(state.readLifecycle()).toMatchObject({ session: { httpRedirectPort: 8080 } });
+    state.setHttpRedirectPort(true, null);
+    expect(state.readLifecycle()).toMatchObject({ session: { httpRedirectPort: null } });
+    expect(state.read().httpRedirectPort).toBeNull();
+    expectNoLegacyFiles();
+  });
+
+  it("removes the state file when a stopped proxy has nothing to remember", () => {
+    state.publishListener(4321, 443, null);
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: [DEFAULT_TLD],
+    });
+    expect(fs.existsSync(path.join(dir, STATE_FILE))).toBe(true);
+    state.clearPid();
+    state.reset();
+    expect(fs.existsSync(path.join(dir, STATE_FILE))).toBe(false);
+    expect(state.read()).toEqual(defaultSettings);
+  });
+
+  it.each([
+    ["invalid JSON", "not json"],
+    ["a JSON array", "[]"],
+    ["an unknown version", JSON.stringify({ version: 2, state: "running", port: 443 })],
+    ["an unknown state", JSON.stringify({ version: 1, state: "half" })],
+    ["a string port", JSON.stringify({ version: 1, state: "running", port: "443" })],
+    [
+      "a dormant state without a port",
+      JSON.stringify({ version: 1, state: "dormant", reason: "idle" }),
+    ],
+  ])("falls back to a stopped proxy for %s", (_name, content) => {
+    fs.writeFileSync(path.join(dir, STATE_FILE), content);
+    expect(state.read()).toEqual(defaultSettings);
+  });
+
+  it("sanitizes every stored field", () => {
+    fs.writeFileSync(
+      path.join(dir, STATE_FILE),
+      JSON.stringify({
+        version: 1,
+        state: "running",
+        port: 8443,
+        session: {
+          tls: "yes",
+          customCert: true,
+          customCertPath: 7,
+          customKeyPath: "/k.pem",
+          bind: "everywhere",
+          lanIp: 42,
+          tlds: ["test", "invalid tld", 7, "internal"],
+          httpRedirectPort: 0,
+        },
+        sticky: { unprivileged: 1, unprivilegedTls: "yes", bindAll: "true", idleExit: -3 },
+      })
+    );
+    expect(state.read()).toEqual({ ...defaultSettings, port: 8443, tlds: ["test", "internal"] });
+  });
+
+  it("keeps legacy markers intact when migrating to the state file fails", () => {
+    fs.writeFileSync(path.join(dir, PORT_FILE), "1355");
+    fs.writeFileSync(path.join(dir, "proxy.tls"), "1");
+    fs.writeFileSync(path.join(dir, "proxy.tlds"), "test\n");
+    fs.mkdirSync(path.join(dir, STATE_FILE));
+    expect(() => state.setLanIp("192.168.1.42")).toThrow();
+    expect(fs.readFileSync(path.join(dir, PORT_FILE), "utf-8")).toBe("1355");
+    expect(fs.existsSync(path.join(dir, "proxy.tls"))).toBe(true);
+    expect(fs.readFileSync(path.join(dir, "proxy.tlds"), "utf-8")).toBe("test\n");
+  });
+
+  it("keeps the pid file when writing dormant state fails during idle reset", () => {
+    fs.writeFileSync(path.join(dir, PID_FILE), "4321");
+    fs.writeFileSync(path.join(dir, PORT_FILE), "1355");
+    fs.mkdirSync(path.join(dir, STATE_FILE));
+    expect(() => state.reset({ keepSettings: true })).toThrow();
+    expect(fs.readFileSync(path.join(dir, PID_FILE), "utf-8")).toBe("4321");
+    expect(fs.readFileSync(path.join(dir, PORT_FILE), "utf-8")).toBe("1355");
+  });
+
+  it("round-trips 1,000 long TLDs through the JSON state file", () => {
+    const tlds = Array.from(
+      { length: 1000 },
+      (_, index) => `t${String(index).padStart(4, "0")}${"a".repeat(58)}`
+    );
+    state.publishListener(4321, 1355, "start");
+    state.publish({
+      tls: true,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds,
+      idleExit: 5,
+    });
+    const settings = state.read();
+    expect(settings.port).toBe(1355);
+    expect(settings.tlds).toEqual(tlds);
+    expect(settings.idleExit).toBe(5);
   });
 });
 

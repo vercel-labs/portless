@@ -51,7 +51,7 @@ import {
   IPV6_LOOPBACK_PROXY_HOST,
   getProxyBindTargets,
 } from "./proxy-mode.js";
-import { DEFAULT_TLD, ProxyState, parseTldList, validateTld } from "./proxy-state.js";
+import { DEFAULT_TLD, ProxyState, STATE_FILE, parseTldList, validateTld } from "./proxy-state.js";
 describe("proxy listener interface", () => {
   it("uses only IPv4 and IPv6 loopback in loopback mode", () => {
     expect(getProxyBindTargets("loopback")).toEqual([
@@ -1038,8 +1038,10 @@ describe("inspectProxy", () => {
     state.reset({ keepSettings: true });
 
     expect(fs.existsSync(path.join(tmpDir, "proxy.port"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, STATE_FILE))).toBe(true);
+    expect(state.read()).toMatchObject({ port: null, idlePort: port });
+    expect(state.readLifecycle()).toMatchObject({ state: "dormant", port });
     expect(fs.existsSync(path.join(tmpDir, "proxy.pid"))).toBe(false);
-    expect(fs.readFileSync(path.join(tmpDir, "proxy.idle-port"), "utf-8")).toBe(String(port));
 
     const inspection = await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } });
 

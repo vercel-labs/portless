@@ -18,7 +18,7 @@ import {
 } from "./hosts-sync-auth.js";
 import { COMMAND_NAMES } from "./commands.js";
 import { ensureCerts } from "./certs.js";
-import { DEFAULT_HTTP_REDIRECT_PORT } from "./proxy-state.js";
+import { DEFAULT_HTTP_REDIRECT_PORT, ProxyState } from "./proxy-state.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "../dist/cli.js");
@@ -4835,7 +4835,7 @@ describe("CLI", { timeout: 15_000 }, () => {
           );
           expect(output).not.toContain("Falling back");
           expect(output).not.toContain("already running on port 1355");
-          expect(fs.existsSync(path.join(stateDir, "proxy.port"))).toBe(false);
+          expect(new ProxyState(stateDir).read().port).toBeNull();
           expect(fs.existsSync(path.join(stateDir, "proxy.pid"))).toBe(false);
         }
       } finally {
@@ -4866,7 +4866,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(result.stderr).toContain("spawnSync sudo ENOENT");
         expect(result.stderr).toContain("sudo portless proxy start --https");
         expect(output).not.toContain("Falling back");
-        expect(fs.existsSync(path.join(stateDir, "proxy.port"))).toBe(false);
+        expect(new ProxyState(stateDir).read().port).toBeNull();
         expect(fs.existsSync(path.join(stateDir, "proxy.pid"))).toBe(false);
       } finally {
         cleanupRecordedProxy(stateDir);
@@ -4996,7 +4996,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       try {
         const start = run(["proxy", "start"], { env });
         expect(start.status).toBe(0);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(expected);
+        expect(new ProxyState(tmpDir).read().unprivileged).toBe(expected);
       } finally {
         run(["proxy", "stop", "-p", proxyPort.toString()], { env });
       }
@@ -5104,7 +5104,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(stderr).toContain(`http://myapp.localhost:${proxyPort}`);
         expect(stdout).not.toContain("Running:");
         expect(stdout).not.toContain(`http://myapp.localhost:${proxyPort}`);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.lan"))).toBe(false);
+        expect(new ProxyState(tmpDir).read().lanIp).toBeNull();
       } finally {
         run(["proxy", "stop"], { env });
       }
@@ -6491,7 +6491,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(start.status).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
 
-      expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().unprivileged).toBe(true);
       const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
       expect(log).toContain(`listening on 127.0.0.1:${testPort}`);
       expect(log).toContain("(unprivileged)");
@@ -6506,7 +6506,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(stop.status).toBe(0);
       // Like the TLS and LAN markers, the mode survives a stop so the next
       // auto-start reuses it.
-      expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().unprivileged).toBe(true);
     });
 
     it("preserves unprivileged HTTPS across restart and honors explicit HTTP", async () => {
@@ -6516,7 +6516,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       await waitForHttpHeader(testPort, "X-Portless", "1");
       const stop = run(["proxy", "stop"], { env });
       expect(stop.status, stop.stdout + stop.stderr).toBe(0);
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().tls).toBe(true);
       expect(fs.existsSync(path.join(tmpDir, "proxy.start"))).toBe(false);
 
       const restart = run(["proxy", "start"], { env });
@@ -6539,7 +6539,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       const plain = run(["proxy", "start", "--no-tls"], { env });
       expect(plain.status, plain.stdout + plain.stderr).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().tls).toBe(false);
     }, 30_000);
 
     it("refuses a second proxy on another port in the same state directory", async () => {
@@ -6551,7 +6551,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(second.status).toBe(1);
       expect(second.stderr).toContain(`A proxy is already running on port ${testPort}`);
       expect(fs.readFileSync(path.join(tmpDir, "proxy.pid"), "utf-8")).toBe(pid);
-      expect(fs.readFileSync(path.join(tmpDir, "proxy.port"), "utf-8")).toBe(String(testPort));
+      expect(new ProxyState(tmpDir).read().port).toBe(testPort);
     });
 
     it("uses HTTP for an explicit unprivileged restart after remembered HTTPS", async () => {
@@ -6568,13 +6568,13 @@ describe("CLI", { timeout: 15_000 }, () => {
       const bare = run(["proxy", "start"], { cwd: tmpDir, env });
       expect(bare.status, bare.stdout + bare.stderr).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().tls).toBe(true);
       expect(run(["proxy", "stop"], { cwd: tmpDir, env }).status).toBe(0);
 
       const explicit = run(["proxy", "start", "--unprivileged"], { cwd: tmpDir, env });
       expect(explicit.status, explicit.stdout + explicit.stderr).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().tls).toBe(false);
       const acceptsHttps = await new Promise<boolean>((resolve) => {
         const req = https.get(
           { hostname: "127.0.0.1", port: testPort, rejectUnauthorized: false },
@@ -6605,7 +6605,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       );
       expect(app.status, app.stdout + app.stderr).toBe(0);
       expect(app.stdout).toContain("APP_STARTED");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().tls).toBe(false);
     });
 
     it.each([
@@ -6632,9 +6632,11 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(app.status, app.stdout + app.stderr).toBe(0);
         expect(app.stdout).toContain("APP_STARTED");
         expect(app.stderr).toContain(`http://myapp.localhost:${testPort}`);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(false);
-        expect(fs.readFileSync(path.join(tmpDir, "proxy.port"), "utf-8")).toBe(String(testPort));
+        expect(new ProxyState(tmpDir).read()).toMatchObject({
+          tls: false,
+          unprivileged: false,
+          port: testPort,
+        });
       }
     );
 
@@ -6677,8 +6679,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(app.status, app.stdout + app.stderr).toBe(0);
         expect(app.stderr).toContain("Starting proxy");
         expect(app.stdout).toContain("APP_STARTED");
-        expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(true);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(true);
+        expect(new ProxyState(tmpDir).read()).toMatchObject({ unprivileged: true, tls: true });
         const commands = fs.readFileSync(log, "utf-8");
         expect(commands).not.toContain("security add-trusted-cert");
         expect(commands).not.toContain("sudo ");
@@ -6693,7 +6694,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       });
       expect(start.status).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().unprivileged).toBe(true);
     });
 
     it("serves plain HTTP in unprivileged mode unless HTTPS is explicit", async () => {
@@ -6702,7 +6703,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       });
       expect(start.status).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().tls).toBe(false);
       expect(fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8")).toContain(
         `HTTP proxy listening on 127.0.0.1:${testPort}`
       );
@@ -6714,7 +6715,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       });
       expect(start.status).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().tls).toBe(true);
       expect(start.stdout + start.stderr).not.toContain("Adding CA to system trust store");
     }, 30_000);
 
@@ -6814,7 +6815,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
       expect(log).toContain(`listening on 127.0.0.1:${testPort}`);
       expect(log).not.toContain("unprivileged");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().unprivileged).toBe(false);
     });
 
     it("accepts connections on IPv6 loopback when available", async (ctx) => {
@@ -7063,10 +7064,14 @@ describe("CLI", { timeout: 15_000 }, () => {
       process.kill(firstPid, "SIGTERM");
       await waitForProxyStop(testPort);
 
-      expect(fs.existsSync(path.join(tmpDir, "proxy.port"))).toBe(false);
-      expect(fs.readFileSync(path.join(tmpDir, "proxy.idle-port"), "utf-8")).toBe(String(testPort));
-      expect(fs.readFileSync(path.join(tmpDir, "proxy.idle-exit"), "utf-8")).toBe("1");
-      expect(fs.readFileSync(path.join(tmpDir, "proxy.tlds"), "utf-8")).toContain("test");
+      const state = new ProxyState(tmpDir);
+      expect(state.read()).toMatchObject({
+        port: null,
+        idlePort: testPort,
+        idleExit: 1,
+        tlds: ["test"],
+      });
+      expect(state.readLifecycle()).toMatchObject({ state: "dormant", port: testPort });
       const doctor = run(["doctor", "--json"], { env: bareEnv });
       expect(doctor.status, doctor.stdout + doctor.stderr).toBe(0);
       expect(JSON.parse(doctor.stdout)).toMatchObject({
@@ -7152,8 +7157,11 @@ describe("CLI", { timeout: 15_000 }, () => {
         process.kill(appAPid, "SIGTERM");
         await waitForProxyStop(testPort);
 
-        expect(fs.existsSync(path.join(dirA, "proxy.port"))).toBe(false);
-        expect(fs.readFileSync(path.join(dirA, "proxy.idle-port"), "utf-8")).toBe(String(testPort));
+        expect(new ProxyState(dirA).read()).toMatchObject({ port: null, idlePort: testPort });
+        expect(new ProxyState(dirA).readLifecycle()).toMatchObject({
+          state: "dormant",
+          port: testPort,
+        });
 
         const startB = run(["proxy", "start", "-p", String(testPort)], {
           env: baseEnv({ PORTLESS_STATE_DIR: dirB, PORTLESS_PORT: String(testPort) }),
@@ -7194,7 +7202,7 @@ describe("CLI", { timeout: 15_000 }, () => {
 
       await delay(2500);
       expect(await proxyAnswers(testPort)).toBe(true);
-      expect(fs.existsSync(path.join(tmpDir, "proxy.idle-exit"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().idleExit).toBe(0);
     }, 20_000);
 
     it("ignores PORTLESS_IDLE_EXIT_AFTER when PORTLESS_IDLE_EXIT=0", async () => {
@@ -7505,7 +7513,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
       expect(log).toContain(`listening on 0.0.0.0:${testPort}`);
       expect(log).toContain("(all interfaces)");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.bind-all"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().bindAll).toBe(true);
       expect(start.stdout).toContain("Listening on all interfaces");
       const json = JSON.parse(run(["proxy", "status", "--json"], { env: proxyEnv() }).stdout);
       expect(json.bindAll).toBe(true);
@@ -7573,7 +7581,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         });
         expect(start.status, start.stdout + start.stderr).toBe(0);
         await waitForHttpHeader(testPort, "X-Portless", "1");
-        expect(fs.readFileSync(path.join(tmpDir, "proxy.redirect-port"), "utf-8")).toBe("0");
+        expect(new ProxyState(tmpDir).read().httpRedirectPort).toBeNull();
         const json = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
         expect(json.httpRedirectPort).toBeNull();
       } finally {
