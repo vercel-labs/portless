@@ -96,7 +96,9 @@ function proxyStartExposesNetwork(args: Json, tokens: readonly string[]): boolea
   try {
     const cwd = typeof args.cwd === "string" && args.cwd.length > 0 ? args.cwd : undefined;
     const persisted = readProxySettings(resolveEffectiveStateDir(cwd));
-    const request: ProxyStartRequest = { ...parseProxyEnvRequest() };
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.PORTLESS_IDLE_EXIT_AFTER;
+    const request: ProxyStartRequest = { ...parseProxyEnvRequest(env) };
     if (args.lan === true) request.lanMode = true;
     if (args.bindAll === true) request.bindAll = true;
     if (flagAt(tokens, "--lan") >= 0) request.lanMode = true;

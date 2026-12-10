@@ -348,6 +348,23 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
       <td>`80`</td>
     </tr>
     <tr>
+      <td>`PORTLESS_IDLE_EXIT`</td>
+      <td>
+        Set to `1` to stop the proxy after the last app exits (5 seconds by default, or the
+        remembered wait; same as `--idle-exit`). Set to `0` to turn it off, even when
+        `PORTLESS_IDLE_EXIT_AFTER` is set.
+      </td>
+      <td>off</td>
+    </tr>
+    <tr>
+      <td>`PORTLESS_IDLE_EXIT_AFTER`</td>
+      <td>
+        Seconds to wait before an idle exit, from `1` to `2147483` (same as `--idle-exit-after`).
+        Requires idle exit to be enabled.
+      </td>
+      <td>`5`</td>
+    </tr>
+    <tr>
       <td>`PORTLESS_STATE_DIR`</td>
       <td>Override the state directory</td>
       <td>`~/.portless`</td>
@@ -445,7 +462,7 @@ Portless also sets variables in the child process. `PORT` and `HOST` carry the a
 
 ## State directory
 
-Portless stores state (routes, PID file, port file, TLS marker) in `~/.portless` on all platforms. Override with `PORTLESS_STATE_DIR`. When the proxy runs under sudo, portless resolves this path from the invoking user's home, so the proxy and unprivileged app processes share the same route registrations.
+Portless stores state (routes, PID file, proxy state, and certificates) in `~/.portless` on all platforms. Override with `PORTLESS_STATE_DIR`. When the proxy runs under sudo, portless resolves this path from the invoking user's home, so the proxy and unprivileged app processes share the same route registrations.
 
 ## State files
 
@@ -470,35 +487,18 @@ Portless stores state (routes, PID file, port file, TLS marker) in `~/.portless`
       <td>PID of the running proxy</td>
     </tr>
     <tr>
-      <td>`proxy.port`</td>
-      <td>Port the proxy is listening on</td>
+      <td>`proxy.state.json`</td>
+      <td>
+        Records the proxy lifecycle state and its settings. The state is `running`, `dormant` after
+        an idle exit, or `stopped` when sticky preferences remain. It stores the port, active
+        session settings (TLS, custom certificate and key paths, TLDs, LAN IP, bind mode, HTTP
+        redirect port), and sticky preferences (`unprivileged`, `bindAll`, `idleExit`). Legacy
+        `proxy.*` marker files are read on upgrade and migrated on the next write.
+      </td>
     </tr>
     <tr>
       <td>`proxy.log`</td>
       <td>Proxy daemon log output</td>
-    </tr>
-    <tr>
-      <td>`proxy.lan`</td>
-      <td>Remembers LAN mode and stores the last known LAN IP</td>
-    </tr>
-    <tr>
-      <td>`proxy.bind-all`</td>
-      <td>Remembers bind-all mode across restarts until `PORTLESS_BIND_ALL=0` clears it</td>
-    </tr>
-    <tr>
-      <td>`proxy.bind`</td>
-      <td>
-        Where the proxy listener binds: `loopback` for `127.0.0.1` and `::1`, or `wildcard` for
-        `0.0.0.0` and `::`. A proxy started before this file existed is inferred from `proxy.lan`,
-        `proxy.bind-all`, and `proxy.unprivileged`. Cleared when the proxy stops.
-      </td>
-    </tr>
-    <tr>
-      <td>`proxy.redirect-port`</td>
-      <td>
-        HTTP port that redirects to HTTPS, or `0` when the listener is off. Cleared when the port is
-        the default, the proxy runs without HTTPS, or the proxy stops normally.
-      </td>
     </tr>
   </tbody>
 </table>

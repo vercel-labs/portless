@@ -56,6 +56,7 @@ To use the proxy whenever you run `npm run dev`, prefix the command in your `dev
 | Name a server that's already running | With the proxy running, use [`portless alias api 8080`](https://portless.sh/commands#alias-static-routes) for a local HTTP server on port 8080. See [Docker Compose](https://portless.sh/commands#docker-compose) for Compose services. |
 | Look up app URLs                     | Use [`portless list`](https://portless.sh/commands#list-routes) to see active routes or [`portless get myapp`](https://portless.sh/commands#get-a-service-url) to print a URL by name.                                                  |
 | Open a dev server on another device  | Use [LAN mode](https://portless.sh/commands#lan-mode) on macOS or Linux, or share through [a tunnel](https://portless.sh/commands#run-an-app) such as [localtunnel](https://portless.sh/commands#share-with-localtunnel).               |
+| Stop the proxy when idle             | Start with [`portless proxy start --idle-exit`](https://portless.sh/commands#idle-exit) or `PORTLESS_IDLE_EXIT=1` to stop the proxy after the last app exits.                                                                           |
 
 Run [`portless doctor`](https://portless.sh/commands#doctor) if a URL doesn't load. If a route hostname will not resolve, the command that registered it warns and points to [`portless hosts sync`](https://portless.sh/commands#hosts).
 

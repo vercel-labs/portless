@@ -62,6 +62,7 @@ import {
 } from "./lan.js";
 import {
   generateHostsSyncToken,
+  readHostsSyncToken,
   removeHostsSyncToken,
   writeHostsSyncToken,
 } from "./hosts-sync-auth.js";
@@ -191,11 +192,14 @@ import {
 import {
   DEFAULT_HTTP_REDIRECT_PORT,
   DEFAULT_TLD,
+  MAX_IDLE_EXIT_SECONDS,
   PID_FILE,
   ProxyState,
   START_FILE,
+  hasRecoverableSession,
   matchedTld,
   normalizeTlds,
+  parseIdleExitSeconds,
   parseTldList,
   type ProxySettings,
 } from "./proxy-state.js";
@@ -204,12 +208,16 @@ import {
   getProxyBindTargets,
   isMdnsAnnouncedHostname,
   needsLoopbackPeerGuard,
+  needsManagedCaTrust,
   parseProxyEnvRequest,
   resolveProxyMode,
   selectAppTlds,
+  stickyDisableEnv,
+  usesManagedCa,
   type ProxyStartRequest,
   type ResolvedProxyMode,
 } from "./proxy-mode.js";
+import { MAX_LEASES, createIdleExitTracker, holdProxyLease } from "./idle-exit.js";
 import { openTrustedStateDir, type TrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
 import {
   attemptCATrustRemovalForCleanup,
@@ -318,7 +326,7 @@ function getProxyConfigMismatchMessages(
   desiredMode: ResolvedProxyMode,
   runningSettings: ProxySettings,
   request: ProxyStartRequest,
-  options: { allowSubsetTlds?: boolean } = {}
+  options: { allowSubsetTlds?: boolean; checkIdleExit?: boolean } = {}
 ): string[] {
   const messages: string[] = [];
   const runningLanMode = runningSettings.lanIp !== null;
@@ -393,13 +401,34 @@ function getProxyConfigMismatchMessages(
     );
   }
 
+  if (
+    options.checkIdleExit &&
+    (request.idleExit !== undefined || request.idleExitAfter !== undefined) &&
+    desiredMode.idleExit !== runningSettings.idleExit
+  ) {
+    if (desiredMode.idleExit > 0 && runningSettings.idleExit === 0) {
+      messages.push(
+        `requested idle exit after ${desiredMode.idleExit}s, but the running proxy has idle exit disabled`
+      );
+    } else if (desiredMode.idleExit === 0 && runningSettings.idleExit > 0) {
+      messages.push(
+        `requested idle exit disabled, but the running proxy stops after ${runningSettings.idleExit}s idle`
+      );
+    } else {
+      messages.push(
+        `requested idle exit after ${desiredMode.idleExit}s, but the running proxy stops after ${runningSettings.idleExit}s idle`
+      );
+    }
+  }
+
   return messages;
 }
 
 function printProxyConfigMismatch(
   runningPort: number,
   desiredMode: ResolvedProxyMode,
-  messages: string[]
+  messages: string[],
+  persisted?: Pick<ProxySettings, "unprivileged" | "bindAll" | "idleExit">
 ): never {
   const needsSudo =
     desiredMode.elevation !== "never" && !isWindows && runningPort < PRIVILEGED_PORT_THRESHOLD;
@@ -412,7 +441,7 @@ function printProxyConfigMismatch(
   }
   console.error(chalk.blue("Stop it first, then restart with the desired settings:"));
   console.error(chalk.cyan(`  ${needsSudo ? "sudo " : ""}portless proxy stop${portFlag}`));
-  console.error(chalk.cyan(`  ${formatProxyStartCommand(desiredMode)}`));
+  console.error(chalk.cyan(`  ${formatProxyStartCommand(desiredMode, persisted)}`));
   process.exit(1);
 }
 
@@ -458,19 +487,29 @@ function modeStartArgs(
     unprivileged: mode.unprivileged,
     bindAll: mode.bindAll,
     httpRedirectPort: mode.httpRedirectPort,
+    idleExit: mode.idleExit,
     ...overrides,
   }).args;
 }
 
 /** The command that starts the proxy exactly as `mode` decided, for copy and paste. */
-function formatProxyStartCommand(mode: ResolvedProxyMode): string {
+function formatProxyStartCommand(
+  mode: ResolvedProxyMode,
+  persisted?: Pick<ProxySettings, "unprivileged" | "bindAll" | "idleExit">
+): string {
   const needsSudo =
     mode.elevation !== "never" && !isWindows && mode.port < PRIVILEGED_PORT_THRESHOLD;
+  const envOverrides = stickyDisableEnv(mode, persisted);
   const args = modeStartArgs(mode, {
     includePort: mode.port !== getDefaultPort(mode.tls),
     proxyPort: mode.port,
   });
-  return `${needsSudo ? "sudo " : ""}portless proxy start${args.length > 0 ? ` ${args.join(" ")}` : ""}`;
+  const baseCommand = `portless proxy start${args.length > 0 ? ` ${args.join(" ")}` : ""}`;
+  if (envOverrides.length === 0) return `${needsSudo ? "sudo " : ""}${baseCommand}`;
+  if (isWindows) {
+    return `${envOverrides.map((entry) => `$env:${entry}`).join("; ")}; ${baseCommand}`;
+  }
+  return `${needsSudo ? "sudo env " : ""}${envOverrides.join(" ")} ${baseCommand}`;
 }
 
 /** The TLDs PORTLESS_TLD asks for, or undefined when it is unset or invalid. */
@@ -895,6 +934,7 @@ async function startProxyServer(options: {
 
   const proxyPort = mode.port;
   const tld = mode.tld;
+  const idleExitSeconds = mode.idleExit;
   const tlds = mode.tlds;
   const isTls = !!tlsMode;
   const customCert = tlsMode !== undefined && tlsMode !== "managed";
@@ -918,6 +958,36 @@ async function startProxyServer(options: {
   let cachedRoutes: RouteMapping[] = [];
   let routesMtimeMs = -1;
   let routesReloadWarningShown = false;
+  let idleExitRoutesWarningShown = false;
+
+  const idleExit =
+    idleExitSeconds > 0
+      ? createIdleExitTracker({
+          graceMs: idleExitSeconds * 1000,
+          hasLiveRoutes: () => {
+            try {
+              const live = store.loadRoutes().length > 0;
+              idleExitRoutesWarningShown = false;
+              return live;
+            } catch (err) {
+              if (!idleExitRoutesWarningShown) {
+                idleExitRoutesWarningShown = true;
+                const message = err instanceof Error ? err.message : String(err);
+                console.warn(
+                  colors.yellow(`Could not read routes for idle exit, staying up: ${message}`)
+                );
+              }
+              return true;
+            }
+          },
+          onIdle: () => {
+            console.log(colors.yellow(`No apps for ${idleExitSeconds}s, stopping (idle exit)`));
+            cleanup("idle");
+          },
+        })
+      : null;
+  const pinIdleExitForAliases = () =>
+    idleExit?.setPinned(cachedRoutes.some((route) => route.pid === 0));
 
   const getRoutesMtimeMs = (): number => {
     try {
@@ -994,6 +1064,7 @@ async function startProxyServer(options: {
       cachedRoutes = store.loadTrustedRoutes();
       routesMtimeMs = mtimeMs;
       routesReloadWarningShown = false;
+      pinIdleExitForAliases();
       if (autoSyncHosts) {
         syncHostsAndLatch(cachedRoutes.map((r) => r.hostname));
       }
@@ -1054,6 +1125,7 @@ async function startProxyServer(options: {
       onHostsSyncRequest,
       hostsSyncToken,
       tls: tlsOptions,
+      ...(idleExit ? { onLeaseRequest: (lease) => idleExit.lease(lease) } : {}),
     });
   const server = createServer();
   const additionalServers = new Set<ReturnType<typeof createProxyServer>>();
@@ -1198,18 +1270,26 @@ async function startProxyServer(options: {
     state.publish({
       tls: isTls,
       customCert,
+      customCertPath: mode.customCertPath,
+      customKeyPath: mode.customKeyPath,
       unprivileged: mode.unprivileged,
       bindAll: mode.bindAll,
       bind: mode.bind,
       lanIp: activeLanIp,
       tlds,
       httpRedirectPort: redirectUnavailable ? null : mode.httpRedirectPort,
+      idleExit: idleExitSeconds,
     });
     console.log(
       colors.green(
         `${proto} proxy listening on ${formatBindEndpoint(primaryBindTarget.host, proxyPort)}${tldLabel}${modeLabel}`
       )
     );
+    if (idleExitSeconds > 0) {
+      console.log(colors.gray(`Idle exit: stops ${idleExitSeconds}s after the last app exits`));
+      pinIdleExitForAliases();
+      idleExit?.start();
+    }
     if (activeLanIp) {
       void syncMdns();
       console.log(chalk.green(`LAN mode: ${activeLanIp}`));
@@ -1233,29 +1313,34 @@ async function startProxyServer(options: {
 
   // Cleanup on exit
   let exiting = false;
-  const cleanup = () => {
+  const cleanup = (reason: "stop" | "idle" = "stop") => {
     if (exiting) return;
     exiting = true;
+    idleExit?.closeAll();
     stopWatchingRoutes();
     if (lanMonitor) lanMonitor.stop();
     const stopMdns = reconcileMdns(null, [], proxyPort);
     closeAuxiliaryServers();
-    state.clearPid();
-    state.clearPort();
-    state.reset();
+    if (reason === "idle") {
+      state.reset({ keepSettings: true });
+    } else {
+      state.clearPid();
+      state.clearPort();
+      state.reset();
+    }
     removeHostsSyncToken(store.dir);
+    const closeServer = new Promise<void>((resolve) => server.close(() => resolve()));
     if (autoSyncHosts) {
       const result = cleanHostsFile();
       if (result.block === "malformed") console.warn(colors.yellow(malformedHostsMessage()));
     }
-    const closeServer = new Promise<void>((resolve) => server.close(() => resolve()));
     void Promise.all([stopMdns, closeServer]).finally(() => process.exit(0));
     // Force exit after a short timeout in case connections don't drain
     setTimeout(() => process.exit(0), EXIT_TIMEOUT_MS).unref();
   };
 
-  process.on("SIGINT", cleanup);
-  process.on("SIGTERM", cleanup);
+  process.on("SIGINT", () => cleanup("stop"));
+  process.on("SIGTERM", () => cleanup("stop"));
 
   console.log(colors.cyan("\nProxy is running. Press Ctrl+C to stop.\n"));
   console.log(colors.gray(`Routes file: ${store.getRoutesPath()}`));
@@ -1505,7 +1590,10 @@ async function stopProxy(store: RouteStore, proxyPort: number, _tls: boolean): P
       case "corrupt":
         console.error(colors.red("Corrupted PID file. Removing it."));
         state.clearPid();
-        state.reset();
+        if (!(await isProxyRunning(proxyPort))) {
+          state.clearPort();
+          state.reset();
+        }
         return true;
       case "dead":
         console.log(colors.yellow("Proxy process is no longer running. Cleaning up stale files."));
@@ -1707,7 +1795,42 @@ function resolveProxyDesiredState(persisted: ProxySettings): ProxyDesiredState {
  */
 function resolveProxyStart(request: ProxyStartRequest, stateDir: string): ResolvedProxyMode {
   const persisted = new ProxyState(stateDir).read();
-  return resolveProxyMode(request, persisted, { recoverCrashedState: persisted.port !== null });
+  return resolveProxyMode(request, persisted, {
+    recoverCrashedState: hasRecoverableSession(persisted),
+  });
+}
+
+function failLeaseLimit(): never {
+  console.error(
+    colors.red(
+      `Error: Proxy reached its idle-exit lease limit (${MAX_LEASES} active sessions). Stop another app or disable idle exit with PORTLESS_IDLE_EXIT=0.`
+    )
+  );
+  process.exit(1);
+}
+
+/**
+ * Hold a proxy lease for this process when the proxy may idle exit. Returns
+ * false when the caller should start a fresh proxy because the one answering
+ * is shutting down and no longer usable.
+ */
+async function acquireProxyLease(
+  inspection: Pick<ProxyInspection, "port" | "settings" | "stateDir">
+): Promise<boolean> {
+  if (inspection.stateDir === null || inspection.settings.idleExit === 0) return true;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (!(await isProxyRunning(inspection.port))) return false;
+    }
+    const token = readHostsSyncToken(inspection.stateDir);
+    if (!token) return true;
+    const lease = await holdProxyLease(inspection.port, inspection.settings.tls, token);
+    if (lease === "full") failLeaseLimit();
+    if (lease === "unreachable") return false;
+    if (lease !== "closing") return true;
+  }
+  return false;
 }
 
 /**
@@ -1715,25 +1838,39 @@ function resolveProxyStart(request: ProxyStartRequest, stateDir: string): Resolv
  * owns the port, or when the child exits with an error of its own.
  */
 async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsureProxyResult> {
-  const inspection = await inspectProxy();
-  if (inspection.running) return { started: false };
+  let inspection = await inspectProxy();
+  if (inspection.running) {
+    if (await acquireProxyLease(inspection)) {
+      return { started: false };
+    }
+    inspection = await inspectProxy();
+  }
 
-  const startMode = resolveProxyStart(desired.request, inspection.stateDir ?? resolveStateDir());
-  const targetCheck =
-    startMode.port === inspection.intendedPort
+  const stateDir = inspection.stateDir ?? resolveStateDir();
+  const persisted = new ProxyState(stateDir).read();
+  const startMode = resolveProxyStart(desired.request, stateDir);
+  const targetCheck = inspection.running
+    ? inspection
+    : startMode.port === inspection.intendedPort
       ? inspection
       : await inspectProxy({ port: startMode.port, request: desired.request });
-  if (targetCheck.running) return { started: true, state: await discoverState() };
-  if (targetCheck.occupantIsPortless !== null) {
+  if (targetCheck.running) {
+    if (await acquireProxyLease(targetCheck)) {
+      return { started: true, state: await discoverState() };
+    }
+  } else if (targetCheck.occupantIsPortless !== null) {
     printPortOccupied(startMode.port, targetCheck.occupantPid, targetCheck.occupantIsPortless);
   }
 
   const needsSudo = await proxyPortNeedsElevation(startMode);
-  const manualStartCommand = formatProxyStartCommand(startMode);
-  const fallbackStartCommand = formatProxyStartCommand({
-    ...startMode,
-    port: FALLBACK_PROXY_PORT,
-  });
+  const manualStartCommand = formatProxyStartCommand(startMode, persisted);
+  const fallbackStartCommand = formatProxyStartCommand(
+    {
+      ...startMode,
+      port: FALLBACK_PROXY_PORT,
+    },
+    persisted
+  );
 
   const isInteractive = !!process.stdin.isTTY && !process.env.CI;
 
@@ -1796,6 +1933,12 @@ async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsurePro
     return { started: false };
   }
 
+  if (discovered.idleExit > 0) {
+    const token = readHostsSyncToken(discovered.dir);
+    if (token && (await holdProxyLease(discovered.port, discovered.tls, token)) === "full") {
+      failLeaseLimit();
+    }
+  }
   return { started: true, state: discovered };
 }
 
@@ -2034,7 +2177,7 @@ async function runApp(
       { allowSubsetTlds: true }
     );
     if (mismatchMessages.length > 0) {
-      printProxyConfigMismatch(proxyPort, desired.mode, mismatchMessages);
+      printProxyConfigMismatch(proxyPort, desired.mode, mismatchMessages, runningSettings);
     }
     lanMode = runningSettings.lanIp !== null;
     lanIp = runningSettings.lanIp;
@@ -2534,6 +2677,8 @@ const PROXY_START_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
   "--no-tls": "boolean",
   "--no-http-redirect": "boolean",
   "--redirect-port": "value",
+  "--idle-exit": "boolean",
+  "--idle-exit-after": "value",
   "--wildcard": "boolean",
   "--cert": "value",
   "--key": "value",
@@ -2578,7 +2723,11 @@ function buildCompletionSpec(): CompletionSpec {
         subcommandFlags: {
           install: [
             ...Object.keys(PROXY_START_FLAG_SPEC).filter(
-              (flag) => flag !== "--foreground" && flag !== "--skip-trust"
+              (flag) =>
+                flag !== "--foreground" &&
+                flag !== "--skip-trust" &&
+                flag !== "--idle-exit" &&
+                flag !== "--idle-exit-after"
             ),
             "--state-dir",
           ],
@@ -2998,9 +3147,11 @@ platform.
 `);
 }
 
-/** Trust the generated CA after auto-start unless the proxy runs in unprivileged mode. */
+/** Trust the generated CA after auto-start unless the proxy uses a custom cert or unprivileged mode. */
 async function trustProxyCaIfAllowed(dir: string, tls: boolean): Promise<void> {
-  if (!tls || new ProxyState(dir).readUnprivileged()) return;
+  if (!tls) return;
+  const settings = new ProxyState(dir).read();
+  if (!needsManagedCaTrust({ ...settings, tls })) return;
   const trust = inspectTrust(dir);
   if (trust.stores.system === "untrusted" || trust.stores.browser === "untrusted") {
     await handleTrust();
@@ -4368,14 +4519,14 @@ async function handleDoctor(args: string[]): Promise<void> {
   const proxyState = new ProxyState(stateDir);
   const proxyRunning = inspection.running;
   const foreignPortlessOccupant = !proxyRunning && inspection.occupantIsPortless === true;
-  const hasPortFile = settings.port !== null;
-  const configuredTls = hasPortFile ? settings.tls : !isHttpsEnvDisabled();
-  const configuredPort = hasPortFile ? inspection.port : getDefaultPort(configuredTls);
+  const hasSavedSession = hasRecoverableSession(settings);
+  const configuredTls = hasSavedSession ? settings.tls : !isHttpsEnvDisabled();
+  const configuredPort = hasSavedSession ? inspection.port : getDefaultPort(configuredTls);
   const portListening = !proxyRunning && inspection.occupantIsPortless === false;
-  const stateKnown = proxyRunning || foreignPortlessOccupant || hasPortFile;
+  const stateKnown = proxyRunning || foreignPortlessOccupant || hasSavedSession;
   const proxyPort = stateKnown ? inspection.port : configuredPort;
   const proxyTls = stateKnown ? settings.tls : configuredTls;
-  const currentProxyStateIsHttp = (proxyRunning || portListening || hasPortFile) && !proxyTls;
+  const currentProxyStateIsHttp = (proxyRunning || portListening || hasSavedSession) && !proxyTls;
   const proxyUsesCustomCert = proxyTls && settings.customCert;
   const stateExists = fs.existsSync(stateDir);
   const recordedLanIp = proxyRunning ? settings.lanIp : null;
@@ -4727,6 +4878,8 @@ ${colors.bold("Usage:")}
   ${colors.cyan("portless proxy start --cert <path> --key <path>")}  Use a custom certificate and key
   ${colors.cyan("portless proxy start --lan --ip <address>")}  Pin the LAN IP
   ${colors.cyan("portless proxy start --skip-trust")}   Do not add the CA to the system trust store
+  ${colors.cyan("portless proxy start --idle-exit")}    Stop after the last app exits (default 5s, or saved wait)
+  ${colors.cyan("portless proxy start --idle-exit --idle-exit-after 60")}  Wait 60s instead
   ${colors.cyan("portless proxy start --tld test")}     Use .test instead of .localhost
   ${colors.cyan("portless proxy start --tld localhost --tld test")}  Serve both TLDs
   ${colors.cyan("portless proxy start --tld dev.example.com")}  Use a multi-segment TLD (production parity)
@@ -4746,6 +4899,7 @@ ${colors.bold("Status (--json):")}
   unprivileged       true when the proxy takes its port without sudo
   bindAll            true when the proxy listens on all interfaces
   httpRedirectPort   Port that redirects HTTP to HTTPS, or null when off
+  idleExit           Seconds without apps before an idle exit, or null when off
   stateDir           State directory (holds ca.pem when HTTPS is on)
   occupantPid        Process holding the port when it is not a portless proxy
   occupantIsPortless true, false, or null when the port is free
@@ -4800,7 +4954,14 @@ ${colors.bold("Unprivileged mode (--unprivileged):")}
 ${colors.bold("HTTP redirect (--redirect-port, --no-http-redirect):")}
   With HTTPS, the proxy answers plain HTTP on port 80 by redirecting to
   HTTPS. --redirect-port moves that listener and --no-http-redirect turns it
-  off. A stopped proxy forgets both, so the next start redirects on port 80.
+  off. portless proxy stop forgets both, so the next start redirects on port 80.
+
+${colors.bold("Idle exit (--idle-exit, --idle-exit-after):")}
+  Stops the proxy after the last app exits, waiting 5 seconds by default,
+  the remembered wait in proxy.state.json, or the given number of seconds
+  (1 to ${MAX_IDLE_EXIT_SECONDS}). Idle exit keeps port, TLS, TLD, LAN,
+  and redirect settings so the next portless run returns on the same URLs.
+  Stopped proxies keep the mode and wait; use PORTLESS_IDLE_EXIT=0 to switch back.
 `);
 }
 
@@ -4873,6 +5034,7 @@ async function handleProxyStatus(args: string[]): Promise<void> {
         `  HTTP redirect port: ${status.httpRedirectPort === null ? "disabled" : status.httpRedirectPort}`
       );
     }
+    console.log(`  Idle exit: ${status.idleExit === null ? "off" : `${status.idleExit}s`}`);
   }
   console.log(`  State directory: ${status.stateDir ?? "unknown"}`);
 }
@@ -4908,10 +5070,26 @@ async function handleProxy(args: string[]): Promise<void> {
 
     if (explicitPort !== undefined) {
       const dir = resolveStateDir();
+      const persisted = new ProxyState(dir).read();
+      if (
+        persisted.pid === null &&
+        persisted.port === null &&
+        persisted.idlePort === explicitPort
+      ) {
+        new ProxyState(dir).reset();
+        console.log(colors.yellow("Proxy is not running."));
+        return;
+      }
       const store = new RouteStore(dir);
       if (!(await stopProxy(store, explicitPort, false))) process.exitCode = 1;
     } else {
       const { dir, port, tls } = await discoverState();
+      const persisted = new ProxyState(dir).read();
+      if (persisted.pid === null && persisted.port === null && persisted.idlePort !== null) {
+        new ProxyState(dir).reset();
+        console.log(colors.yellow("Proxy is not running."));
+        return;
+      }
       const store = new RouteStore(dir);
       if (!(await stopProxy(store, port, tls))) process.exitCode = 1;
     }
@@ -4937,8 +5115,10 @@ async function handleProxy(args: string[]): Promise<void> {
   }
   const hasNoTls = startFlags.has("--no-tls") || (!hasHttpsFlag && isHttpsEnvDisabled());
 
-  const customCertPath = startFlags.value("--cert") ?? null;
-  const customKeyPath = startFlags.value("--key") ?? null;
+  const certFlag = startFlags.value("--cert");
+  const keyFlag = startFlags.value("--key");
+  const customCertPath = certFlag === undefined ? null : path.resolve(certFlag);
+  const customKeyPath = keyFlag === undefined ? null : path.resolve(keyFlag);
   if (!customCertPath !== !customKeyPath) {
     throw new UsageError("--cert and --key must be used together.");
   }
@@ -4986,6 +5166,19 @@ async function handleProxy(args: string[]): Promise<void> {
     cliHttpRedirect = redirectPort;
   }
 
+  const idleExitAfterValue = startFlags.value("--idle-exit-after");
+  let cliIdleExitAfter: number | undefined;
+  if (idleExitAfterValue !== undefined) {
+    const parsed = parseIdleExitSeconds(idleExitAfterValue);
+    if (parsed === null) {
+      throw new UsageError(
+        `Invalid --idle-exit-after value "${idleExitAfterValue}". Use a whole number of seconds from 1 to ${MAX_IDLE_EXIT_SECONDS}.`,
+        ["See: portless proxy start --help"]
+      );
+    }
+    cliIdleExitAfter = parsed;
+  }
+
   let request: ProxyStartRequest;
   try {
     request = {
@@ -4998,6 +5191,8 @@ async function handleProxy(args: string[]): Promise<void> {
       ...(startFlags.has("--bind-all") ? { bindAll: true } : {}),
       ...(startFlags.has("--wildcard") ? { useWildcard: true } : {}),
       ...(cliHttpRedirect !== undefined ? { httpRedirect: cliHttpRedirect } : {}),
+      ...(startFlags.has("--idle-exit") ? { idleExit: true } : {}),
+      ...(cliIdleExitAfter !== undefined ? { idleExitAfter: cliIdleExitAfter } : {}),
     };
   } catch (err) {
     console.error(colors.red(`Error: ${(err as Error).message}`));
@@ -5011,9 +5206,16 @@ async function handleProxy(args: string[]): Promise<void> {
   const persisted = new ProxyState(stateDir).read();
   const effectiveRequest =
     !hasExplicitPort && inspection.running ? { ...request, port: inspection.port } : request;
-  const desiredMode = resolveProxyMode(effectiveRequest, persisted, {
-    recoverCrashedState: !hasExplicitPort && !inspection.running && persisted.port !== null,
-  });
+  let desiredMode: ResolvedProxyMode;
+  try {
+    desiredMode = resolveProxyMode(effectiveRequest, persisted, {
+      recoverCrashedState:
+        !hasExplicitPort && !inspection.running && hasRecoverableSession(persisted),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new UsageError(message, ["See: portless proxy start --help"]);
+  }
   let lanIp: string | null = desiredMode.lanIpExplicit ? desiredMode.lanIp : null;
 
   const savedPort = persisted.port;
@@ -5094,9 +5296,11 @@ async function handleProxy(args: string[]): Promise<void> {
         : await inspectProxy({ port: desiredMode.port, request });
   if (targetInspect.running) {
     const runningPort = targetInspect.port;
-    const mismatchMessages = getProxyConfigMismatchMessages(desiredMode, persisted, request);
+    const mismatchMessages = getProxyConfigMismatchMessages(desiredMode, persisted, request, {
+      checkIdleExit: true,
+    });
     if (mismatchMessages.length > 0) {
-      printProxyConfigMismatch(runningPort, desiredMode, mismatchMessages);
+      printProxyConfigMismatch(runningPort, desiredMode, mismatchMessages, persisted);
     }
     if (isForeground) {
       return;
@@ -5180,7 +5384,7 @@ async function handleProxy(args: string[]): Promise<void> {
         proxyPort: desiredMode.port,
       }),
     ];
-    const recoveryCommand = formatProxyStartCommand(desiredMode);
+    const recoveryCommand = formatProxyStartCommand(desiredMode, persisted);
 
     console.log(
       colors.yellow(`Port ${desiredMode.port} requires elevated privileges. Requesting sudo...`)
@@ -5238,20 +5442,22 @@ async function handleProxy(args: string[]): Promise<void> {
   let tlsMode: { cert: Buffer; key: Buffer } | "managed" | undefined;
   if (desiredMode.tls) {
     store.ensureDir();
-    if (customCertPath && customKeyPath) {
+    const effectiveCertPath = desiredMode.customCertPath;
+    const effectiveKeyPath = desiredMode.customKeyPath;
+    if (effectiveCertPath && effectiveKeyPath) {
       try {
-        const cert = fs.readFileSync(customCertPath);
-        const key = fs.readFileSync(customKeyPath);
+        const cert = fs.readFileSync(effectiveCertPath);
+        const key = fs.readFileSync(effectiveKeyPath);
 
         const certStr = cert.toString("utf-8");
         const keyStr = key.toString("utf-8");
         if (!certStr.includes("-----BEGIN CERTIFICATE-----")) {
-          console.error(colors.red(`Error: ${customCertPath} is not a valid PEM certificate.`));
+          console.error(colors.red(`Error: ${effectiveCertPath} is not a valid PEM certificate.`));
           console.error(colors.gray("Expected a file starting with -----BEGIN CERTIFICATE-----"));
           process.exit(1);
         }
         if (!keyStr.match(/-----BEGIN [\w\s]*PRIVATE KEY-----/)) {
-          console.error(colors.red(`Error: ${customKeyPath} is not a valid PEM private key.`));
+          console.error(colors.red(`Error: ${effectiveKeyPath} is not a valid PEM private key.`));
           console.error(
             colors.gray("Expected a file starting with -----BEGIN ...PRIVATE KEY-----")
           );
@@ -5351,7 +5557,10 @@ async function handleProxy(args: string[]): Promise<void> {
         ? await canBindProxyPort(desiredMode.port, LOOPBACK_BIND_TARGETS)
         : true;
     const runtimeMode = resolveProxyMode(effectiveRequest, persisted, {
-      recoverCrashedState: !hasExplicitPort && !inspection.running && persisted.port !== null,
+      recoverCrashedState:
+        !hasExplicitPort &&
+        !inspection.running &&
+        (persisted.port !== null || persisted.idlePort !== null),
       canBindLoopback,
       mdnsSupported: isMdnsSupported().supported,
     });
@@ -5422,7 +5631,7 @@ async function handleProxy(args: string[]): Promise<void> {
   if (desiredMode.lanMode && lanIp) {
     console.log(chalk.green(`LAN mode active. IP: ${lanIp}`));
     console.log(describeMdnsDiscovery());
-    if (desiredMode.tls && !(desiredMode.customCertPath && desiredMode.customKeyPath)) {
+    if (usesManagedCa(desiredMode)) {
       console.log(chalk.gray("For HTTPS on devices, run: portless trust --device"));
     }
   } else if (desiredMode.bindAll) {

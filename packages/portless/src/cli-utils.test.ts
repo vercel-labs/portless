@@ -51,7 +51,7 @@ import {
   IPV6_LOOPBACK_PROXY_HOST,
   getProxyBindTargets,
 } from "./proxy-mode.js";
-import { DEFAULT_TLD, ProxyState, parseTldList, validateTld } from "./proxy-state.js";
+import { DEFAULT_TLD, ProxyState, STATE_FILE, parseTldList, validateTld } from "./proxy-state.js";
 describe("proxy listener interface", () => {
   it("uses only IPv4 and IPv6 loopback in loopback mode", () => {
     expect(getProxyBindTargets("loopback")).toEqual([
@@ -636,6 +636,16 @@ describe("buildProxyStartConfig", () => {
     expect(buildProxyStartConfig(base).args).toEqual(["--no-tls"]);
   });
 
+  it("always passes the idle exit period explicitly", () => {
+    expect(
+      buildProxyStartConfig({ useHttps: false, lanMode: false, tld: "localhost", idleExit: 60 })
+        .args
+    ).toEqual(["--no-tls", "--idle-exit", "--idle-exit-after", "60"]);
+    expect(
+      buildProxyStartConfig({ useHttps: false, lanMode: false, tld: "localhost", idleExit: 0 }).args
+    ).toEqual(["--no-tls"]);
+  });
+
   it("passes auto-detected LAN IP through an internal flag", () => {
     expect(
       buildProxyStartConfig({
@@ -867,10 +877,40 @@ describe("inspectProxy", () => {
       bindAll: null,
       bind: null,
       httpRedirectPort: null,
+      idleExit: null,
       stateDir: tmpDir,
       occupantPid: null,
       occupantIsPortless: null,
     });
+  });
+
+  it.each([
+    ["an invalid value", "soon"],
+    ["a value without idle exit", "30"],
+  ])("still inspects with PORTLESS_IDLE_EXIT_AFTER set to %s", async (_name, value) => {
+    const port = await freePort();
+    const inspection = await inspectProxy({
+      port,
+      env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_IDLE_EXIT_AFTER: value },
+    });
+
+    expect(inspection).toMatchObject({
+      running: false,
+      port,
+      intendedPort: port,
+      stateDir: tmpDir,
+    });
+  });
+
+  it("inspects a request that sets idle exit timing without enabling it", async () => {
+    const port = await freePort();
+    const inspection = await inspectProxy({
+      port,
+      env: { PORTLESS_STATE_DIR: tmpDir },
+      request: { idleExitAfter: 30 },
+    });
+
+    expect(inspection).toMatchObject({ running: false, port, intendedPort: port });
   });
 
   it("does not attach to a foreign HTTP server on the configured port", async () => {
@@ -916,10 +956,34 @@ describe("inspectProxy", () => {
       bindAll: true,
       bind: "wildcard",
       httpRedirectPort: 8080,
+      idleExit: null,
       stateDir: tmpDir,
       occupantPid: process.pid,
       occupantIsPortless: true,
     });
+  });
+
+  it("reports the idle exit period while running and null when it is off", async () => {
+    const port = await listen(portlessHandler);
+    const state = new ProxyState(tmpDir);
+    state.publishListener(process.pid, port, null);
+    const baseSettings = {
+      tls: false,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: ["localhost"],
+    };
+
+    state.publish({ ...baseSettings, idleExit: 10 });
+    expect(
+      toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } })).idleExit
+    ).toBe(10);
+
+    state.publish({ ...baseSettings, idleExit: 0 });
+    expect(
+      toProxyStatus(await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } })).idleExit
+    ).toBeNull();
   });
 
   it.each(["missing", "unreadable"])(
@@ -946,6 +1010,38 @@ describe("inspectProxy", () => {
     const port = await listen(portlessHandler);
     fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(port));
     fs.writeFileSync(path.join(tmpDir, "proxy.pid"), "2147483646");
+
+    const inspection = await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } });
+
+    expect(inspection).toMatchObject({
+      running: false,
+      pid: null,
+      port,
+      intendedPort: port,
+      stateDir: tmpDir,
+      occupantIsPortless: true,
+    });
+  });
+
+  it("reports another proxy on the idle port as an occupant after an idle exit", async () => {
+    const port = await listen(portlessHandler);
+    const state = new ProxyState(tmpDir);
+    state.publishListener(process.pid, port, null);
+    state.publish({
+      tls: false,
+      customCert: false,
+      unprivileged: false,
+      lanIp: null,
+      tlds: ["localhost"],
+      idleExit: 5,
+    });
+    state.reset({ keepSettings: true });
+
+    expect(fs.existsSync(path.join(tmpDir, "proxy.port"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, STATE_FILE))).toBe(true);
+    expect(state.read()).toMatchObject({ port: null, idlePort: port });
+    expect(state.readLifecycle()).toMatchObject({ state: "dormant", port });
+    expect(fs.existsSync(path.join(tmpDir, "proxy.pid"))).toBe(false);
 
     const inspection = await inspectProxy({ env: { PORTLESS_STATE_DIR: tmpDir } });
 
@@ -1743,6 +1839,8 @@ describe("collectPortlessEnvArgs", () => {
         PORTLESS_BIND_ALL: "1",
         PORTLESS_HTTP_REDIRECT: "0",
         PORTLESS_REDIRECT_PORT: "8080",
+        PORTLESS_IDLE_EXIT: "0",
+        PORTLESS_IDLE_EXIT_AFTER: "30",
         PORTLESS_SYNC_HOSTS: "0",
         PORTLESS_NETBIRD: "1",
         PORTLESS_NETBIRD_PASSWORD: "top-secret-password",
@@ -1768,6 +1866,8 @@ describe("collectPortlessEnvArgs", () => {
       "PORTLESS_BIND_ALL=1",
       "PORTLESS_HTTP_REDIRECT=0",
       "PORTLESS_REDIRECT_PORT=8080",
+      "PORTLESS_IDLE_EXIT=0",
+      "PORTLESS_IDLE_EXIT_AFTER=30",
       "PORTLESS_SYNC_HOSTS=0",
     ]);
   });

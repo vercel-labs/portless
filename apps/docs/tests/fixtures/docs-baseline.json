@@ -61,8 +61,8 @@
       "title": "Commands | portless",
       "markdownTitle": "Commands",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "f9f0dce2680da165529e6c92e2e6af12357b6cc87252da87377eaa9ff77e1ded",
-      "markdownBodySha256": "f9f0dce2680da165529e6c92e2e6af12357b6cc87252da87377eaa9ff77e1ded",
+      "mdxSha256": "be34714618973a89745f5e4e6111b7cbcf6e64d5a95411d12a415230f8284de6",
+      "markdownBodySha256": "be34714618973a89745f5e4e6111b7cbcf6e64d5a95411d12a415230f8284de6",
       "ssr": ["portless", "portless doctor", "portless hosts sync"],
       "headings": [
         [1, "Commands", "commands"],
@@ -126,8 +126,8 @@
       "title": "Configuration | portless",
       "markdownTitle": "Configuration",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "43ac72cbb88de5977bc2ea581ffe70ae1ccdd4b04081fc0c95750e704ed8bfc6",
-      "markdownBodySha256": "43ac72cbb88de5977bc2ea581ffe70ae1ccdd4b04081fc0c95750e704ed8bfc6",
+      "mdxSha256": "46fdc751a3146210369bf70279ca90c54c3895495a030aec112f199cc290895d",
+      "markdownBodySha256": "46fdc751a3146210369bf70279ca90c54c3895495a030aec112f199cc290895d",
       "ssr": [
         "Bare portless works out of the box.",
         "PORTLESS_SYNC_HOSTS",

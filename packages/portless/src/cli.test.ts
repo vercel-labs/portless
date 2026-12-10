@@ -17,7 +17,8 @@ import {
   writeHostsSyncToken,
 } from "./hosts-sync-auth.js";
 import { COMMAND_NAMES } from "./commands.js";
-import { DEFAULT_HTTP_REDIRECT_PORT } from "./proxy-state.js";
+import { ensureCerts } from "./certs.js";
+import { DEFAULT_HTTP_REDIRECT_PORT, ProxyState } from "./proxy-state.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "../dist/cli.js");
@@ -4834,7 +4835,7 @@ describe("CLI", { timeout: 15_000 }, () => {
           );
           expect(output).not.toContain("Falling back");
           expect(output).not.toContain("already running on port 1355");
-          expect(fs.existsSync(path.join(stateDir, "proxy.port"))).toBe(false);
+          expect(new ProxyState(stateDir).read().port).toBeNull();
           expect(fs.existsSync(path.join(stateDir, "proxy.pid"))).toBe(false);
         }
       } finally {
@@ -4865,7 +4866,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(result.stderr).toContain("spawnSync sudo ENOENT");
         expect(result.stderr).toContain("sudo portless proxy start --https");
         expect(output).not.toContain("Falling back");
-        expect(fs.existsSync(path.join(stateDir, "proxy.port"))).toBe(false);
+        expect(new ProxyState(stateDir).read().port).toBeNull();
         expect(fs.existsSync(path.join(stateDir, "proxy.pid"))).toBe(false);
       } finally {
         cleanupRecordedProxy(stateDir);
@@ -4995,7 +4996,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       try {
         const start = run(["proxy", "start"], { env });
         expect(start.status).toBe(0);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(expected);
+        expect(new ProxyState(tmpDir).read().unprivileged).toBe(expected);
       } finally {
         run(["proxy", "stop", "-p", proxyPort.toString()], { env });
       }
@@ -5103,7 +5104,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(stderr).toContain(`http://myapp.localhost:${proxyPort}`);
         expect(stdout).not.toContain("Running:");
         expect(stdout).not.toContain(`http://myapp.localhost:${proxyPort}`);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.lan"))).toBe(false);
+        expect(new ProxyState(tmpDir).read().lanIp).toBeNull();
       } finally {
         run(["proxy", "stop"], { env });
       }
@@ -5892,6 +5893,21 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(result.status).toBe(2);
       expect(result.stderr).toContain('Unknown shell "pwsh"');
     });
+
+    it("offers idle exit flags for proxy start but not service install", () => {
+      const result = run(["completion", "bash"]);
+      expect(result.status).toBe(0);
+      const lines = result.stdout.split("\n");
+      const flagsFor = (subcommand: string) => {
+        const index = lines.findIndex((line) => line.trim() === `${subcommand})`);
+        return index === -1 ? "" : (lines[index + 1] ?? "");
+      };
+
+      expect(flagsFor("start")).toContain("--idle-exit");
+      expect(flagsFor("start")).toContain("--idle-exit-after");
+      expect(flagsFor("install")).not.toContain("--idle-exit");
+      expect(flagsFor("install")).not.toContain("--idle-exit-after");
+    });
   });
 
   describe("--no-stdin", () => {
@@ -6475,7 +6491,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(start.status).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
 
-      expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().unprivileged).toBe(true);
       const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
       expect(log).toContain(`listening on 127.0.0.1:${testPort}`);
       expect(log).toContain("(unprivileged)");
@@ -6490,7 +6506,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(stop.status).toBe(0);
       // Like the TLS and LAN markers, the mode survives a stop so the next
       // auto-start reuses it.
-      expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().unprivileged).toBe(true);
     });
 
     it("preserves unprivileged HTTPS across restart and honors explicit HTTP", async () => {
@@ -6500,7 +6516,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       await waitForHttpHeader(testPort, "X-Portless", "1");
       const stop = run(["proxy", "stop"], { env });
       expect(stop.status, stop.stdout + stop.stderr).toBe(0);
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().tls).toBe(true);
       expect(fs.existsSync(path.join(tmpDir, "proxy.start"))).toBe(false);
 
       const restart = run(["proxy", "start"], { env });
@@ -6523,7 +6539,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       const plain = run(["proxy", "start", "--no-tls"], { env });
       expect(plain.status, plain.stdout + plain.stderr).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().tls).toBe(false);
     }, 30_000);
 
     it("refuses a second proxy on another port in the same state directory", async () => {
@@ -6535,7 +6551,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(second.status).toBe(1);
       expect(second.stderr).toContain(`A proxy is already running on port ${testPort}`);
       expect(fs.readFileSync(path.join(tmpDir, "proxy.pid"), "utf-8")).toBe(pid);
-      expect(fs.readFileSync(path.join(tmpDir, "proxy.port"), "utf-8")).toBe(String(testPort));
+      expect(new ProxyState(tmpDir).read().port).toBe(testPort);
     });
 
     it("uses HTTP for an explicit unprivileged restart after remembered HTTPS", async () => {
@@ -6552,13 +6568,13 @@ describe("CLI", { timeout: 15_000 }, () => {
       const bare = run(["proxy", "start"], { cwd: tmpDir, env });
       expect(bare.status, bare.stdout + bare.stderr).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().tls).toBe(true);
       expect(run(["proxy", "stop"], { cwd: tmpDir, env }).status).toBe(0);
 
       const explicit = run(["proxy", "start", "--unprivileged"], { cwd: tmpDir, env });
       expect(explicit.status, explicit.stdout + explicit.stderr).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().tls).toBe(false);
       const acceptsHttps = await new Promise<boolean>((resolve) => {
         const req = https.get(
           { hostname: "127.0.0.1", port: testPort, rejectUnauthorized: false },
@@ -6589,7 +6605,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       );
       expect(app.status, app.stdout + app.stderr).toBe(0);
       expect(app.stdout).toContain("APP_STARTED");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().tls).toBe(false);
     });
 
     it.each([
@@ -6616,9 +6632,11 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(app.status, app.stdout + app.stderr).toBe(0);
         expect(app.stdout).toContain("APP_STARTED");
         expect(app.stderr).toContain(`http://myapp.localhost:${testPort}`);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(false);
-        expect(fs.readFileSync(path.join(tmpDir, "proxy.port"), "utf-8")).toBe(String(testPort));
+        expect(new ProxyState(tmpDir).read()).toMatchObject({
+          tls: false,
+          unprivileged: false,
+          port: testPort,
+        });
       }
     );
 
@@ -6661,8 +6679,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         expect(app.status, app.stdout + app.stderr).toBe(0);
         expect(app.stderr).toContain("Starting proxy");
         expect(app.stdout).toContain("APP_STARTED");
-        expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(true);
-        expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(true);
+        expect(new ProxyState(tmpDir).read()).toMatchObject({ unprivileged: true, tls: true });
         const commands = fs.readFileSync(log, "utf-8");
         expect(commands).not.toContain("security add-trusted-cert");
         expect(commands).not.toContain("sudo ");
@@ -6677,7 +6694,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       });
       expect(start.status).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().unprivileged).toBe(true);
     });
 
     it("serves plain HTTP in unprivileged mode unless HTTPS is explicit", async () => {
@@ -6686,7 +6703,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       });
       expect(start.status).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().tls).toBe(false);
       expect(fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8")).toContain(
         `HTTP proxy listening on 127.0.0.1:${testPort}`
       );
@@ -6698,7 +6715,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       });
       expect(start.status).toBe(0);
       await waitForHttpHeader(testPort, "X-Portless", "1");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.tls"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().tls).toBe(true);
       expect(start.stdout + start.stderr).not.toContain("Adding CA to system trust store");
     }, 30_000);
 
@@ -6798,7 +6815,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
       expect(log).toContain(`listening on 127.0.0.1:${testPort}`);
       expect(log).not.toContain("unprivileged");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.unprivileged"))).toBe(false);
+      expect(new ProxyState(tmpDir).read().unprivileged).toBe(false);
     });
 
     it("accepts connections on IPv6 loopback when available", async (ctx) => {
@@ -6850,6 +6867,469 @@ describe("CLI", { timeout: 15_000 }, () => {
       });
       expect(stop.status).toBe(0);
       expect(stop.stdout).toContain("Proxy stopped");
+    });
+  });
+
+  describe("proxy idle exit", () => {
+    let tmpDir: string;
+    let testPort: number;
+    const children: Array<ReturnType<typeof spawn>> = [];
+
+    const baseEnv = (extra: Record<string, string | undefined> = {}) => {
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        NO_COLOR: "1",
+        PORTLESS_STATE_DIR: tmpDir,
+        PORTLESS_HTTPS: "0",
+        PORTLESS_SYNC_HOSTS: "0",
+        PORTLESS_IDLE_EXIT: undefined,
+        PORTLESS_IDLE_EXIT_AFTER: undefined,
+        ...extra,
+      };
+      delete env.PORTLESS_PREFIX;
+      delete env.PNPM_SCRIPT_SRC_DIR;
+      if (env.npm_command === "exec") delete env.npm_command;
+      return env;
+    };
+
+    const idleEnv = () =>
+      baseEnv({
+        PORTLESS_PORT: String(testPort),
+        PORTLESS_IDLE_EXIT: "1",
+        PORTLESS_IDLE_EXIT_AFTER: "1",
+      });
+
+    const spawnRun = (args: string[], env: Record<string, string | undefined>) => {
+      const child = spawn(process.execPath, [CLI_PATH, ...args], {
+        cwd: tmpDir,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      children.push(child);
+      const output: string[] = [];
+      child.stdout?.on("data", (chunk) => output.push(String(chunk)));
+      child.stderr?.on("data", (chunk) => output.push(String(chunk)));
+      return { child, output: () => output.join("") };
+    };
+
+    const runningAppCode = (pidPath: string) =>
+      [
+        `require("node:fs").writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));`,
+        'process.on("SIGTERM", () => process.exit(0));',
+        "setInterval(() => {}, 1000);",
+      ].join(" ");
+
+    const startApp = (name: string, env: Record<string, string | undefined>) => {
+      const pidPath = path.join(tmpDir, `${name}.app-pid`);
+      const spawned = spawnRun([name, process.execPath, "-e", runningAppCode(pidPath)], env);
+      return { child: spawned.child, pidPath, output: spawned.output };
+    };
+
+    const readPid = async (pidPath: string): Promise<number> => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (fs.existsSync(pidPath)) return Number(fs.readFileSync(pidPath, "utf-8"));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`Timed out waiting for ${pidPath}`);
+    };
+
+    const proxyAnswers = (port: number): Promise<boolean> =>
+      new Promise((resolve) => {
+        const req = http.request(
+          { hostname: "127.0.0.1", port, method: "HEAD", timeout: 200 },
+          (res) => {
+            res.resume();
+            resolve(res.headers["x-portless"] === "1");
+          }
+        );
+        req.on("error", () => resolve(false));
+        req.on("timeout", () => {
+          req.destroy();
+          resolve(false);
+        });
+        req.end();
+      });
+
+    const waitForProxyStop = async (port: number): Promise<void> => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (!(await proxyAnswers(port))) return;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`Proxy on port ${port} kept running`);
+    };
+
+    const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-idle-exit-"));
+      testPort = await getFreePort();
+    });
+
+    afterEach(async () => {
+      for (const child of children) await stopChild(child);
+      children.length = 0;
+      run(["proxy", "stop", "-p", String(testPort)], { env: baseEnv() });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it.each(["SIGTERM", "SIGKILL"])(
+      "stops the proxy and frees its port after the last app exits by %s",
+      async (signal) => {
+        const app = startApp(`terms${signal.toLowerCase()}`, idleEnv());
+        const appPid = await readPid(app.pidPath);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+        process.kill(appPid, signal as NodeJS.Signals);
+
+        await waitForProxyStop(testPort);
+
+        expect(fs.existsSync(path.join(tmpDir, "proxy.pid"))).toBe(false);
+        const free = net.createServer();
+        await new Promise<void>((resolve) => free.listen(testPort, "127.0.0.1", resolve));
+        await new Promise<void>((resolve) => free.close(() => resolve()));
+      },
+      20_000
+    );
+
+    it("stays up while a second app runs and stops after the last one exits", async () => {
+      const first = startApp("firstapp", idleEnv());
+      const firstPid = await readPid(first.pidPath);
+      const second = startApp("secondapp", idleEnv());
+      const secondPid = await readPid(second.pidPath);
+
+      process.kill(firstPid, "SIGTERM");
+      await delay(2000);
+      expect(await proxyAnswers(testPort)).toBe(true);
+
+      process.kill(secondPid, "SIGTERM");
+      await waitForProxyStop(testPort);
+    }, 30_000);
+
+    it("keeps the proxy up for a static alias and stops after the alias is removed", async () => {
+      const app = startApp("aliasapp", idleEnv());
+      const appPid = await readPid(app.pidPath);
+      const alias = run(["alias", "kept-alias", String(await getFreePort())], { env: baseEnv() });
+      expect(alias.status, alias.stdout + alias.stderr).toBe(0);
+
+      process.kill(appPid, "SIGTERM");
+      await delay(2000);
+      expect(await proxyAnswers(testPort)).toBe(true);
+
+      const remove = run(["alias", "--remove", "kept-alias"], { env: baseEnv() });
+      expect(remove.status, remove.stdout + remove.stderr).toBe(0);
+      await waitForProxyStop(testPort);
+      expect(fs.existsSync(path.join(tmpDir, "proxy.pid"))).toBe(false);
+    }, 30_000);
+
+    it("logs an unreadable routes file warning only once across idle countdowns", async () => {
+      const app = startApp("corruptapp", idleEnv());
+      const appPid = await readPid(app.pidPath);
+      fs.writeFileSync(path.join(tmpDir, "routes.json"), "{corrupt");
+
+      process.kill(appPid, "SIGTERM");
+      await delay(3500);
+      expect(await proxyAnswers(testPort)).toBe(true);
+      const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
+      expect(log.match(/Could not read routes for idle exit/g)?.length).toBe(1);
+
+      fs.writeFileSync(path.join(tmpDir, "routes.json"), "[]");
+      await waitForProxyStop(testPort);
+    }, 30_000);
+
+    it("remembers idle exit with the rest of the settings across the next auto-start", async () => {
+      const started = run(
+        [
+          "proxy",
+          "start",
+          "-p",
+          String(testPort),
+          "--no-tls",
+          "--tld",
+          "test",
+          "--idle-exit",
+          "--idle-exit-after",
+          "1",
+        ],
+        { env: baseEnv() }
+      );
+      expect(started.status, started.stdout + started.stderr).toBe(0);
+      await waitForHttpHeader(testPort, "X-Portless", "1");
+
+      const bareEnv = baseEnv({
+        PORTLESS_PORT: undefined,
+        PORTLESS_HTTPS: undefined,
+        PORTLESS_TLD: undefined,
+      });
+      const first = startApp("rememberone", bareEnv);
+      const firstPid = await readPid(first.pidPath);
+      process.kill(firstPid, "SIGTERM");
+      await waitForProxyStop(testPort);
+
+      const state = new ProxyState(tmpDir);
+      expect(state.read()).toMatchObject({
+        port: null,
+        idlePort: testPort,
+        idleExit: 1,
+        tlds: ["test"],
+      });
+      expect(state.readLifecycle()).toMatchObject({ state: "dormant", port: testPort });
+      const doctor = run(["doctor", "--json"], { env: bareEnv });
+      expect(doctor.status, doctor.stdout + doctor.stderr).toBe(0);
+      expect(JSON.parse(doctor.stdout)).toMatchObject({
+        proxyTarget: `http://127.0.0.1:${testPort}`,
+        mode: "HTTP, .test",
+      });
+
+      const second = startApp("remembertwo", bareEnv);
+      const secondPid = await readPid(second.pidPath);
+      expect(second.output()).toContain("Starting proxy");
+      expect(second.output()).toContain(`:${testPort}`);
+      const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
+      expect(log).toContain(`HTTP proxy listening on 127.0.0.1:${testPort}`);
+      expect(log).toContain("(TLDs: .test)");
+
+      process.kill(secondPid, "SIGTERM");
+      await waitForProxyStop(testPort);
+    }, 30_000);
+
+    it("restores a custom cert after idle exit without creating or trusting a managed CA", async () => {
+      const certDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-custom-cert-"));
+      try {
+        const { certPath, keyPath } = ensureCerts(certDir);
+        const httpsEnv = baseEnv({
+          PORTLESS_PORT: undefined,
+          PORTLESS_HTTPS: undefined,
+        });
+        const started = run(
+          [
+            "proxy",
+            "start",
+            "-p",
+            String(testPort),
+            "--cert",
+            certPath,
+            "--key",
+            keyPath,
+            "--no-http-redirect",
+            "--idle-exit",
+            "--idle-exit-after",
+            "1",
+          ],
+          { env: httpsEnv }
+        );
+        expect(started.status, started.stdout + started.stderr).toBe(0);
+        expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
+
+        const first = startApp("certone", httpsEnv);
+        const firstPid = await readPid(first.pidPath);
+        process.kill(firstPid, "SIGTERM");
+        await waitForProxyStop(testPort);
+
+        const second = startApp("certtwo", httpsEnv);
+        const secondPid = await readPid(second.pidPath);
+        expect(fs.existsSync(path.join(tmpDir, "ca.pem"))).toBe(false);
+        expect(second.output()).not.toContain("Generated local CA certificate");
+        expect(second.output()).not.toContain("To use the new CA");
+        const status = JSON.parse(run(["proxy", "status", "--json"], { env: httpsEnv }).stdout);
+        expect(status).toMatchObject({ running: true, port: testPort, tls: true, idleExit: 1 });
+
+        process.kill(secondPid, "SIGTERM");
+        await waitForProxyStop(testPort);
+      } finally {
+        fs.rmSync(certDir, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    it("never stops a proxy another state directory started", async () => {
+      const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "portless-idle-a-"));
+      const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "portless-idle-b-"));
+      try {
+        const appA = startApp(
+          "dirapp",
+          baseEnv({
+            PORTLESS_STATE_DIR: dirA,
+            PORTLESS_PORT: String(testPort),
+            PORTLESS_IDLE_EXIT: "1",
+            PORTLESS_IDLE_EXIT_AFTER: "1",
+          })
+        );
+        const appAPid = await readPid(appA.pidPath);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+        process.kill(appAPid, "SIGTERM");
+        await waitForProxyStop(testPort);
+
+        expect(new ProxyState(dirA).read()).toMatchObject({ port: null, idlePort: testPort });
+        expect(new ProxyState(dirA).readLifecycle()).toMatchObject({
+          state: "dormant",
+          port: testPort,
+        });
+
+        const startB = run(["proxy", "start", "-p", String(testPort)], {
+          env: baseEnv({ PORTLESS_STATE_DIR: dirB, PORTLESS_PORT: String(testPort) }),
+        });
+        expect(startB.status, startB.stdout + startB.stderr).toBe(0);
+        await waitForHttpHeader(testPort, "X-Portless", "1");
+
+        const statusEnv = baseEnv({ PORTLESS_STATE_DIR: dirA });
+        const status = JSON.parse(run(["proxy", "status", "--json"], { env: statusEnv }).stdout);
+        expect(status).toMatchObject({ running: false, occupantIsPortless: true });
+
+        const stop = run(["proxy", "stop"], { env: statusEnv });
+        expect(stop.status).toBe(0);
+        expect(stop.stdout).toContain("Proxy is not running.");
+        expect(await proxyAnswers(testPort)).toBe(true);
+      } finally {
+        run(["proxy", "stop", "-p", String(testPort)], {
+          env: baseEnv({ PORTLESS_STATE_DIR: dirB }),
+        });
+        fs.rmSync(dirA, { recursive: true, force: true });
+        fs.rmSync(dirB, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    it("turns a remembered idle exit off with PORTLESS_IDLE_EXIT=0", async () => {
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(testPort));
+      fs.writeFileSync(path.join(tmpDir, "proxy.idle-exit"), "1");
+
+      const app = startApp(
+        "noidle",
+        baseEnv({
+          PORTLESS_PORT: undefined,
+          PORTLESS_IDLE_EXIT: "0",
+        })
+      );
+      const appPid = await readPid(app.pidPath);
+      process.kill(appPid, "SIGTERM");
+
+      await delay(2500);
+      expect(await proxyAnswers(testPort)).toBe(true);
+      expect(new ProxyState(tmpDir).read().idleExit).toBe(0);
+    }, 20_000);
+
+    it("ignores PORTLESS_IDLE_EXIT_AFTER when PORTLESS_IDLE_EXIT=0", async () => {
+      const app = startApp(
+        "idleoff",
+        baseEnv({
+          PORTLESS_PORT: String(testPort),
+          PORTLESS_IDLE_EXIT: "0",
+          PORTLESS_IDLE_EXIT_AFTER: "30",
+        })
+      );
+      await readPid(app.pidPath);
+
+      const status = JSON.parse(
+        run(["proxy", "status", "--json"], {
+          env: baseEnv({ PORTLESS_PORT: String(testPort) }),
+        }).stdout
+      );
+      expect(status.running).toBe(true);
+      expect(status.idleExit).toBeNull();
+    }, 20_000);
+
+    it("reports the idle exit setting in proxy status", () => {
+      const env = baseEnv({ PORTLESS_PORT: String(testPort) });
+      const idleStart = run(["proxy", "start", "--idle-exit", "--idle-exit-after", "1"], { env });
+      expect(idleStart.status, idleStart.stdout + idleStart.stderr).toBe(0);
+
+      const idleJson = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
+      expect(idleJson.idleExit).toBe(1);
+      expect(run(["proxy", "status"], { env }).stdout).toContain("Idle exit: 1s");
+
+      expect(run(["proxy", "stop", "-p", String(testPort)], { env }).status).toBe(0);
+
+      const plainEnv = baseEnv({
+        PORTLESS_PORT: String(testPort),
+        PORTLESS_IDLE_EXIT: "0",
+      });
+      const plainStart = run(["proxy", "start"], { env: plainEnv });
+      expect(plainStart.status, plainStart.stdout + plainStart.stderr).toBe(0);
+
+      const plainJson = JSON.parse(run(["proxy", "status", "--json"], { env: plainEnv }).stdout);
+      expect(plainJson.idleExit).toBeNull();
+      expect(run(["proxy", "status"], { env: plainEnv }).stdout).toContain("Idle exit: off");
+    }, 20_000);
+
+    it("rejects idle exit timing without idle exit", () => {
+      const result = run(["proxy", "start", "--idle-exit-after", "30"], { env: baseEnv() });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("only applies with idle exit on");
+    });
+
+    it.each([
+      ["a word", "soon"],
+      ["zero", "0"],
+      ["a value above the safe timer range", "2147484"],
+    ])("rejects %s as --idle-exit-after", (_label, value) => {
+      const result = run(["proxy", "start", "--idle-exit", "--idle-exit-after", value], {
+        env: baseEnv(),
+      });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(`Invalid --idle-exit-after value "${value}"`);
+    });
+
+    it("says a running proxy keeps its idle exit setting until it restarts", () => {
+      const env = baseEnv({ PORTLESS_PORT: String(testPort) });
+      const start = run(["proxy", "start"], { env });
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+
+      const again = run(["proxy", "start", "--idle-exit", "--idle-exit-after", "30"], { env });
+      expect(again.status).toBe(1);
+      expect(again.stderr).toContain("Proxy is already running");
+      expect(again.stderr).toContain(
+        "requested idle exit after 30s, but the running proxy has idle exit disabled"
+      );
+      expect(again.stderr).toContain(
+        "portless proxy start --no-tls --idle-exit --idle-exit-after 30"
+      );
+    });
+
+    it("includes PORTLESS_IDLE_EXIT=0 in restart advice when disabling idle exit on a running proxy", () => {
+      const start = run(
+        [
+          "proxy",
+          "start",
+          "-p",
+          String(testPort),
+          "--no-tls",
+          "--idle-exit",
+          "--idle-exit-after",
+          "30",
+        ],
+        { env: baseEnv() }
+      );
+      expect(start.status, start.stdout + start.stderr).toBe(0);
+
+      const disable = run(["proxy", "start"], {
+        env: baseEnv({ PORTLESS_IDLE_EXIT: "0" }),
+      });
+      expect(disable.status).toBe(1);
+      expect(disable.stderr).toContain(
+        "requested idle exit disabled, but the running proxy stops after 30s idle"
+      );
+      const expectedStart =
+        process.platform === "win32"
+          ? `$env:PORTLESS_IDLE_EXIT=0; portless proxy start --port ${testPort} --no-tls`
+          : `PORTLESS_IDLE_EXIT=0 portless proxy start --port ${testPort} --no-tls`;
+      expect(disable.stderr).toContain(expectedStart);
+
+      const stopped = run(["proxy", "stop", "-p", String(testPort)], { env: baseEnv() });
+      expect(stopped.status, stopped.stdout + stopped.stderr).toBe(0);
+      const restarted = run(["proxy", "start", "--port", String(testPort), "--no-tls"], {
+        env: baseEnv({ PORTLESS_IDLE_EXIT: "0" }),
+      });
+      expect(restarted.status, restarted.stdout + restarted.stderr).toBe(0);
+      const status = JSON.parse(run(["proxy", "status", "--json"], { env: baseEnv() }).stdout);
+      expect(status).toMatchObject({ running: true, port: testPort, idleExit: null });
+    });
+
+    it.each<[string, string[], Record<string, string>]>([
+      ["--idle-exit", ["--idle-exit"], {}],
+      ["--idle-exit-after", ["--idle-exit-after", "30"], {}],
+      ["PORTLESS_IDLE_EXIT=1", [], { PORTLESS_IDLE_EXIT: "1" }],
+      ["PORTLESS_IDLE_EXIT_AFTER=30", [], { PORTLESS_IDLE_EXIT_AFTER: "30" }],
+    ])("refuses %s for a service install", (_label, flags, extra) => {
+      const result = run(["service", "install", ...flags], { env: baseEnv(extra) });
+      expect(result.status).not.toBe(0);
+      expect(result.stdout + result.stderr).toMatch(/idle/i);
     });
   });
 
@@ -7033,7 +7513,7 @@ describe("CLI", { timeout: 15_000 }, () => {
       const log = fs.readFileSync(path.join(tmpDir, "proxy.log"), "utf-8");
       expect(log).toContain(`listening on 0.0.0.0:${testPort}`);
       expect(log).toContain("(all interfaces)");
-      expect(fs.existsSync(path.join(tmpDir, "proxy.bind-all"))).toBe(true);
+      expect(new ProxyState(tmpDir).read().bindAll).toBe(true);
       expect(start.stdout).toContain("Listening on all interfaces");
       const json = JSON.parse(run(["proxy", "status", "--json"], { env: proxyEnv() }).stdout);
       expect(json.bindAll).toBe(true);
@@ -7101,7 +7581,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         });
         expect(start.status, start.stdout + start.stderr).toBe(0);
         await waitForHttpHeader(testPort, "X-Portless", "1");
-        expect(fs.readFileSync(path.join(tmpDir, "proxy.redirect-port"), "utf-8")).toBe("0");
+        expect(new ProxyState(tmpDir).read().httpRedirectPort).toBeNull();
         const json = JSON.parse(run(["proxy", "status", "--json"], { env }).stdout);
         expect(json.httpRedirectPort).toBeNull();
       } finally {
