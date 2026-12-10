@@ -348,6 +348,23 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
       <td>`80`</td>
     </tr>
     <tr>
+      <td>`PORTLESS_IDLE_EXIT`</td>
+      <td>
+        Set to `1` to stop the proxy after the last app exits (5 seconds by default, or the
+        remembered wait; same as `--idle-exit`). Set to `0` to turn it off, even when
+        `PORTLESS_IDLE_EXIT_AFTER` is set.
+      </td>
+      <td>off</td>
+    </tr>
+    <tr>
+      <td>`PORTLESS_IDLE_EXIT_AFTER`</td>
+      <td>
+        Seconds to wait before an idle exit, from `1` to `2147483` (same as `--idle-exit-after`).
+        Requires idle exit to be enabled.
+      </td>
+      <td>`5`</td>
+    </tr>
+    <tr>
       <td>`PORTLESS_STATE_DIR`</td>
       <td>Override the state directory</td>
       <td>`~/.portless`</td>
@@ -486,11 +503,26 @@ Portless stores state (routes, PID file, port file, TLS marker) in `~/.portless`
       <td>Remembers bind-all mode across restarts until `PORTLESS_BIND_ALL=0` clears it</td>
     </tr>
     <tr>
+      <td>`proxy.idle-exit`</td>
+      <td>
+        Remembers the idle exit wait in seconds across restarts, including after a normal `portless
+        proxy stop`, until `PORTLESS_IDLE_EXIT=0` clears it.
+      </td>
+    </tr>
+    <tr>
+      <td>`proxy.idle-port`</td>
+      <td>
+        Remembers the port across an idle exit so the next auto-start returns on the same port
+        without claiming the port while the proxy is stopped. Cleared when the proxy starts or
+        `portless proxy stop` runs.
+      </td>
+    </tr>
+    <tr>
       <td>`proxy.bind`</td>
       <td>
         Where the proxy listener binds: `loopback` for `127.0.0.1` and `::1`, or `wildcard` for
         `0.0.0.0` and `::`. A proxy started before this file existed is inferred from `proxy.lan`,
-        `proxy.bind-all`, and `proxy.unprivileged`. Cleared when the proxy stops.
+        `proxy.bind-all`, and `proxy.unprivileged`. Cleared by `portless proxy stop`.
       </td>
     </tr>
     <tr>
