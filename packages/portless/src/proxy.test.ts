@@ -15,6 +15,13 @@ import {
   PORTLESS_HEADER,
 } from "./proxy.js";
 import { HOSTS_SYNC_AUTH_HEADER, HOSTS_SYNC_AUTH_PROOF_HEADER } from "./hosts-sync-auth.js";
+import {
+  LEASE_ACK,
+  LEASE_HEADER,
+  LEASE_PATH,
+  type LeaseConnection,
+  type LeaseResult,
+} from "./idle-exit.js";
 import type { ProxyServer } from "./proxy.js";
 import type { RouteInfo } from "./types.js";
 import { ensureCerts } from "./certs.js";
@@ -4933,6 +4940,254 @@ describe("internal hosts-sync route", () => {
       expect(res.status).not.toBe(204);
     }
   );
+});
+
+describe("internal lease route", () => {
+  const servers: AnyServer[] = [];
+  const leaseToken = "a".repeat(64);
+  const authorizedHeaders: http.OutgoingHttpHeaders = {
+    [LEASE_HEADER]: "1",
+    [HOSTS_SYNC_AUTH_HEADER]: leaseToken,
+  };
+
+  afterEach(async () => {
+    for (const server of servers) {
+      if (server instanceof http.Server) server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    servers.length = 0;
+  });
+
+  function holdLease(
+    server: AnyServer,
+    headers: http.OutgoingHttpHeaders = authorizedHeaders,
+    host = "127.0.0.1"
+  ): Promise<{
+    status: number;
+    headers: http.IncomingHttpHeaders;
+    body: string;
+    abort: () => void;
+  }> {
+    return new Promise((resolve, reject) => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        reject(new Error("Server not listening"));
+        return;
+      }
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: address.port,
+          path: LEASE_PATH,
+          method: "POST",
+          headers: { host, ...headers },
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => {
+            body += chunk;
+            if (body.startsWith(LEASE_ACK)) {
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body,
+                abort: () => req.destroy(),
+              });
+            }
+          });
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body,
+              abort: () => req.destroy(),
+            });
+          });
+        }
+      );
+      req.on("error", () => {});
+      req.end();
+    });
+  }
+
+  async function startLeases(
+    onLeaseRequest: ((lease: LeaseConnection) => LeaseResult) | undefined,
+    hostsSyncToken: string | undefined = leaseToken
+  ): Promise<AnyServer> {
+    const server = createProxyServer({
+      getRoutes: () => [],
+      proxyPort: TEST_PROXY_PORT,
+      onLeaseRequest,
+      hostsSyncToken,
+    });
+    servers.push(server);
+    await listen(server);
+    return server;
+  }
+
+  it("holds a lease and closes it when the client drops the connection", async () => {
+    let closed = 0;
+    let release: (() => void) | null = null;
+    const closedOnce = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = await startLeases((lease) => {
+      lease.on("close", () => {
+        closed += 1;
+        release?.();
+      });
+      return "held";
+    });
+    const lease = await holdLease(server);
+    expect(lease.status).toBe(200);
+    expect(lease.headers["cache-control"]).toBe("no-store");
+    expect(lease.body).toBe(LEASE_ACK);
+    lease.abort();
+    await closedOnce;
+    expect(closed).toBe(1);
+  });
+
+  it.each([
+    ["full", 429, "Too many leases", false],
+    ["closing", 503, "Proxy is stopping", true],
+  ] as Array<[LeaseResult, number, string, boolean]>)(
+    "answers %s leases with %i",
+    async (result, status, message, closesConnection) => {
+      const server = await startLeases(() => result);
+      const res = await request(server, {
+        host: "127.0.0.1",
+        path: LEASE_PATH,
+        method: "POST",
+        headers: authorizedHeaders,
+      });
+      expect(res.status).toBe(status);
+      expect(res.body).toBe(message);
+      if (closesConnection) expect(res.headers.connection).toBe("close");
+    }
+  );
+
+  it("answers 404 when the proxy has no idle exit tracker", async () => {
+    const server = await startLeases(undefined);
+    const res = await request(server, {
+      host: "127.0.0.1",
+      path: LEASE_PATH,
+      method: "POST",
+      headers: authorizedHeaders,
+    });
+    expect(res.status).toBe(404);
+  });
+
+  const rejectedRequests: [string, http.OutgoingHttpHeaders][] = [
+    ["missing the lease header", { [HOSTS_SYNC_AUTH_HEADER]: leaseToken }],
+    ["a wrong lease header", { [LEASE_HEADER]: "0", [HOSTS_SYNC_AUTH_HEADER]: leaseToken }],
+    [
+      "a duplicated lease header",
+      { [LEASE_HEADER]: ["1", "1"], [HOSTS_SYNC_AUTH_HEADER]: leaseToken },
+    ],
+    ["a browser origin", { ...authorizedHeaders, origin: "https://attacker.example" }],
+    ["cross-site fetch metadata", { ...authorizedHeaders, "sec-fetch-site": "cross-site" }],
+  ];
+
+  it.each(rejectedRequests)("rejects %s", async (_name, headers) => {
+    let calls = 0;
+    const server = await startLeases(() => {
+      calls += 1;
+      return "held";
+    });
+    const res = await request(server, {
+      host: "127.0.0.1",
+      path: LEASE_PATH,
+      method: "POST",
+      headers,
+    });
+    expect(res.status).toBe(403);
+    expect(res.body).toBe("Forbidden");
+    expect(calls).toBe(0);
+  });
+
+  const unauthorizedRequests: [string, http.OutgoingHttpHeaders][] = [
+    ["missing daemon token", { [LEASE_HEADER]: "1" }],
+    ["malformed daemon token", { [LEASE_HEADER]: "1", [HOSTS_SYNC_AUTH_HEADER]: "bad" }],
+    ["wrong daemon token", { [LEASE_HEADER]: "1", [HOSTS_SYNC_AUTH_HEADER]: "b".repeat(64) }],
+    [
+      "duplicated daemon token",
+      { [LEASE_HEADER]: "1", [HOSTS_SYNC_AUTH_HEADER]: [leaseToken, leaseToken] },
+    ],
+  ];
+
+  it.each(unauthorizedRequests)("rejects %s with 401", async (_name, headers) => {
+    let calls = 0;
+    const server = await startLeases(() => {
+      calls += 1;
+      return "held";
+    });
+    const res = await request(server, {
+      host: "127.0.0.1",
+      path: LEASE_PATH,
+      method: "POST",
+      headers,
+    });
+    expect(res.status).toBe(401);
+    expect(res.body).toBe("Unauthorized");
+    expect(calls).toBe(0);
+  });
+
+  it("answers leases without reading the route table", async () => {
+    const server = createProxyServer({
+      getRoutes: () => {
+        throw new Error("route table unavailable");
+      },
+      proxyPort: TEST_PROXY_PORT,
+      onLeaseRequest: () => "held",
+      hostsSyncToken: leaseToken,
+    });
+    servers.push(server);
+    await listen(server);
+    const lease = await holdLease(server);
+    expect(lease.status).toBe(200);
+    expect(lease.body).toBe(LEASE_ACK);
+    lease.abort();
+  });
+
+  it("does not dispatch a GET to the lease path", async () => {
+    let calls = 0;
+    const server = await startLeases(() => {
+      calls += 1;
+      return "held";
+    });
+    const res = await request(server, { host: "127.0.0.1", path: LEASE_PATH, method: "GET" });
+    expect(res.status).not.toBe(200);
+    expect(calls).toBe(0);
+  });
+
+  it("proxies a lease path request for a registered hostname", async () => {
+    const upstream = http.createServer((_req, res) => res.end("app response"));
+    servers.push(upstream);
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", () => resolve()));
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("no address");
+    let calls = 0;
+    const server = createProxyServer({
+      getRoutes: () => [{ hostname: "app.localhost", port: address.port }],
+      proxyPort: TEST_PROXY_PORT,
+      onLeaseRequest: () => {
+        calls += 1;
+        return "held";
+      },
+    });
+    servers.push(server);
+    await listen(server);
+    const res = await request(server, {
+      host: "app.localhost",
+      path: LEASE_PATH,
+      method: "POST",
+      headers: { [LEASE_HEADER]: "1" },
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toBe("app response");
+    expect(calls).toBe(0);
+  });
 });
 
 describe("loopbackOnly", () => {

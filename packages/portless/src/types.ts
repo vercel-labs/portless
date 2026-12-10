@@ -1,3 +1,5 @@
+import type { LeaseConnection, LeaseResult } from "./idle-exit.js";
+
 /** Route info used by the proxy server to map hostnames to ports. */
 export interface RouteInfo {
   hostname: string;
@@ -69,6 +71,8 @@ export interface ProxyServerOptions {
   /** Run the daemon-owned hosts sync for the current route table. */
   onHostsSyncRequest?: () => "acted" | "disabled";
   hostsSyncToken?: string;
+  /** Register a client lease that keeps an idle exit proxy alive while it is open. */
+  onLeaseRequest?: (lease: LeaseConnection) => LeaseResult;
   /** When provided, enables HTTP/2 over TLS (HTTPS). */
   tls?: {
     cert: Buffer;

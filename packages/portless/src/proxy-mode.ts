@@ -1,8 +1,11 @@
 import {
   DEFAULT_HTTP_REDIRECT_PORT,
+  DEFAULT_IDLE_EXIT_SECONDS,
   DEFAULT_TLD,
+  MAX_IDLE_EXIT_SECONDS,
   matchedTld,
   normalizeTlds,
+  parseIdleExitSeconds,
   parseTldList,
   primaryTld,
   type ProxyBindMode,
@@ -73,6 +76,8 @@ export interface ProxyStartRequest {
   unprivileged?: boolean;
   bindAll?: boolean;
   httpRedirect?: null | number | "default";
+  idleExit?: boolean;
+  idleExitAfter?: number;
 }
 
 /** Host facts that resolveProxyMode cannot discover on its own. */
@@ -100,6 +105,7 @@ export interface ResolvedProxyMode {
   peers: ProxyPeerPolicy;
   announceMdns: boolean;
   httpRedirectPort: number | null;
+  idleExit: number;
   elevation: ProxyElevationPolicy;
 }
 
@@ -177,6 +183,20 @@ export function parseProxyEnvRequest(env: NodeJS.ProcessEnv = process.env): Prox
     request.httpRedirect = "default";
   }
 
+  const idleExit = readFlagEnv(env, "PORTLESS_IDLE_EXIT");
+  if (idleExit !== undefined) request.idleExit = idleExit;
+
+  const idleExitAfterRaw = env.PORTLESS_IDLE_EXIT_AFTER?.trim();
+  if (idleExitAfterRaw && idleExit !== false) {
+    const idleExitAfter = parseIdleExitSeconds(idleExitAfterRaw);
+    if (idleExitAfter === null) {
+      throw new Error(
+        `Invalid PORTLESS_IDLE_EXIT_AFTER "${idleExitAfterRaw}". Use a whole number of seconds from 1 to ${MAX_IDLE_EXIT_SECONDS}.`
+      );
+    }
+    request.idleExitAfter = idleExitAfter;
+  }
+
   return request;
 }
 
@@ -190,7 +210,12 @@ export function resolveProxyMode(
   const canBindLoopback = options.canBindLoopback ?? true;
   const mdnsSupported = options.mdnsSupported ?? true;
 
-  const hasCustomCert = Boolean(request.customCertPath && request.customKeyPath);
+  const savedPort = persisted.port ?? persisted.idlePort;
+  const persistedCert =
+    recoverCrashedState && persisted.customCertPath && persisted.customKeyPath
+      ? { cert: persisted.customCertPath, key: persisted.customKeyPath }
+      : null;
+  const hasRequestedCert = Boolean(request.customCertPath && request.customKeyPath);
   const lanIpExplicit = Boolean(request.lanIp);
   let lanMode: boolean;
   if (lanIpExplicit) {
@@ -206,7 +231,7 @@ export function resolveProxyMode(
   const useWildcard = request.useWildcard ?? false;
 
   let tls: boolean;
-  if (hasCustomCert) {
+  if (hasRequestedCert) {
     tls = true;
   } else if (request.tls !== undefined) {
     tls = request.tls;
@@ -216,8 +241,17 @@ export function resolveProxyMode(
     tls = recoverCrashedState ? persisted.tls : true;
   }
 
-  const customCertPath = tls && hasCustomCert ? (request.customCertPath ?? null) : null;
-  const customKeyPath = tls && hasCustomCert ? (request.customKeyPath ?? null) : null;
+  let customCertPath: string | null = null;
+  let customKeyPath: string | null = null;
+  if (tls) {
+    if (hasRequestedCert) {
+      customCertPath = request.customCertPath ?? null;
+      customKeyPath = request.customKeyPath ?? null;
+    } else if (persistedCert) {
+      customCertPath = persistedCert.cert;
+      customKeyPath = persistedCert.key;
+    }
+  }
 
   let tlds: string[];
   if (lanMode) {
@@ -246,11 +280,11 @@ export function resolveProxyMode(
     port = request.port;
   } else if (
     recoverCrashedState &&
-    persisted.port !== null &&
-    persisted.port !== protocolPort &&
-    persisted.port !== persistedProtocolPort
+    savedPort !== null &&
+    savedPort !== protocolPort &&
+    savedPort !== persistedProtocolPort
   ) {
-    port = persisted.port;
+    port = savedPort;
   } else {
     port = protocolPort;
   }
@@ -258,6 +292,15 @@ export function resolveProxyMode(
   const elevation: ProxyElevationPolicy = unprivileged ? "never" : "allow";
   const peers: ProxyPeerPolicy = lanMode || bindAll ? "any" : "loopback";
   const announceMdns = lanMode && mdnsSupported;
+  const idleExitEnabled = request.idleExit ?? persisted.idleExit > 0;
+  if (!idleExitEnabled && request.idleExitAfter !== undefined) {
+    throw new Error(
+      "PORTLESS_IDLE_EXIT_AFTER or --idle-exit-after only applies with idle exit on. Add --idle-exit or set PORTLESS_IDLE_EXIT=1."
+    );
+  }
+  const idleExit = idleExitEnabled
+    ? (request.idleExitAfter ?? (persisted.idleExit || DEFAULT_IDLE_EXIT_SECONDS))
+    : 0;
   let bind: ProxyBindMode;
   if (peers === "any") {
     bind = "wildcard";
@@ -276,11 +319,7 @@ export function resolveProxyMode(
     httpRedirectPort = request.httpRedirect === port ? null : request.httpRedirect;
   } else if (request.httpRedirect === "default") {
     httpRedirectPort = port === DEFAULT_HTTP_REDIRECT_PORT ? null : DEFAULT_HTTP_REDIRECT_PORT;
-  } else if (
-    recoverCrashedState &&
-    persisted.tls &&
-    persisted.port !== DEFAULT_HTTP_REDIRECT_PORT
-  ) {
+  } else if (recoverCrashedState && persisted.tls && savedPort !== DEFAULT_HTTP_REDIRECT_PORT) {
     httpRedirectPort = persisted.httpRedirectPort === port ? null : persisted.httpRedirectPort;
   } else {
     httpRedirectPort = port === DEFAULT_HTTP_REDIRECT_PORT ? null : DEFAULT_HTTP_REDIRECT_PORT;
@@ -303,6 +342,7 @@ export function resolveProxyMode(
     peers,
     announceMdns,
     httpRedirectPort,
+    idleExit,
     elevation,
   };
 }
@@ -310,6 +350,42 @@ export function resolveProxyMode(
 /** Whether a wildcard bind must reject non-loopback peers itself. */
 export function needsLoopbackPeerGuard(mode: Pick<ResolvedProxyMode, "bind" | "peers">): boolean {
   return mode.bind === "wildcard" && mode.peers === "loopback";
+}
+
+/** Whether the proxy uses Portless's managed local CA instead of HTTP or a custom cert. */
+export function usesManagedCa(
+  settings: Pick<ProxySettings, "tls"> & {
+    customCert?: boolean;
+    customCertPath?: string | null;
+    customKeyPath?: string | null;
+  }
+): boolean {
+  if (!settings.tls) return false;
+  return !(settings.customCert || Boolean(settings.customCertPath && settings.customKeyPath));
+}
+
+/** Whether auto-start should generate and trust the managed local CA. */
+export function needsManagedCaTrust(
+  settings: Pick<ProxySettings, "tls" | "unprivileged"> & {
+    customCert?: boolean;
+    customCertPath?: string | null;
+    customKeyPath?: string | null;
+  }
+): boolean {
+  return !settings.unprivileged && usesManagedCa(settings);
+}
+
+/** Sticky env overrides (`=0`) required for a fresh start to clear remembered sticky flags. */
+export function stickyDisableEnv(
+  desired: Pick<ResolvedProxyMode, "unprivileged" | "bindAll" | "idleExit">,
+  previous?: Pick<ProxySettings, "unprivileged" | "bindAll" | "idleExit"> | null
+): string[] {
+  if (!previous) return [];
+  const env: string[] = [];
+  if (previous.unprivileged && !desired.unprivileged) env.push("PORTLESS_UNPRIVILEGED=0");
+  if (previous.bindAll && !desired.bindAll) env.push("PORTLESS_BIND_ALL=0");
+  if (previous.idleExit > 0 && desired.idleExit === 0) env.push("PORTLESS_IDLE_EXIT=0");
+  return env;
 }
 
 /** Whether a hostname is under the mDNS-announced `.local` suffix. */

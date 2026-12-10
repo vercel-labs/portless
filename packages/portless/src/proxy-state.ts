@@ -29,6 +29,18 @@ export type ProxyBindMode = "loopback" | "wildcard";
 /** State file that holds the HTTP port that redirects to HTTPS, or 0 when redirecting is off. */
 export const REDIRECT_PORT_FILE = "proxy.redirect-port";
 
+/** State file that holds the idle exit grace period in seconds, or 0 when idle exit is off. */
+export const IDLE_EXIT_FILE = "proxy.idle-exit";
+
+/** State file that remembers the port an idle exit proxy was listening on. */
+export const IDLE_PORT_FILE = "proxy.idle-port";
+
+/** Default linger seconds an idle exit proxy waits after its last lease closes. */
+export const DEFAULT_IDLE_EXIT_SECONDS = 5;
+
+/** Largest idle exit period that still fits a safe Node timer delay of `seconds * 1000`. */
+export const MAX_IDLE_EXIT_SECONDS = 2_147_483;
+
 const START_TEMP_FILE = `${START_FILE}.tmp`;
 
 const LOG_FILE = "proxy.log";
@@ -53,6 +65,8 @@ export const PROXY_FILES: readonly string[] = [
   BIND_ALL_FILE,
   BIND_FILE,
   REDIRECT_PORT_FILE,
+  IDLE_EXIT_FILE,
+  IDLE_PORT_FILE,
   TLD_FILE,
   TLDS_FILE,
   LAN_FILE,
@@ -65,15 +79,24 @@ export type ProxySettings = {
   pid: number | null;
   startTime: string | null;
   port: number | null;
+  idlePort: number | null;
   tls: boolean;
   customCert: boolean;
+  customCertPath: string | null;
+  customKeyPath: string | null;
   unprivileged: boolean;
   bindAll: boolean;
   bind: ProxyBindMode;
   lanIp: string | null;
   tlds: string[];
   httpRedirectPort: number | null;
+  idleExit: number;
 };
+
+/** Whether persisted settings hold a previous session to recover after a crash or idle exit. */
+export function hasRecoverableSession(settings: Pick<ProxySettings, "port" | "idlePort">): boolean {
+  return settings.port !== null || settings.idlePort !== null;
+}
 
 /** Read a proxy state file through its pinned directory handle, returning null when missing. */
 export function readProxyStateFile(file: string): string | null {
@@ -118,6 +141,15 @@ function parsePort(raw: string | null): number | null {
   return isNaN(port) ? null : port;
 }
 
+/** Parse idle exit seconds, returning null unless the value is a whole number within range. */
+export function parseIdleExitSeconds(value: string): number | null {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const seconds = Number(trimmed);
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > MAX_IDLE_EXIT_SECONDS) return null;
+  return seconds;
+}
+
 /** Parse a recorded process id, or null when it is absent or not a positive integer. */
 function parsePid(raw: string | null): number | null {
   if (raw === null || !/^\d+$/.test(raw)) return null;
@@ -153,6 +185,37 @@ function parseHttpRedirectPort(
     if (parsed >= 1 && parsed <= 65535) return parsed === port ? null : parsed;
   }
   return port === DEFAULT_HTTP_REDIRECT_PORT ? null : DEFAULT_HTTP_REDIRECT_PORT;
+}
+
+/** Parsed custom certificate record stored in the custom cert file. */
+type CustomCertRecord = {
+  customCert: boolean;
+  customCertPath: string | null;
+  customKeyPath: string | null;
+};
+
+/** Parse a stored custom certificate record, or null when it is not a usable path pair. */
+function parseCustomCertRecord(raw: string): { cert: string; key: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const { cert, key } = parsed as { cert?: unknown; key?: unknown };
+    if (typeof cert !== "string" || typeof key !== "string" || !cert || !key) return null;
+    return { cert, key };
+  } catch {
+    return null;
+  }
+}
+
+/** Read the custom certificate marker and its file paths from one pinned handle. */
+function readCustomCertFrom(handle: TrustedStateDir): CustomCertRecord {
+  if (!handle.hasRegularFile(CUSTOM_CERT_FILE)) {
+    return { customCert: false, customCertPath: null, customKeyPath: null };
+  }
+  const raw = readText(handle, CUSTOM_CERT_FILE);
+  const record = raw?.startsWith("{") ? parseCustomCertRecord(raw) : null;
+  if (record) return { customCert: true, customCertPath: record.cert, customKeyPath: record.key };
+  return { customCert: true, customCertPath: null, customKeyPath: null };
 }
 
 function readTldsFrom(handle: TrustedStateDir): string[] {
@@ -209,14 +272,18 @@ export function defaultProxySettings(overrides: Partial<ProxySettings> = {}): Pr
     pid: null,
     startTime: null,
     port: null,
+    idlePort: null,
     tls: false,
     customCert: false,
+    customCertPath: null,
+    customKeyPath: null,
     unprivileged: false,
     bindAll: false,
     bind: "loopback",
     lanIp: null,
     tlds: [DEFAULT_TLD],
     httpRedirectPort: null,
+    idleExit: 0,
     ...overrides,
   };
 }
@@ -284,22 +351,32 @@ export class ProxyState {
     const defaults = defaultProxySettings();
     return this.withOpen(defaults, (handle) => {
       const port = parsePort(readText(handle, PORT_FILE));
+      const idlePort = parsePort(readText(handle, IDLE_PORT_FILE));
       const tls = handle.hasRegularFile(TLS_FILE);
       const unprivileged = handle.hasRegularFile(UNPRIVILEGED_FILE);
       const bindAll = handle.hasRegularFile(BIND_ALL_FILE);
       const lanIp = readText(handle, LAN_FILE);
+      const { customCert, customCertPath, customKeyPath } = readCustomCertFrom(handle);
       return {
         pid: parsePid(readText(handle, PID_FILE)),
         startTime: readText(handle, START_FILE),
         port,
+        idlePort,
         tls,
-        customCert: handle.hasRegularFile(CUSTOM_CERT_FILE),
+        customCert,
+        customCertPath,
+        customKeyPath,
         unprivileged,
         bindAll,
         bind: parseBind(readText(handle, BIND_FILE), inferBind(lanIp, bindAll, unprivileged)),
         lanIp,
         tlds: readTldsFrom(handle),
-        httpRedirectPort: parseHttpRedirectPort(readText(handle, REDIRECT_PORT_FILE), tls, port),
+        httpRedirectPort: parseHttpRedirectPort(
+          readText(handle, REDIRECT_PORT_FILE),
+          tls,
+          port ?? idlePort
+        ),
+        idleExit: parseIdleExitSeconds(readText(handle, IDLE_EXIT_FILE) ?? "") ?? 0,
       };
     });
   }
@@ -315,6 +392,7 @@ export class ProxyState {
       }
       handle.writeAtomicFile(PID_FILE, String(pid));
       handle.writeAtomicFile(PORT_FILE, String(port));
+      removeBestEffort(handle, IDLE_PORT_FILE);
     });
   }
 
@@ -322,16 +400,30 @@ export class ProxyState {
   publish(settings: {
     tls: boolean;
     customCert: boolean;
+    customCertPath?: string | null;
+    customKeyPath?: string | null;
     unprivileged: boolean;
     bindAll?: boolean;
     bind?: ProxyBindMode;
     lanIp: string | null;
     tlds: readonly string[];
     httpRedirectPort?: number | null;
+    idleExit?: number;
   }): void {
     withEnsuredStateDir(this.dir, (handle) => {
       setMarker(handle, TLS_FILE, settings.tls);
-      setMarker(handle, CUSTOM_CERT_FILE, settings.tls && settings.customCert);
+      if (settings.tls && settings.customCert) {
+        if (settings.customCertPath && settings.customKeyPath) {
+          handle.writeAtomicFile(
+            CUSTOM_CERT_FILE,
+            JSON.stringify({ cert: settings.customCertPath, key: settings.customKeyPath })
+          );
+        } else {
+          handle.writeAtomicFile(CUSTOM_CERT_FILE, "1");
+        }
+      } else {
+        removeBestEffort(handle, CUSTOM_CERT_FILE);
+      }
       writeTldsTo(handle, settings.tlds);
       if (settings.lanIp) handle.writeAtomicFile(LAN_FILE, settings.lanIp);
       else removeBestEffort(handle, LAN_FILE);
@@ -348,6 +440,11 @@ export class ProxyState {
           ? DEFAULT_HTTP_REDIRECT_PORT
           : settings.httpRedirectPort
       );
+      if (settings.idleExit !== undefined) {
+        if (settings.idleExit > 0)
+          handle.writeAtomicFile(IDLE_EXIT_FILE, String(settings.idleExit));
+        else removeBestEffort(handle, IDLE_EXIT_FILE);
+      }
     });
   }
 
@@ -364,11 +461,22 @@ export class ProxyState {
     });
   }
 
-  /** Clear the runtime markers a stopped proxy leaves behind, keeping the sticky mode markers. */
-  reset(): void {
+  /**
+   * Clear the runtime markers a stopped proxy leaves behind, remembering its
+   * port so the next auto-start can reuse it.
+   */
+  reset(options?: { keepSettings?: boolean }): void {
     this.withOpen<void>(undefined, (handle) => {
       removeBestEffort(handle, START_FILE);
       removeBestEffort(handle, START_TEMP_FILE);
+      if (options?.keepSettings) {
+        const livePort = parsePort(readText(handle, PORT_FILE));
+        if (livePort !== null) handle.writeAtomicFile(IDLE_PORT_FILE, String(livePort));
+        removeBestEffort(handle, PID_FILE);
+        removeBestEffort(handle, PORT_FILE);
+        return;
+      }
+      removeBestEffort(handle, IDLE_PORT_FILE);
       if (!handle.hasRegularFile(UNPRIVILEGED_FILE)) removeBestEffort(handle, TLS_FILE);
       removeBestEffort(handle, CUSTOM_CERT_FILE);
       removeBestEffort(handle, REDIRECT_PORT_FILE);

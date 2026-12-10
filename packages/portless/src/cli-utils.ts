@@ -13,6 +13,7 @@ import {
   DEFAULT_HTTP_REDIRECT_PORT,
   DEFAULT_TLD,
   ProxyState,
+  defaultProxySettings,
   normalizeTlds,
   parseTldList,
   primaryTld,
@@ -870,20 +871,13 @@ async function inspectProxyInternal(
       return running(settings, probePort, dir, pid, occupantPid ?? holderPid);
     }
     const tls = probePort === DEFAULT_HTTPS_PORT || (await isProxyRunning(probePort, true));
-    const inferred: ProxySettings = {
+    const inferred = defaultProxySettings({
       pid: holderPid,
-      startTime: null,
       port: probePort,
       tls,
-      customCert: false,
-      unprivileged: false,
-      bindAll: false,
-      bind: "loopback",
-      lanIp: null,
-      tlds: [DEFAULT_TLD],
       httpRedirectPort:
         tls && probePort !== DEFAULT_HTTP_REDIRECT_PORT ? DEFAULT_HTTP_REDIRECT_PORT : null,
-    };
+    });
     return running(inferred, probePort, null, holderPid, holderPid);
   };
 
