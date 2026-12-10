@@ -53,6 +53,7 @@ import {
   TASKS_EXTENSION_ID,
   TaskProtocolError,
 } from "./mcp-tasks.js";
+import { MAX_IDLE_EXIT_SECONDS } from "./proxy-state.js";
 import { DEFAULT_WAIT_TIMEOUT_MS, waitForAppReadiness } from "./readiness.js";
 import { formatProcessTunnelBinaries, formatProcessTunnelUrlFields } from "./tunnel.js";
 
@@ -398,7 +399,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "proxy_start",
     "Start proxy",
-    "Start the shared portless proxy as a background daemon. Without port, HTTPS uses 443 which may need sudo; MCP cannot answer a sudo prompt, so pass unprivileged for a port below 1024 without sudo, or port (for example 1355). HTTPS may show an OS dialog to trust the local CA; pass skipTrust to skip it. Newly generated local CAs carry critical X.509 Name Constraints that limit certificates to localhost, local, and configured TLDs in browsers and TLS clients that enforce trust-anchor constraints. Portless replaces a constrained CA when you add a TLD it does not cover. The proxy connects to IPv4 and IPv6 loopback in parallel and uses the first successful connection. A backend listening on both families may accept an extra connection that closes without an HTTP request. Connection failures in the proxy log include each loopback address and error code. A state directory that another user owns or can write to is refused.",
+    "Start the shared portless proxy as a background daemon. Without port, HTTPS uses 443 which may need sudo; MCP cannot answer a sudo prompt, so pass unprivileged for a port below 1024 without sudo, or port (for example 1355). HTTPS may show an OS dialog to trust the local CA; pass skipTrust to skip it. Pass idleExit to stop the proxy when no apps remain, and idleExitAfter to set the wait in seconds. Newly generated local CAs carry critical X.509 Name Constraints that limit certificates to localhost, local, and configured TLDs in browsers and TLS clients that enforce trust-anchor constraints. Portless replaces a constrained CA when you add a TLD it does not cover. The proxy connects to IPv4 and IPv6 loopback in parallel and uses the first successful connection. A backend listening on both families may accept an extra connection that closes without an HTTP request. Connection failures in the proxy log include each loopback address and error code. A state directory that another user owns or can write to is refused.",
     {
       port: PORT_PROPERTY,
       noTls: { type: "boolean", description: "Serve plain HTTP instead of HTTPS." },
@@ -422,6 +423,18 @@ export const TOOLS: ToolDef[] = [
         type: "boolean",
         description:
           "Listen on all network interfaces (0.0.0.0 and ::) and accept non-loopback peers without LAN mode or mDNS. Every route becomes reachable by any machine that can reach this host.",
+      },
+      idleExit: {
+        type: "boolean",
+        description:
+          "Set true to stop the proxy after its last app exits, using idleExitAfter, a remembered wait, or 5 seconds by default. Remembered for auto-start; set PORTLESS_IDLE_EXIT=0 to turn it off.",
+      },
+      idleExitAfter: {
+        type: "integer",
+        minimum: 1,
+        maximum: MAX_IDLE_EXIT_SECONDS,
+        description:
+          "Seconds to wait with no apps before an idle exit. Requires idleExit or a remembered idle exit.",
       },
       https: {
         type: "boolean",
@@ -470,7 +483,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "proxy_status",
     "Proxy status",
-    "Report whether the shared portless proxy is running, its pid, port, intendedPort, TLS mode, TLDs, LAN mode, unprivileged mode, bind-all mode, bind mode (loopback or wildcard), HTTP redirect port, state directory, and any port occupant: a non-portless process, or another portless proxy from a different state directory. Read-only; exits 0 whether running or stopped.",
+    "Report whether the shared portless proxy is running, its pid, port, intendedPort, TLS mode, TLDs, LAN mode, unprivileged mode, bind-all mode, bind mode (loopback or wildcard), idle exit delay in seconds, HTTP redirect port, state directory, and any port occupant: a non-portless process, or another portless proxy from a different state directory. Read-only; exits 0 whether running or stopped.",
     {
       json: {
         type: "boolean",
@@ -748,6 +761,19 @@ export function buildArgv(toolName: string, args: Record<string, unknown>): stri
       if (readBoolean(args, "wildcard") === true) argv.push("--wildcard");
       if (readBoolean(args, "unprivileged") === true) argv.push("--unprivileged");
       if (bindAll) argv.push("--bind-all");
+      if (readBoolean(args, "idleExit") === true) argv.push("--idle-exit");
+      if (args.idleExitAfter !== undefined && args.idleExitAfter !== null) {
+        const idleExitAfter = args.idleExitAfter;
+        if (
+          typeof idleExitAfter !== "number" ||
+          !Number.isSafeInteger(idleExitAfter) ||
+          idleExitAfter < 1 ||
+          idleExitAfter > MAX_IDLE_EXIT_SECONDS
+        ) {
+          fail(`idleExitAfter must be an integer from 1 to ${MAX_IDLE_EXIT_SECONDS}`);
+        }
+        argv.push("--idle-exit-after", String(idleExitAfter));
+      }
       if (readBoolean(args, "https") === true) argv.push("--https");
       if (noHttpRedirect) argv.push("--no-http-redirect");
       if (redirectPort !== undefined) argv.push("--redirect-port", String(redirectPort));

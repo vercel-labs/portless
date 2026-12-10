@@ -686,6 +686,72 @@ describe("buildServiceSpec", () => {
     ).toBe(false);
   });
 
+  it.each<[Record<string, string>]>([
+    [{ PORTLESS_IDLE_EXIT: "1" }],
+    [{ PORTLESS_IDLE_EXIT_AFTER: "30" }],
+  ])("refuses idle exit env %j for a service install", (env) => {
+    expect(() => parseServiceInstallConfig(["service", "install"], env)).toThrow(
+      "Idle exit (PORTLESS_IDLE_EXIT, PORTLESS_IDLE_EXIT_AFTER) cannot be combined with service install: the service manager restarts the proxy whenever it exits. Use portless proxy start --idle-exit without a service instead."
+    );
+  });
+
+  it("rejects idle exit flags for a service install", () => {
+    expect(() => parseServiceInstallConfig(["service", "install", "--idle-exit"], {})).toThrow(
+      UsageError
+    );
+    expect(() =>
+      parseServiceInstallConfig(["service", "install", "--idle-exit-after", "30"], {})
+    ).toThrow(UsageError);
+  });
+
+  it("allows PORTLESS_IDLE_EXIT=0 for a service install", () => {
+    expect(
+      parseServiceInstallConfig(["service", "install"], { PORTLESS_IDLE_EXIT: "0" })
+    ).toMatchObject({ proxyPort: 443, useHttps: true });
+  });
+
+  it("lets PORTLESS_IDLE_EXIT=0 override PORTLESS_IDLE_EXIT_AFTER for a service install", () => {
+    expect(
+      parseServiceInstallConfig(["service", "install"], {
+        PORTLESS_IDLE_EXIT: "0",
+        PORTLESS_IDLE_EXIT_AFTER: "30",
+      })
+    ).toMatchObject({ proxyPort: 443, useHttps: true });
+  });
+
+  it("pins PORTLESS_IDLE_EXIT=0 in every generated service definition", () => {
+    const plist = buildServiceSpec({
+      platform: "darwin",
+      nodePath: "/usr/local/bin/node",
+      entryScript: "/usr/local/lib/portless/cli.js",
+      userHome: "/Users/alice",
+      uid: "501",
+      gid: "20",
+    });
+    if (plist.platform !== "darwin") throw new Error("Expected macOS service spec");
+    expect(plist.plist).toContain("<key>PORTLESS_IDLE_EXIT</key>\n    <string>0</string>");
+
+    const unit = buildServiceSpec({
+      platform: "linux",
+      nodePath: "/usr/bin/node",
+      entryScript: "/usr/lib/node_modules/portless/dist/cli.js",
+      userHome: "/home/alice",
+      uid: "1000",
+      gid: "1000",
+    });
+    if (unit.platform !== "linux") throw new Error("Expected Linux service spec");
+    expect(unit.unit).toContain('Environment=PORTLESS_IDLE_EXIT="0"');
+
+    const script = buildServiceSpec({
+      platform: "win32",
+      nodePath: "C:\\nodejs\\node.exe",
+      entryScript: "C:\\cli.js",
+      userHome: "C:\\Users\\Alice",
+    });
+    if (script.platform !== "win32") throw new Error("Expected Windows service spec");
+    expect(script.script).toContain('set "PORTLESS_IDLE_EXIT=0"');
+  });
+
   const redirectPortCases: Array<[string[], Record<string, string>, number | null]> = [
     [[], {}, 80],
     [["--no-http-redirect"], {}, null],
@@ -1583,6 +1649,7 @@ describe("handleService", () => {
       tlds: ["localhost"],
       lanMode: false,
       lanIp: null,
+      idleExit: 0,
     });
     vi.mocked(isProxyRunning).mockImplementation(async (port) => port === currentPort);
     const runner = vi.fn((_: string, _args: string[]) => ({
