@@ -126,8 +126,8 @@
       "title": "Configuration | portless",
       "markdownTitle": "Configuration",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "46fdc751a3146210369bf70279ca90c54c3895495a030aec112f199cc290895d",
-      "markdownBodySha256": "46fdc751a3146210369bf70279ca90c54c3895495a030aec112f199cc290895d",
+      "mdxSha256": "f08c443c03d1a1513c0f06e96d09596e50711fea517038e6ea71d92019c0180f",
+      "markdownBodySha256": "f08c443c03d1a1513c0f06e96d09596e50711fea517038e6ea71d92019c0180f",
       "ssr": [
         "Bare portless works out of the box.",
         "PORTLESS_SYNC_HOSTS",
