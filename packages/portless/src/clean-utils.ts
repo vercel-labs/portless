@@ -15,6 +15,7 @@ const PORTLESS_STATE_FILES = [
   "ca.trusted",
   "ca.trust-refresh-pending",
   "ca.history.json",
+  "ca.history-complete",
   "ca.history-overflow",
   "ca-key.pem",
   "ca.pem",
@@ -29,13 +30,14 @@ const PORTLESS_STATE_FILES = [
 
 const CA_BUNDLE_FILE_PATTERN = /^\.?ca-bundle-[0-9a-f]{16}\.pem(?:\.\d+\.[0-9a-f]+\.tmp)?$/;
 const ATOMIC_STATE_TEMP_PATTERN =
-  /^\.(?:routes\.json|proxy\.state\.json|proxy\.[a-z-]+|ca\.trusted|ca\.trust-refresh-pending|ca\.history\.json|ca\.history-overflow)\.\d+\.[0-9a-f]+\.tmp$/;
+  /^\.(?:routes\.json|proxy\.state\.json|proxy\.[a-z-]+|ca\.trusted|ca\.trust-refresh-pending|ca\.history\.json|ca\.history-complete|ca\.history-overflow)\.\d+\.[0-9a-f]+\.tmp$/;
 const HOST_CERTS_DIR = "host-certs";
 const CA_IDENTITY_FILES = new Set([
   "ca-key.pem",
   "ca.pem",
   "ca.trust-refresh-pending",
   "ca.history.json",
+  "ca.history-complete",
   "ca.history-overflow",
   "ca.lock",
 ]);

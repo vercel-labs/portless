@@ -1618,6 +1618,47 @@ function simulateNSS({ failDelete = false }: { failDelete?: boolean } = {}) {
   };
 }
 
+/** Simulate several NSS databases at once, each with its own entries. */
+function simulateNSSDatabases(databases: string[]) {
+  const stores = new Map(databases.map((database) => [database, simulateNSS()]));
+  const run = vi.fn<LinuxNSSRunner>((database, args, input, certutilPath) => {
+    const store = stores.get(database);
+    if (!store) throw new Error(`Unexpected NSS database: ${database}`);
+    return store.run(database, args, input, certutilPath);
+  });
+  return {
+    nss: { certutilPath: "certutil", run } satisfies LinuxNSSOptions,
+    store(database: string) {
+      const store = stores.get(database);
+      if (!store) throw new Error(`Unknown NSS database: ${database}`);
+      return store;
+    },
+  };
+}
+
+/** Create initialized home and XDG NSS databases and point discovery at both. */
+function stubTwoNSSDatabases(): { primary: string; fallback: string; cleanup: () => void } {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "portless-nss-home-"));
+  const xdgDataHome = fs.mkdtempSync(path.join(os.tmpdir(), "portless-nss-xdg-"));
+  const primary = path.join(home, ".pki", "nssdb");
+  const fallback = path.join(xdgDataHome, "pki", "nssdb");
+  for (const database of [primary, fallback]) {
+    fs.mkdirSync(database, { recursive: true });
+    fs.writeFileSync(path.join(database, "cert9.db"), "");
+  }
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("XDG_DATA_HOME", xdgDataHome);
+  return {
+    primary,
+    fallback,
+    cleanup: () => {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(xdgDataHome, { recursive: true, force: true });
+    },
+  };
+}
+
 describe("macOS CA trust", () => {
   let tmpDir: string;
 
@@ -3676,13 +3717,16 @@ describe("untrustCA", () => {
       untrustCA(tmpDir, { linux: { ...linux, runUpdate } })
     );
 
-    // The marker lets the retry refresh the bundle, but it does not prove the
-    // anchor belongs to this directory, so the other profile's source stays.
-    expect(result).toEqual({ removed: true });
+    // The marker proves this directory started trust work even though every
+    // identity file is gone, so the NSS entry it cannot attribute may be its
+    // own. Cleanup refreshes the bundle, keeps the other profile's anchor, and
+    // reports the entry as remaining.
+    expect(result.removed).toBe(false);
+    expect(result.error).toContain("cannot attribute");
     expect(fs.readFileSync(installed, "utf-8")).toBe(otherPem);
     expect(nss.nicknames()).toEqual([nssNicknameFor(other)]);
     expect(runUpdate).toHaveBeenCalledExactlyOnceWith(config.updateCommand);
-    expect(isCATrustRefreshPending(tmpDir)).toBe(false);
+    expect(isCATrustRefreshPending(tmpDir)).toBe(true);
   });
 
   it("does not unlink another profile's Linux anchor during a pending-refresh retry (#672)", () => {
@@ -4805,6 +4849,319 @@ describe("untrustCA", () => {
     expect(result).toEqual({ removed: true });
     expect(nss.nicknames()).toEqual([nssNicknameFor(other)]);
     expect(fs.existsSync(path.join(tmpDir, "ca.history-overflow"))).toBe(false);
+  });
+
+  it("fails closed when an upgraded profile has an unjournaled Chrome NSS root (#672)", () => {
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    ensureCerts(tmpDir);
+    // A CA replaced before portless journaled replacements leaves no history row
+    // and no completeness marker, exactly like a profile upgraded from a build
+    // that installed fingerprint-named NSS roots without tracking them.
+    fs.rmSync(path.join(tmpDir, "ca.history-complete"));
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "legacy-root-"));
+    const legacyRoot = readCert(ensureCerts(otherDir).caPath);
+    fs.rmSync(otherDir, { recursive: true, force: true });
+    const nss = simulateNSS();
+    nss.seed(legacyRoot);
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      nss: nss.nss,
+      runUpdate: () => undefined,
+    };
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    const removal = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(removal.removed).toBe(false);
+    expect(removal.error).toContain("cannot attribute");
+    expect(removal.error).toContain("ca.history.json");
+    expect(nss.nicknames()).toEqual([nssNicknameFor(legacyRoot)]);
+  });
+
+  it("ignores an unattributable Chrome NSS CA when the replaced-CA journal is complete (#672)", () => {
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    ensureCerts(tmpDir);
+    expect(fs.existsSync(path.join(tmpDir, "ca.history-complete"))).toBe(true);
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    fs.rmSync(otherDir, { recursive: true, force: true });
+    const nss = simulateNSS();
+    nss.seed(other);
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      nss: nss.nss,
+      runUpdate: () => undefined,
+    };
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(false);
+    expect(withPlatform("linux", () => untrustCA(tmpDir, { linux }))).toEqual({ removed: true });
+    expect(nss.nicknames()).toEqual([nssNicknameFor(other)]);
+  });
+
+  itPosix("keeps a legacy profile incomplete after one clean Chrome NSS scan (#672)", () => {
+    const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [bundlePath],
+    };
+    const current = readCert(ensureCerts(tmpDir).caPath);
+    const markerPath = path.join(tmpDir, "ca.history-complete");
+    fs.rmSync(markerPath);
+    const nss = simulateNSS();
+    nss.seed(current);
+    const runUpdate = vi.fn<(command: string) => void>(() => {
+      fs.writeFileSync(bundlePath, fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8"));
+    });
+    const linux = { configs: [config], activeConfig: config, nss: nss.nss, runUpdate };
+
+    const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux }));
+
+    expect(result.state).toBe("installed");
+    expect(result.hint).toBeUndefined();
+    // The scan covered only the database selected for this invocation, so it
+    // is not durable proof for every profile store.
+    expect(fs.existsSync(markerPath)).toBe(false);
+
+    // A later invocation can select a different database, so the clean scan
+    // above must not let cleanup ignore a root this profile never journaled.
+    const legacyDir = fs.mkdtempSync(path.join(tmpDir, "legacy-root-"));
+    const legacyRoot = readCert(ensureCerts(legacyDir).caPath);
+    fs.rmSync(legacyDir, { recursive: true, force: true });
+    const later = simulateNSS();
+    later.seed(legacyRoot);
+    const laterLinux = {
+      ...linux,
+      nss: later.nss,
+      runUpdate: () => fs.writeFileSync(bundlePath, ""),
+    };
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux: laterLinux }))).toBe(
+      true
+    );
+    const removal = withPlatform("linux", () => untrustCA(tmpDir, { linux: laterLinux }));
+
+    expect(removal.removed).toBe(false);
+    expect(removal.error).toContain("cannot attribute");
+    expect(later.nicknames()).toEqual([nssNicknameFor(legacyRoot)]);
+  });
+
+  itPosix(
+    "keeps a legacy profile incomplete when no Chrome NSS database can be inspected (#672)",
+    () => {
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const config = {
+        certDir: path.join(tmpDir, "linux-trust"),
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      const { caPath } = ensureCerts(tmpDir);
+      const markerPath = path.join(tmpDir, "ca.history-complete");
+      fs.rmSync(markerPath);
+      fs.writeFileSync(bundlePath, fs.readFileSync(caPath, "utf-8"));
+      const linux = {
+        configs: [config],
+        activeConfig: config,
+        nss: { database: null },
+        runUpdate: () => undefined,
+      };
+
+      const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux }));
+
+      expect(result.state).toBe("trusted");
+      // No database was inspected, so the journal stays incomplete.
+      expect(fs.existsSync(markerPath)).toBe(false);
+
+      const legacyDir = fs.mkdtempSync(path.join(tmpDir, "legacy-root-"));
+      const legacyRoot = readCert(ensureCerts(legacyDir).caPath);
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+      const later = simulateNSS();
+      later.seed(legacyRoot);
+      const removal = withPlatform("linux", () =>
+        untrustCA(tmpDir, {
+          linux: {
+            ...linux,
+            nss: later.nss,
+            runUpdate: () => fs.writeFileSync(bundlePath, ""),
+          },
+        })
+      );
+
+      expect(removal.removed).toBe(false);
+      expect(removal.error).toContain("cannot attribute");
+      expect(later.nicknames()).toEqual([nssNicknameFor(legacyRoot)]);
+    }
+  );
+
+  itPosix(
+    "fails closed on a legacy root in a fallback NSS database while the primary is clean (#672)",
+    () => {
+      const config = {
+        certDir: path.join(tmpDir, "linux-trust"),
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [],
+      };
+      ensureCerts(tmpDir);
+      fs.rmSync(path.join(tmpDir, "ca.history-complete"));
+      const legacyDir = fs.mkdtempSync(path.join(tmpDir, "legacy-root-"));
+      const legacyRoot = readCert(ensureCerts(legacyDir).caPath);
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+      const databases = stubTwoNSSDatabases();
+      try {
+        const nss = simulateNSSDatabases([databases.primary, databases.fallback]);
+        nss.store(databases.fallback).seed(legacyRoot);
+        const linux = {
+          configs: [config],
+          activeConfig: config,
+          nss: nss.nss,
+          runUpdate: () => undefined,
+        };
+
+        expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+        const removal = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+        expect(removal.removed).toBe(false);
+        expect(removal.error).toContain("cannot attribute");
+        expect(removal.error).toContain(`${nssNicknameFor(legacyRoot)} in ${databases.fallback}`);
+        expect(removal.error).toContain(
+          `certutil -d "sql:${databases.fallback}" -D -n "${nssNicknameFor(legacyRoot)}"`
+        );
+        expect(removal.error).toContain("another profile's CA");
+        expect(nss.store(databases.primary).nicknames()).toEqual([]);
+        expect(nss.store(databases.fallback).nicknames()).toEqual([nssNicknameFor(legacyRoot)]);
+      } finally {
+        databases.cleanup();
+      }
+    }
+  );
+
+  itPosix("removes owned Chrome NSS CAs from every initialized database (#672)", () => {
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    const replaced = readCert(ensureCerts(tmpDir).caPath);
+    const current = readCert(replaceCA(tmpDir).caPath);
+    const databases = stubTwoNSSDatabases();
+    try {
+      const nss = simulateNSSDatabases([databases.primary, databases.fallback]);
+      nss.store(databases.primary).seed(replaced);
+      nss.store(databases.fallback).seed(current);
+      nss.store(databases.fallback).seed(other);
+      const linux = { configs: [config], activeConfig: config, nss: nss.nss };
+
+      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+      expect(withPlatform("linux", () => untrustCA(tmpDir, { linux }))).toEqual({ removed: true });
+
+      expect(nss.store(databases.primary).nicknames()).toEqual([]);
+      expect(nss.store(databases.fallback).nicknames()).toEqual([nssNicknameFor(other)]);
+    } finally {
+      databases.cleanup();
+    }
+  });
+
+  itPosix(
+    "keeps the overflow marker and history when a fallback NSS database has an unattributed CA during trust (#672)",
+    () => {
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const config = {
+        certDir: path.join(tmpDir, "linux-trust"),
+        updateCommand: "refresh-linux-trust",
+        bundlePaths: [bundlePath],
+      };
+      const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+      const other = readCert(ensureCerts(otherDir).caPath);
+      ensureCerts(tmpDir);
+      for (let rotation = 0; rotation < 16; rotation += 1) replaceCA(tmpDir);
+      const replaced = readCert(path.join(tmpDir, "ca.pem"));
+      const current = readCert(replaceCA(tmpDir).caPath);
+      const overflowPath = path.join(tmpDir, "ca.history-overflow");
+      const historyPath = path.join(tmpDir, "ca.history.json");
+      expect(fs.existsSync(overflowPath)).toBe(true);
+      const historyBefore = fs.readFileSync(historyPath, "utf-8");
+      expect(historyBefore).toContain(sha256Hex(replaced));
+      const databases = stubTwoNSSDatabases();
+      try {
+        const nss = simulateNSSDatabases([databases.primary, databases.fallback]);
+        nss.store(databases.primary).seed(replaced);
+        nss.store(databases.fallback).seed(other);
+        const runUpdate = vi.fn<(command: string) => void>(() => {
+          fs.writeFileSync(bundlePath, fs.readFileSync(path.join(tmpDir, "ca.pem"), "utf-8"));
+        });
+        const linux = { configs: [config], activeConfig: config, nss: nss.nss, runUpdate };
+
+        const result = withPlatform("linux", () => ensureTrust(tmpDir, { linux }));
+
+        expect(result.state).toBe("installed");
+        expect(result.hint).toContain(databases.fallback);
+        // The attributed replaced CA is removed; the foreign entry is kept.
+        expect(nss.store(databases.primary).nicknames()).toEqual([nssNicknameFor(current)]);
+        expect(nss.store(databases.fallback).nicknames()).toEqual([nssNicknameFor(other)]);
+        // The fallback store is not clean, so no ownership evidence is dropped.
+        expect(fs.existsSync(overflowPath)).toBe(true);
+        expect(fs.readFileSync(historyPath, "utf-8")).toBe(historyBefore);
+      } finally {
+        databases.cleanup();
+      }
+    }
+  );
+
+  it("keeps a legacy profile failing closed while its replaced-CA journal survives without identity files (#672)", () => {
+    const config = {
+      certDir: path.join(tmpDir, "linux-trust"),
+      updateCommand: "refresh-linux-trust",
+      bundlePaths: [],
+    };
+    const replaced = readCert(ensureCerts(tmpDir).caPath);
+    replaceCA(tmpDir);
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    fs.rmSync(path.join(tmpDir, "ca.history-complete"));
+    // The CA and server identity files are gone, but the journal that recorded
+    // the rotation is still there, so the profile may have installed roots it
+    // never journaled.
+    for (const file of ["ca.pem", "ca-key.pem", "server.pem", "server-key.pem"]) {
+      fs.rmSync(path.join(tmpDir, file), { force: true });
+    }
+    const legacyRoot = readCert(
+      ensureCerts(fs.mkdtempSync(path.join(tmpDir, "legacy-root-"))).caPath
+    );
+    const nss = simulateNSS();
+    nss.seed(legacyRoot);
+    const linux = {
+      configs: [config],
+      activeConfig: config,
+      nss: nss.nss,
+      runUpdate: () => undefined,
+    };
+
+    expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+    const removal = withPlatform("linux", () => untrustCA(tmpDir, { linux }));
+
+    expect(removal.removed).toBe(false);
+    expect(removal.error).toContain("cannot attribute");
+    expect(nss.nicknames()).toEqual([nssNicknameFor(legacyRoot)]);
+    // The remaining ownership evidence is never discarded.
+    expect(JSON.parse(fs.readFileSync(historyPath, "utf-8"))).toEqual([
+      {
+        sha256: sha256Hex(replaced),
+        sha1: replaced.fingerprint.replace(/:/g, "").toLowerCase(),
+      },
+    ]);
   });
 
   itPosix(

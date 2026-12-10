@@ -79,6 +79,8 @@ const CA_TRUST_MARKER = "ca.trusted";
 const CA_TRUST_REFRESH_PENDING = "ca.trust-refresh-pending";
 /** Fingerprints of CAs this state directory replaced, used to scope pruning. */
 const CA_HISTORY_FILE = "ca.history.json";
+/** Records that a directory generated its CA with ca.history.json in force. */
+const CA_HISTORY_COMPLETE_FILE = "ca.history-complete";
 /** Marks a state directory whose ca.history.json dropped older replaced CAs. */
 const CA_HISTORY_OVERFLOW_FILE = "ca.history-overflow";
 const MAX_REPLACED_CA_FINGERPRINTS = 16;
@@ -748,6 +750,9 @@ function replaceCAUnlocked(
   // the replaced root untracked. If neither a fingerprint nor the overflow marker
   // can be persisted, keep the existing identity files instead of replacing them.
   const hadPriorIdentity = hasCAIdentityFiles(stateDir);
+  // A directory without any CA identity or trust journal gets the first CA it
+  // ever had, so ca.history.json covers every CA it can replace from here on.
+  const firstGeneration = previousCA === undefined && !hasPriorCATrustEvidence(stateDir);
   if (previousCA === undefined && hadPriorIdentity) {
     const journal = journalSupersededCAWithoutCert(
       stateDir,
@@ -839,6 +844,11 @@ function replaceCAUnlocked(
       fs.renameSync(stagedCertPath, caCertPath);
       publishServerCert(stateDir, server, true);
     });
+    // This directory had no CA or trust journal before this call, so its
+    // history now covers every CA it can replace. Recording that keeps cleanup
+    // from treating another profile's portless entry as an unjournaled root of
+    // this one.
+    if (firstGeneration) markCAHistoryComplete(stateDir);
   } finally {
     removeTempFiles(stagedKeyPath, stagedCertPath, reqConfigPath);
   }
@@ -1838,13 +1848,30 @@ function hasCAIdentityFiles(stateDir: string): boolean {
 }
 
 /**
+ * Whether this directory may already have installed CA trust. Identity files
+ * prove a CA existed; the journal and refresh marker prove that trust work
+ * started even after every identity file was lost. Only a directory without any
+ * of them can claim its new CA is the first it ever had.
+ */
+function hasPriorCATrustEvidence(stateDir: string): boolean {
+  return (
+    hasCAIdentityFiles(stateDir) ||
+    identityPathExists(path.join(stateDir, CA_HISTORY_FILE)) ||
+    identityPathExists(path.join(stateDir, CA_HISTORY_OVERFLOW_FILE)) ||
+    identityPathExists(path.join(stateDir, CA_TRUST_REFRESH_PENDING))
+  );
+}
+
+/**
  * Whether Linux CA trust for this state directory is still installed: a distro
  * CA source it owns, a compiled bundle that still carries it, a Chrome/Chromium
  * NSS entry it owns, or a source or bundle that cannot be inspected. Uses the
  * same ownership and fail-closed rules as untrustCALinux so clean and sudo
  * retries never report a removal the system did not complete. A portless CA that
  * cannot be attributed counts as remaining when this directory still holds CA
- * identity files, because the CA it installed may be exactly that one.
+ * identity files, because the CA it installed may be exactly that one, and in
+ * the NSS database when the replaced-CA journal predates this directory's CA,
+ * because the entry may be a root installed before replacements were tracked.
  */
 function linuxTrustRemains(
   stateDir: string,
@@ -1857,6 +1884,13 @@ function linuxTrustRemains(
   const overflow = inspectCAHistoryOverflowAt(stateDir);
   if (overflow.state === "invalid") return true;
   const overflowed = overflow.state === "present";
+  const completeness = inspectCAHistoryCompleteness(stateDir);
+  if (completeness.state === "invalid") return true;
+  // Only a directory with no CA identity and no trust journal can rule out that
+  // it installed a root of its own, so an unattributed portless entry in a
+  // shared store may belong to another profile. A retained ca.history.json with
+  // the identity files gone still names trust work this directory started.
+  const legacyHistory = completeness.state === "legacy" && hasPriorCATrustEvidence(stateDir);
   const key = linuxTrustKey(
     caCertPem,
     () => inspectStateDirCAKey(stateDir),
@@ -1882,7 +1916,13 @@ function linuxTrustRemains(
     (widened && linuxUnattributedPortlessCA(configs, activeConfig, owner.owns)) ||
     linuxTrustBundleHasPortlessCA(activeConfig, owner.owns) ||
     linuxNSSRemains(
-      { owns: owner.ownsCryptographically, overflowed: widened },
+      {
+        owns: owner.ownsCryptographically,
+        overflowed: widened,
+        // Widening already counts every non-current entry, so only the plain
+        // case needs the legacy journal to keep unattributed entries remaining.
+        legacyHistory: !widened && legacyHistory,
+      },
       nss,
       options?.envPath
     )
@@ -1923,7 +1963,7 @@ function inspectNSSDatabase(dirPath: string): "initialized" | "absent" | "unknow
 }
 
 type NSSDatabaseDiscovery =
-  | { state: "found"; database: string }
+  | { state: "found"; databases: string[] }
   | { state: "absent" }
   | { state: "unknown"; error: string };
 
@@ -1946,11 +1986,11 @@ function linuxNSSDatabase(): NSSDatabaseDiscovery {
     };
   }
   let unknown: string | undefined;
-  let found: string | undefined;
+  const found: string[] = [];
   for (const candidate of candidates) {
     const inspected = inspectNSSDatabase(candidate);
     if (inspected === "initialized") {
-      found ??= candidate;
+      if (!found.includes(candidate)) found.push(candidate);
     } else if (inspected === "unknown" && unknown === undefined) {
       unknown = `Could not inspect the Chrome/Chromium NSS database (${candidate})`;
     }
@@ -1958,7 +1998,9 @@ function linuxNSSDatabase(): NSSDatabaseDiscovery {
   // An unreadable profile may still trust the CA, so a readable fallback must
   // not hide it from cleanup.
   if (unknown !== undefined) return { state: "unknown", error: unknown };
-  return found === undefined ? { state: "absent" } : { state: "found", database: found };
+  // Every initialized database is returned: a clean primary store must not
+  // hide a portless CA in a fallback store that also exists.
+  return found.length === 0 ? { state: "absent" } : { state: "found", databases: found };
 }
 
 function nssInstallHint(database?: string): string {
@@ -2076,12 +2118,19 @@ function nssTrustFlagsForNickname(listing: string, nickname: string): string | u
 type NSSAccess =
   | { status: "not-applicable" }
   | { status: "unavailable"; reason: string; hint: string }
-  | { status: "ready"; database: string; certutilPath: string };
+  | {
+      status: "ready";
+      /** Database trust is installed into and inspected in. */
+      database: string;
+      /** Every initialized database cleanup and pruning must cover. */
+      databases: string[];
+      certutilPath: string;
+    };
 
 function resolveNSSAccess(envPath?: string, nss?: LinuxNSSOptions): NSSAccess {
   if (process.platform !== "linux") return { status: "not-applicable" };
   if (nss?.database === null) return { status: "not-applicable" };
-  let database: string;
+  let databases: string[];
   if (nss?.database !== undefined) {
     // Test runners model the database themselves; real directories need the
     // database file Chrome writes before they are treated as installed.
@@ -2097,7 +2146,7 @@ function resolveNSSAccess(envPath?: string, nss?: LinuxNSSOptions): NSSAccess {
       }
       if (inspected === "absent") return { status: "not-applicable" };
     }
-    database = nss.database;
+    databases = [nss.database];
   } else {
     const discovered = linuxNSSDatabase();
     if (discovered.state === "unknown") {
@@ -2108,11 +2157,12 @@ function resolveNSSAccess(envPath?: string, nss?: LinuxNSSOptions): NSSAccess {
       };
     }
     if (discovered.state === "absent") return { status: "not-applicable" };
-    database = discovered.database;
+    databases = discovered.databases;
   }
+  const database = databases[0];
   if (!nss?.run && process.getuid?.() === 0) {
     try {
-      resolveRootNSSDrop(database);
+      for (const candidate of databases) resolveRootNSSDrop(candidate);
     } catch (error: unknown) {
       const reason = error instanceof Error ? error.message : String(error);
       return {
@@ -2130,7 +2180,7 @@ function resolveNSSAccess(envPath?: string, nss?: LinuxNSSOptions): NSSAccess {
     const hint = nssInstallHint(database);
     return { status: "unavailable", reason: hint, hint };
   }
-  return { status: "ready", database, certutilPath };
+  return { status: "ready", database, databases, certutilPath };
 }
 
 /** Inspect whether Chrome/Chromium trusts the CA through its user NSS database. */
@@ -2199,32 +2249,40 @@ function installLinuxNSSStore(
 /** Nicknames portless installs: the bare CN and `<CN> <cert sha256 hex>`. */
 const PORTLESS_NSS_NICKNAME = new RegExp(`^${CA_COMMON_NAME}(?: [0-9a-f]+)?$`, "i");
 
-type LinuxNSSInstalledCert = { nickname: string; pem: string };
+type LinuxNSSInstalledCert = { database: string; nickname: string; pem: string };
 
-/** Export every portless CA installed in the user NSS database Chrome reads. */
+/** Export every portless CA installed in each user NSS database Chrome may read. */
 function listLinuxNSSPortlessCerts(
   access: Extract<NSSAccess, { status: "ready" }>,
   nss?: LinuxNSSOptions
 ): LinuxNSSInstalledCert[] {
-  const listing = nssCertutil(access.database, ["-L"], undefined, access.certutilPath, nss?.run);
   const certs: LinuxNSSInstalledCert[] = [];
-  for (const line of listing.split(/\r?\n/)) {
-    const match = NSS_TRUST_LINE.exec(line.trim());
-    const nickname = match?.[1].trim();
-    if (!nickname || !PORTLESS_NSS_NICKNAME.test(nickname)) continue;
-    if (certs.some((cert) => cert.nickname === nickname)) continue;
-    certs.push({
-      nickname,
-      pem: nssCertutil(
-        access.database,
-        ["-L", "-n", nickname, "-a"],
-        undefined,
-        access.certutilPath,
-        nss?.run
-      ),
-    });
+  for (const database of access.databases) {
+    const listing = nssCertutil(database, ["-L"], undefined, access.certutilPath, nss?.run);
+    for (const line of listing.split(/\r?\n/)) {
+      const match = NSS_TRUST_LINE.exec(line.trim());
+      const nickname = match?.[1].trim();
+      if (!nickname || !PORTLESS_NSS_NICKNAME.test(nickname)) continue;
+      if (certs.some((cert) => cert.database === database && cert.nickname === nickname)) continue;
+      certs.push({
+        database,
+        nickname,
+        pem: nssCertutil(
+          database,
+          ["-L", "-n", nickname, "-a"],
+          undefined,
+          access.certutilPath,
+          nss?.run
+        ),
+      });
+    }
   }
   return certs;
+}
+
+/** Name an NSS entry together with the database it was found in. */
+function describeNSSEntry(cert: LinuxNSSInstalledCert): string {
+  return `${cert.nickname} in ${cert.database}`;
 }
 
 /**
@@ -2233,11 +2291,16 @@ function listLinuxNSSPortlessCerts(
  * SPKI) so one state directory never claims another's entry. Once
  * ca.history.json overflowed, the evicted replaced CAs can no longer be told
  * apart from a foreign portless CA, so cleanup keeps deletion cryptographic and
- * reports the store as not clean instead of widening its scope.
+ * reports the store as not clean instead of widening its scope. A directory
+ * whose journal predates its CA is equally unable to rule out that an entry it
+ * cannot attribute is one of its own replaced roots, so `legacyHistory` keeps
+ * those entries reported as remaining without deleting them.
  */
 type LinuxNSSScope = {
   owns: LinuxTrustOwner;
   overflowed: boolean;
+  /** ca.history.json predates this directory's CA, so unlisted entries may be its own. */
+  legacyHistory?: boolean;
   /** Current CA fingerprint that stays installed during trust pruning. */
   keepSha256?: string | null;
   /** Message when a portless entry cleanup cannot attribute stays installed. */
@@ -2256,11 +2319,18 @@ function nssEntryOwned(scope: LinuxNSSScope, pem: string): boolean {
   return scope.owns(pem);
 }
 
+/** Whether a portless entry is neither the current CA nor one this directory replaced. */
+function nssEntryUnattributed(scope: LinuxNSSScope, pem: string): boolean {
+  return !matchesNSSFingerprint(pem, scope.keepSha256) && !scope.owns(pem);
+}
+
 /**
  * Whether the Chrome/Chromium NSS database still carries a portless CA this
  * state directory owns. After a history overflow an unattributed portless entry
- * may be an evicted replaced CA, so it counts as remaining. Missing certutil or
- * an unreadable database fails closed when the caller cannot prove otherwise.
+ * may be an evicted replaced CA, and a directory whose journal predates its CA
+ * cannot rule out that an unattributed entry is one of its own earlier roots, so
+ * both count as remaining. Missing certutil or an unreadable database fails
+ * closed when the caller cannot prove otherwise.
  */
 function linuxNSSRemains(scope: LinuxNSSScope, nss?: LinuxNSSOptions, envPath?: string): boolean {
   const access = resolveNSSAccess(envPath, nss);
@@ -2270,7 +2340,8 @@ function linuxNSSRemains(scope: LinuxNSSScope, nss?: LinuxNSSOptions, envPath?: 
     return listLinuxNSSPortlessCerts(access, nss).some((cert) =>
       scope.overflowed
         ? !matchesNSSFingerprint(cert.pem, scope.keepSha256)
-        : nssEntryOwned(scope, cert.pem)
+        : nssEntryOwned(scope, cert.pem) ||
+          (scope.legacyHistory === true && nssEntryUnattributed(scope, cert.pem))
     );
   } catch {
     return true;
@@ -2293,8 +2364,9 @@ function linuxNSSHasPortlessCA(nss?: LinuxNSSOptions, envPath?: string): boolean
  * they are gone. An NSS database that exists but cannot be inspected keeps the
  * removal failed so clean never reports a CA removed while the browser still
  * trusts it, and a certificate another state directory installed is left alone.
- * After a history overflow, any portless-named entry left behind cannot be
- * attributed, so the removal fails closed instead of deleting it.
+ * After a history overflow, or in a directory whose journal predates its CA,
+ * any portless entry left behind cannot be attributed, so the removal fails
+ * closed instead of deleting it or reporting success.
  */
 function removeOwnedLinuxNSSCerts(
   scope: LinuxNSSScope,
@@ -2309,29 +2381,31 @@ function removeOwnedLinuxNSSCerts(
     const owned = installed.filter((cert) => nssEntryOwned(scope, cert.pem));
     for (const cert of owned) {
       nssCertutil(
-        access.database,
+        cert.database,
         ["-D", "-n", cert.nickname],
         undefined,
         access.certutilPath,
         nss?.run
       );
     }
-    if (owned.length === 0 && !scope.overflowed) return { removed: true };
     const remaining = owned.length === 0 ? installed : listLinuxNSSPortlessCerts(access, nss);
     const ownedLeft = remaining.filter((cert) => nssEntryOwned(scope, cert.pem));
     if (ownedLeft.length > 0) {
       return {
         removed: false,
         error: `Portless CA entries remain in the Chrome/Chromium NSS database: ${ownedLeft
-          .map((cert) => cert.nickname)
+          .map(describeNSSEntry)
           .join(", ")}`,
       };
     }
-    const unowned = scope.overflowed
-      ? remaining.filter((cert) => !matchesNSSFingerprint(cert.pem, scope.keepSha256))
-      : [];
-    if (unowned.length > 0) {
-      const nicknames = unowned.map((cert) => cert.nickname).join(", ");
+    const unattributed = remaining.filter((cert) =>
+      scope.overflowed
+        ? !matchesNSSFingerprint(cert.pem, scope.keepSha256)
+        : scope.legacyHistory === true && nssEntryUnattributed(scope, cert.pem)
+    );
+    if (unattributed.length === 0) return { removed: true };
+    const nicknames = unattributed.map(describeNSSEntry).join(", ");
+    if (scope.overflowed) {
       return {
         removed: false,
         error: scope.unattributedError
@@ -2339,7 +2413,12 @@ function removeOwnedLinuxNSSCerts(
           : `${CA_HISTORY_OVERFLOW_FILE} marks the ownership evidence as incomplete, so these portless entries cannot be attributed to this state directory: ${nicknames}`,
       };
     }
-    return { removed: true };
+    return {
+      removed: false,
+      error: `Portless entries this state directory cannot attribute remain in the Chrome/Chromium NSS database (${nicknames}); it has no complete replaced-CA history, so they may be CAs it installed before ${CA_HISTORY_FILE} existed. Remove an entry manually only if it is not another profile's CA: ${unattributed
+        .map((cert) => `certutil -d "sql:${cert.database}" -D -n "${cert.nickname}"`)
+        .join("; ")}`,
+    };
   } catch (error: unknown) {
     return { removed: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -3177,6 +3256,54 @@ function inspectReplacedCAHistory(stateDir: string): ReplacedCAHistoryInspection
   return { ok: true, entries };
 }
 
+type CAHistoryCompleteness =
+  | { state: "complete" }
+  | { state: "legacy" }
+  | { state: "invalid"; error: string };
+
+/**
+ * Whether ca.history.json accounts for every CA this state directory replaced.
+ * The marker is written when the directory first generates its CA with the
+ * journal in force. A directory whose CA predates the journal never recorded
+ * the rotations it performed before then, so a portless entry it cannot
+ * attribute may be one of its own replaced roots instead of another profile's.
+ * A marker that is not a regular file leaves that unknown and fails closed.
+ */
+function inspectCAHistoryCompleteness(stateDir: string): CAHistoryCompleteness {
+  const markerPath = path.join(stateDir, CA_HISTORY_COMPLETE_FILE);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(markerPath);
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "legacy" };
+    return {
+      state: "invalid",
+      error: `Could not inspect ${CA_HISTORY_COMPLETE_FILE}: ${trustErrorDetail(error)}`,
+    };
+  }
+  if (stat.isSymbolicLink()) {
+    return { state: "invalid", error: `${CA_HISTORY_COMPLETE_FILE} is a symlink` };
+  }
+  if (!stat.isFile()) {
+    return { state: "invalid", error: `${CA_HISTORY_COMPLETE_FILE} is not a regular file` };
+  }
+  return { state: "complete" };
+}
+
+/**
+ * Durably record that ca.history.json covers every CA this directory replaces.
+ * Best effort: without the marker cleanup stays fail-closed, which is safe.
+ */
+function markCAHistoryComplete(stateDir: string): void {
+  try {
+    withTrustedStateDir(stateDir, (handle) => {
+      handle.writeAtomicFile(CA_HISTORY_COMPLETE_FILE, "1\n", 0o600);
+    });
+  } catch {
+    // The marker only narrows what cleanup may ignore; losing it keeps cleanup strict.
+  }
+}
+
 /** Replace the history file atomically with exclusive creation and fd-scoped permissions; an empty list removes it. */
 function writeReplacedCAHistory(stateDir: string, entries: readonly ReplacedCAEntry[]): void {
   const target = path.join(stateDir, CA_HISTORY_FILE);
@@ -3820,7 +3947,11 @@ function pruneLinuxOnlyReplacedCAHistoryLocked(
  * index of its own. The current CA is kept, entries that cannot be removed or
  * still appear in a distro source or bundle stay in ca.history.json, and WSL
  * leaves the history shrink to Windows pruning because both stores share the
- * same rows. An invalid marker or history fails closed without deleting.
+ * same rows. A directory whose journal predates its CA first fails closed on
+ * entries the journal cannot name. Every initialized database is scanned before
+ * any row or marker is dropped, but a clean scan is still not durable proof for
+ * stores created later, so it never records the journal as complete.
+ * An invalid marker or history fails closed without deleting.
  */
 function pruneStaleLinuxNSSCAs(
   handle: TrustedStateDir,
@@ -3840,6 +3971,11 @@ function pruneStaleLinuxNSSCAsUnlocked(
   const stateDir = handle.canonical;
   const overflow = inspectCAHistoryOverflow(handle);
   if (overflow.state === "invalid") return { removed: false, errors: [overflow.error] };
+  const completeness = inspectCAHistoryCompleteness(stateDir);
+  if (completeness.state === "invalid") return { removed: false, errors: [completeness.error] };
+  // Only a directory with no CA identity and no trust journal never installed a
+  // root of its own. The journal can outlive the identity files.
+  const legacyHistory = completeness.state === "legacy" && hasPriorCATrustEvidence(stateDir);
   const history = inspectReplacedCAHistory(stateDir);
   if (!history.ok) return { removed: false, errors: [history.error] };
   const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
@@ -3847,7 +3983,9 @@ function pruneStaleLinuxNSSCAsUnlocked(
     currentCert === null ? null : canonicalFingerprint(currentCert.fingerprint256);
   const recorded = history.entries.filter((entry) => entry.sha256 !== currentSha256);
   const overflowed = overflow.state === "present";
-  if (recorded.length === 0 && !overflowed) return { removed: true, errors: [] };
+  // A directory whose journal predates its CA may still carry roots the journal
+  // does not name, so the empty history alone does not make its NSS store clean.
+  if (recorded.length === 0 && !overflowed && !legacyHistory) return { removed: true, errors: [] };
   const access = resolveNSSAccess(options?.envPath, options?.nss);
   if (access.status === "not-applicable") {
     pruneLinuxOnlyReplacedCAHistory(stateDir, currentSha256, options, true);
@@ -3860,7 +3998,7 @@ function pruneStaleLinuxNSSCAsUnlocked(
     return cert !== null && recordedFingerprints.has(canonicalFingerprint(cert.fingerprint256));
   };
   const result = removeOwnedLinuxNSSCerts(
-    { owns: ownedByHistory, overflowed, keepSha256: currentSha256 },
+    { owns: ownedByHistory, overflowed, keepSha256: currentSha256, legacyHistory },
     options?.nss,
     options?.envPath
   );
@@ -3873,6 +4011,12 @@ function pruneStaleLinuxNSSCAsUnlocked(
       ],
     };
   }
+  // This scan covers every database initialized for this invocation, but it is
+  // not durable proof that every profile store is covered. Browser profile
+  // layout and XDG_DATA_HOME can select a different store later, and a directory
+  // whose journal predates its CA may have installed roots it never journaled,
+  // so its history stays incomplete instead of being recorded as complete.
+  //
   // Windows roots share these rows, so WSL never shrinks a SHA-1 row here, but
   // a sha256-only row must go once every Linux store dropped the CA.
   if (isWSL()) {
@@ -5123,6 +5267,8 @@ function untrustCALinuxWithHandle(
   // refuses instead of deleting more than this directory can prove it owns.
   const overflow = inspectCAHistoryOverflow(handle);
   if (overflow.state === "invalid") return { removed: false, error: overflow.error };
+  const completeness = inspectCAHistoryCompleteness(handle.canonical);
+  if (completeness.state === "invalid") return { removed: false, error: completeness.error };
   let refreshNeeded = handle.hasRegularFile(CA_TRUST_REFRESH_PENDING);
   const configs = options.configs ?? Object.values(LINUX_CA_TRUST_CONFIGS);
   const activeConfig = options.activeConfig ?? getLinuxCATrustConfig(options.osRelease);
@@ -5243,6 +5389,10 @@ function untrustCALinuxWithHandle(
   const nssScope: LinuxNSSScope = {
     owns: owner.ownsCryptographically,
     overflowed: widened,
+    // Widening already fails closed on every non-current entry, so the legacy
+    // journal only has to cover the case where the current CA still names it.
+    legacyHistory:
+      !widened && completeness.state === "legacy" && hasPriorCATrustEvidence(handle.canonical),
     ...(widened && overflow.state !== "present"
       ? {
           unattributedError: `A ${CA_COMMON_NAME} entry this state directory cannot attribute remains in the Chrome/Chromium NSS database; restore ${CA_CERT_FILE}, then verify ownership before removing the entry manually, since it may belong to another profile`,
