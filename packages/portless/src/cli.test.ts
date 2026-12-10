@@ -7067,6 +7067,12 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(fs.readFileSync(path.join(tmpDir, "proxy.idle-port"), "utf-8")).toBe(String(testPort));
       expect(fs.readFileSync(path.join(tmpDir, "proxy.idle-exit"), "utf-8")).toBe("1");
       expect(fs.readFileSync(path.join(tmpDir, "proxy.tlds"), "utf-8")).toContain("test");
+      const doctor = run(["doctor", "--json"], { env: bareEnv });
+      expect(doctor.status, doctor.stdout + doctor.stderr).toBe(0);
+      expect(JSON.parse(doctor.stdout)).toMatchObject({
+        proxyTarget: `http://127.0.0.1:${testPort}`,
+        mode: "HTTP, .test",
+      });
 
       const second = startApp("remembertwo", bareEnv);
       const secondPid = await readPid(second.pidPath);
