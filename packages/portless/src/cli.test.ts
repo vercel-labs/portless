@@ -7072,6 +7072,12 @@ describe("CLI", { timeout: 15_000 }, () => {
         tlds: ["test"],
       });
       expect(state.readLifecycle()).toMatchObject({ state: "dormant", port: testPort });
+      const doctor = run(["doctor", "--json"], { env: bareEnv });
+      expect(doctor.status, doctor.stdout + doctor.stderr).toBe(0);
+      expect(JSON.parse(doctor.stdout)).toMatchObject({
+        proxyTarget: `http://127.0.0.1:${testPort}`,
+        mode: "HTTP, .test",
+      });
 
       const second = startApp("remembertwo", bareEnv);
       const secondPid = await readPid(second.pidPath);

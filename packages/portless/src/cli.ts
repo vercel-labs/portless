@@ -4483,14 +4483,14 @@ async function handleDoctor(args: string[]): Promise<void> {
   const proxyState = new ProxyState(stateDir);
   const proxyRunning = inspection.running;
   const foreignPortlessOccupant = !proxyRunning && inspection.occupantIsPortless === true;
-  const hasPortFile = settings.port !== null;
-  const configuredTls = hasPortFile ? settings.tls : !isHttpsEnvDisabled();
-  const configuredPort = hasPortFile ? inspection.port : getDefaultPort(configuredTls);
+  const hasSavedSession = hasRecoverableSession(settings);
+  const configuredTls = hasSavedSession ? settings.tls : !isHttpsEnvDisabled();
+  const configuredPort = hasSavedSession ? inspection.port : getDefaultPort(configuredTls);
   const portListening = !proxyRunning && inspection.occupantIsPortless === false;
-  const stateKnown = proxyRunning || foreignPortlessOccupant || hasPortFile;
+  const stateKnown = proxyRunning || foreignPortlessOccupant || hasSavedSession;
   const proxyPort = stateKnown ? inspection.port : configuredPort;
   const proxyTls = stateKnown ? settings.tls : configuredTls;
-  const currentProxyStateIsHttp = (proxyRunning || portListening || hasPortFile) && !proxyTls;
+  const currentProxyStateIsHttp = (proxyRunning || portListening || hasSavedSession) && !proxyTls;
   const proxyUsesCustomCert = proxyTls && settings.customCert;
   const stateExists = fs.existsSync(stateDir);
   const recordedLanIp = proxyRunning ? settings.lanIp : null;
@@ -5161,9 +5161,7 @@ async function handleProxy(args: string[]): Promise<void> {
   try {
     desiredMode = resolveProxyMode(effectiveRequest, persisted, {
       recoverCrashedState:
-        !hasExplicitPort &&
-        !inspection.running &&
-        (persisted.port !== null || persisted.idlePort !== null),
+        !hasExplicitPort && !inspection.running && hasRecoverableSession(persisted),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

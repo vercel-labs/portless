@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ProxyState } from "./proxy-state.js";
 import {
   buildConfirmationPrompt,
   classifyElicitation,
@@ -94,6 +95,46 @@ it("gates inherited and persisted LAN mode", () => {
   } finally {
     rmSync(projectDir, { recursive: true, force: true });
   }
+});
+
+it("gates network exposure stored in proxy.state.json across dormant and stopped states", () => {
+  const state = new ProxyState(dir);
+  state.publishListener(process.pid, 1355, null);
+  state.publish({
+    tls: false,
+    customCert: false,
+    unprivileged: false,
+    bindAll: false,
+    lanIp: "192.168.1.5",
+    tlds: ["local"],
+    idleExit: 5,
+  });
+  state.reset({ keepSettings: true });
+  expect(classifyElicitation("proxy_start", {})).toBe("network");
+
+  state.publish({
+    tls: false,
+    customCert: false,
+    unprivileged: false,
+    bindAll: true,
+    lanIp: null,
+    tlds: ["localhost"],
+    idleExit: 5,
+  });
+  state.reset();
+  expect(classifyElicitation("proxy_start", {})).toBe("network");
+
+  state.publish({
+    tls: false,
+    customCert: false,
+    unprivileged: false,
+    bindAll: false,
+    lanIp: null,
+    tlds: ["localhost"],
+    idleExit: 5,
+  });
+  state.reset();
+  expect(classifyElicitation("proxy_start", {})).toBeNull();
 });
 
 it("finds forbidden internal flags", () => {
