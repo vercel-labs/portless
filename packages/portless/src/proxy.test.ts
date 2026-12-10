@@ -1523,6 +1523,8 @@ describe("createProxyServer", () => {
         expect(res.body).toContain("<title>Starting</title>");
         expect(res.body).toContain("<strong>boot.localhost</strong>");
         expect(res.body).not.toContain("Service Unavailable");
+        // A redirect to a cross-origin login page must reload the tab, not reject the poll.
+        expect(res.body).toContain('redirect: "manual"');
         expect(res.body.match(/<script>/g)).toHaveLength(1);
       });
 

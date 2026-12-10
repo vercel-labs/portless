@@ -44,7 +44,9 @@ const FILTER_SCRIPT = `(function () {
  * Static inline script that reloads the page once the app answers. Interpolates
  * no request or route data. Polls with HEAD and reloads once the status changes
  * (404 to starting) or a response arrives without the X-Portless-Waiting
- * header, backing off to 5s and pausing in hidden tabs.
+ * header, backing off to 5s and pausing in hidden tabs. Redirects are not
+ * followed: an app that redirects to a cross-origin login page would reject
+ * the fetch and keep the tab waiting, while the opaque redirect reloads it.
  */
 const WAIT_SCRIPT = `(function () {
   var hint = document.querySelector("[data-wait]");
@@ -64,7 +66,12 @@ const WAIT_SCRIPT = `(function () {
       document.addEventListener("visibilitychange", check, { once: true });
       return;
     }
-    fetch(location.href, { method: "HEAD", cache: "no-store", headers: { accept: "text/html" } })
+    fetch(location.href, {
+      method: "HEAD",
+      cache: "no-store",
+      redirect: "manual",
+      headers: { accept: "text/html" },
+    })
       .then(function (res) {
         var same = String(res.status) === hint.getAttribute("data-wait");
         if (same && res.headers.has("x-portless-waiting")) schedule();
