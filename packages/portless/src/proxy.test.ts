@@ -77,6 +77,16 @@ function listen(server: AnyServer): Promise<void> {
   });
 }
 
+/** A loopback port with nothing listening on it. */
+async function freePort(): Promise<number> {
+  const probe = http.createServer();
+  await listen(probe);
+  const addr = probe.address();
+  if (!addr || typeof addr === "string") throw new Error("no addr");
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return addr.port;
+}
+
 function makeRoutes(count: number): RouteInfo[] {
   return Array.from({ length: count }, (_, i) => ({
     hostname: `app${i}.localhost`,
@@ -566,7 +576,7 @@ describe("createProxyServer", () => {
       await listen(five);
       const fiveRes = await request(five, { host: "other.localhost" });
       expect(fiveRes.body).not.toContain('type="search"');
-      expect(fiveRes.body).not.toContain("<script>");
+      expect(fiveRes.body).not.toContain('document.querySelector(".filter")');
 
       const six = trackServer(
         createProxyServer({ getRoutes: () => makeRoutes(6), proxyPort: TEST_PROXY_PORT })
@@ -574,7 +584,7 @@ describe("createProxyServer", () => {
       await listen(six);
       const sixRes = await request(six, { host: "other.localhost" });
       expect(sixRes.body).toContain('type="search"');
-      expect(sixRes.body).toContain("<script>");
+      expect(sixRes.body).toContain('document.querySelector(".filter")');
     });
 
     it("renders the filter controls and no-match message hidden for a long list", async () => {
@@ -1471,6 +1481,103 @@ describe("createProxyServer", () => {
       expect(errors[0]).toContain("ECONNREFUSED");
       expect(errors[0]).toContain("127.0.0.1:59999");
       expect(errors[0]).toContain("::1:59999");
+    });
+
+    describe("app not serving yet", () => {
+      it("returns 503 starting while a live owner's app has not bound its port", async () => {
+        const errors: string[] = [];
+        const port = await freePort();
+        const routes: RouteInfo[] = [{ hostname: "boot.localhost", port, pid: process.pid }];
+        const server = trackServer(
+          createProxyServer({
+            getRoutes: () => routes,
+            proxyPort: TEST_PROXY_PORT,
+            onError: (msg) => errors.push(msg),
+          })
+        );
+        await listen(server);
+
+        const res = await request(server, { host: "boot.localhost", accept: "application/json" });
+        expect(res.status).toBe(503);
+        expect(res.headers["x-portless-waiting"]).toBe("1");
+        expect(res.headers["retry-after"]).toBe("1");
+        expect(JSON.parse(res.body)).toEqual({
+          error: "starting",
+          upstream: "boot.localhost",
+          message: "The target app is not accepting connections yet.",
+        });
+        expect(errors).toEqual([]);
+      });
+
+      it("renders the starting page with the reload script for browsers", async () => {
+        const port = await freePort();
+        const routes: RouteInfo[] = [{ hostname: "boot.localhost", port, pid: process.pid }];
+        const server = trackServer(
+          createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT })
+        );
+        await listen(server);
+
+        const res = await request(server, { host: "boot.localhost" });
+        expect(res.status).toBe(503);
+        expect(res.headers["content-type"]).toBe("text/html");
+        expect(res.body).toContain("<title>Starting</title>");
+        expect(res.body).toContain("<strong>boot.localhost</strong>");
+        expect(res.body).not.toContain("Service Unavailable");
+        expect(res.body.match(/<script>/g)).toHaveLength(1);
+      });
+
+      it("proxies normally once the app binds its port", async () => {
+        const port = await freePort();
+        const routes: RouteInfo[] = [{ hostname: "boot.localhost", port, pid: process.pid }];
+        const server = trackServer(
+          createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT })
+        );
+        await listen(server);
+
+        const before = await request(server, { host: "boot.localhost", method: "HEAD" });
+        expect(before.headers["x-portless-waiting"]).toBe("1");
+
+        const backend = trackServer(http.createServer((_req, res) => res.end("up")));
+        await new Promise<void>((resolve) => backend.listen(port, "127.0.0.1", () => resolve()));
+
+        const after = await request(server, { host: "boot.localhost" });
+        expect(after.status).toBe(200);
+        expect(after.body).toBe("up");
+        expect(after.headers["x-portless-waiting"]).toBeUndefined();
+      });
+
+      it.each([
+        ["no owner", undefined],
+        ["an alias", 0],
+      ])("keeps the 502 for a route with %s", async (_name, pid) => {
+        const port = await freePort();
+        const routes: RouteInfo[] = [{ hostname: "dead.localhost", port, pid }];
+        const server = trackServer(
+          createProxyServer({
+            getRoutes: () => routes,
+            proxyPort: TEST_PROXY_PORT,
+            onError: () => {},
+          })
+        );
+        await listen(server);
+
+        const res = await request(server, { host: "dead.localhost" });
+        expect(res.status).toBe(502);
+        expect(res.headers["x-portless-waiting"]).toBeUndefined();
+        expect(res.body).not.toContain("data-wait");
+      });
+
+      it("marks the 404 as waiting so its page reloads when an app registers", async () => {
+        const server = trackServer(
+          createProxyServer({ getRoutes: () => [], proxyPort: TEST_PROXY_PORT })
+        );
+        await listen(server);
+
+        const res = await request(server, { host: "later.localhost" });
+        expect(res.status).toBe(404);
+        expect(res.headers["x-portless-waiting"]).toBe("1");
+        expect(res.body).toContain("This page reloads when an app starts here.");
+      });
     });
 
     const errorScenarios = [
@@ -2559,8 +2666,9 @@ describe("createProxyServer", () => {
       const res = await request(server, { host: '"</script><script>.localhost' });
       expect(res.status).toBe(404);
       expect(res.body).toContain("&lt;/script&gt;&lt;script&gt;");
-      expect(res.body.match(/<script>/g)).toHaveLength(1);
-      expect(res.body.match(/<\/script>/g)).toHaveLength(1);
+      // The wait script and the filter script.
+      expect(res.body.match(/<script>/g)).toHaveLength(2);
+      expect(res.body.match(/<\/script>/g)).toHaveLength(2);
     });
 
     it("escapes route hostnames in active apps list", async () => {
