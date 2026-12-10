@@ -41,10 +41,12 @@ import {
 } from "./compose.js";
 import {
   CertIssuer,
+  caNameConstraints,
   ensureCerts,
   ensureTrust,
   hasRemainingCATrust,
   inspectTrust,
+  replaceCA,
   untrustCA,
 } from "./certs.js";
 import { getPlatformCapabilities, SUPPORTED_PLATFORMS } from "./capabilities.js";
@@ -2633,7 +2635,10 @@ const LEADING_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
   "--script": "value",
 };
 
-const TRUST_FLAG_SPEC: Readonly<Record<string, FlagKind>> = { "--device": "boolean" };
+const TRUST_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
+  "--device": "boolean",
+  "--rotate": "boolean",
+};
 const CLEAN_FLAG_SPEC: Readonly<Record<string, FlagKind>> = { "--yes": "boolean", "-y": "boolean" };
 const PRUNE_FLAG_SPEC: Readonly<Record<string, FlagKind>> = { "--force": "boolean" };
 const LIST_FLAG_SPEC: Readonly<Record<string, FlagKind>> = { "--json": "boolean" };
@@ -3107,11 +3112,13 @@ Newly generated local CAs carry critical X.509 Name Constraints that limit
 certificates to localhost, local, and configured TLDs in browsers and TLS
 clients that enforce trust-anchor constraints. These clients reject certificates
 for IP addresses or public domains outside those suffixes. Portless replaces a
-constrained CA when you add a TLD it does not cover.
+constrained CA when you add a TLD it does not cover. A CA created before this
+change has no constraints; run portless trust --rotate to replace it.
 
-On macOS, portless trust removes earlier portless Local CA certificates from
-the login and System keychains. When the CA is already trusted and no keychain
-cleanup needs authorization, the command exits without prompting.
+On macOS, portless trust removes the CAs this state directory replaced from the
+login and System keychains. CAs that belong to another state directory stay
+untouched. When the CA is already trusted and cleanup needs no authorization,
+the command exits without prompting.
 
 On Linux, Chrome and Chromium also read a per-user NSS database at
 ~/.pki/nssdb or ~/.local/share/pki/nssdb, which needs certutil to update. On
@@ -3125,9 +3132,11 @@ such as /tmp is allowed. Otherwise trust exits with the reason.
 ${colors.bold("Usage:")}
   ${colors.cyan("portless trust")}           Trust the CA on this machine
   ${colors.cyan("portless trust --device")}  Trust the CA on a phone or other device on the same network
+  ${colors.cyan("portless trust --rotate")}  Replace the local CA, then trust the new one
 
 ${colors.bold("Options:")}
   --device               Serve the CA certificate over plain HTTP on the LAN address with a QR code
+  --rotate               Replace the local CA with a new constrained CA and trust it
   --help, -h             Show this help
 
 --device serves the CA certificate (never its key) over plain HTTP on this
@@ -3168,32 +3177,51 @@ async function handleTrust(args: string[] = []): Promise<void> {
       process.exit(1);
     }
   }
-  const { caGenerated } = ensureCerts(dir, { tlds: trustTlds });
-  if (caGenerated) {
-    console.error(colors.gray("Generated local CA certificate."));
+  const rotate = parsed.has("--rotate");
+  const device = parsed.has("--device");
+  if (rotate && device) {
+    console.error(
+      colors.red(
+        "Cannot combine --rotate and --device. Run `portless trust --rotate` first, then `portless trust --device`."
+      )
+    );
+    process.exit(1);
   }
-  if (caGenerated && proxyRunning) {
-    // A running proxy keeps the previous CA and the TLS contexts it already
-    // built in memory, so it presents the old chain until it restarts.
+  const hadExistingCA = caNameConstraints(dir) !== "missing";
+  let caGenerated: boolean;
+  if (rotate) {
+    replaceCA(dir, { tlds: trustTlds });
+    caGenerated = true;
+    console.error(
+      colors.gray(
+        hadExistingCA ? "Replaced the local CA certificate." : "Generated local CA certificate."
+      )
+    );
+  } else {
+    ({ caGenerated } = ensureCerts(dir, { tlds: trustTlds }));
+    if (caGenerated) {
+      console.error(colors.gray("Generated local CA certificate."));
+    }
+  }
+  if (caGenerated && proxyRunning && tls) {
+    // A running HTTPS proxy keeps the previous CA and cached TLS contexts in
+    // memory, so it can present the old chain until it restarts.
     const portFlag = port !== getDefaultPort(tls) ? ` -p ${port}` : "";
     console.error(
-      colors.yellow("The running proxy still serves certificates from the previous CA.")
+      colors.yellow("The running proxy may still serve certificates from the previous CA.")
     );
     console.error(
       colors.blue(`Restart it: portless proxy stop${portFlag} && portless proxy start${portFlag}`)
     );
   }
-  if (parsed.has("--device")) {
+  if (device) {
     if (!(await serveDeviceTrust(dir))) process.exit(1);
     return;
   }
   const result = ensureTrust(dir);
   if (result.state === "trusted") {
     console.error(colors.green("Local CA is already in the system trust store."));
-    if (
-      (result.stores.browser === "unavailable" || result.stores.browser === "untrusted") &&
-      result.hint
-    ) {
+    if (result.hint) {
       console.error(colors.yellow(result.hint));
     }
     return;
@@ -3210,6 +3238,14 @@ async function handleTrust(args: string[] = []): Promise<void> {
       );
     } else {
       console.error(colors.gray("Browsers will now trust portless HTTPS certificates."));
+      if (result.hint) {
+        console.error(colors.yellow(result.hint));
+      }
+    }
+    if (rotate && hadExistingCA && process.platform === "linux") {
+      console.error(
+        colors.yellow("Previous browser NSS CA entries may remain until you run `portless clean`.")
+      );
     }
     return;
   }
@@ -4669,6 +4705,19 @@ async function handleDoctor(args: string[]): Promise<void> {
     add("info", "HTTPS is disabled for the current proxy state.");
   }
 
+  if (!proxyUsesCustomCert) {
+    const constraintState = caNameConstraints(stateDir);
+    if (constraintState === "unconstrained") {
+      add(
+        "warn",
+        "Local CA has no name constraints, so it can sign certificates for any hostname.",
+        "Run: portless trust --rotate"
+      );
+    } else if (constraintState === "unknown") {
+      add("warn", "Could not inspect local CA name constraints.", "Run: portless trust --rotate");
+    }
+  }
+
   let rawRoutes: RouteMapping[] = [];
   try {
     rawRoutes = store.loadRoutes({ includeStale: true });
@@ -5468,6 +5517,13 @@ async function handleProxy(args: string[]): Promise<void> {
               console.error(
                 colors.green("CA added to system trust store. Browsers will trust portless certs.")
               );
+              if (trustResult.hint) {
+                console.warn(colors.yellow(trustResult.hint));
+              }
+            }
+          } else if (trustResult.state === "trusted") {
+            if (trustResult.hint) {
+              console.warn(colors.yellow(trustResult.hint));
             }
           } else if (
             trustResult.state === "needs-elevation" ||

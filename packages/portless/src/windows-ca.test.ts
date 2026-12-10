@@ -7,6 +7,7 @@ import { ensureCerts } from "./certs.js";
 import {
   isWSL,
   isWindowsCATrusted,
+  listWindowsRootCAsMatching,
   trustWindowsCA,
   untrustWindowsCA,
   wslWindowsCAStoreOptions,
@@ -145,5 +146,109 @@ describe("Windows CA store", () => {
       ["-delstore", "-user", "Root", fingerprint.toLowerCase()],
       expect.any(Object)
     );
+  });
+
+  it("parses spaced and colon-separated Root thumbprints", () => {
+    const pairs = fingerprint.toUpperCase().match(/.{2}/g)!;
+    const run = vi.fn<WindowsCACommandRunner>(() =>
+      [
+        "================ Certificate 0 ================",
+        "Subject: CN=portless Local CA",
+        `Cert Hash(sha1): ${pairs.join(" ")}`,
+        "================ Certificate 1 ================",
+        "Subject: CN=portless Local CA",
+        `Cert Hash(sha1): ${pairs.join(":")}`,
+      ].join("\n")
+    );
+
+    const result = listWindowsRootCAsMatching("portless Local CA", {
+      command: "certutil.exe",
+      run,
+    });
+
+    expect(result.certs.map((cert) => cert.sha1)).toEqual([
+      fingerprint.toLowerCase(),
+      fingerprint.toLowerCase(),
+    ]);
+  });
+
+  it("reads the SHA-1 hash instead of a 40-hex serial number", () => {
+    const serial = "0102030405060708090a0b0c0d0e0f1011121314";
+    const run = vi.fn<WindowsCACommandRunner>(() =>
+      [
+        "================ Certificate 0 ================",
+        `Serial Number: ${serial}`,
+        "Issuer: CN=portless Local CA",
+        " NotBefore: 1/1/2026 12:00 AM",
+        " NotAfter: 1/1/2036 12:00 AM",
+        "Subject: CN=portless Local CA",
+        "Non-root Certificate",
+        `Cert Hash(sha1): ${fingerprint}`,
+      ].join("\n")
+    );
+
+    const result = listWindowsRootCAsMatching("portless Local CA", {
+      command: "certutil.exe",
+      run,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.certs.map((cert) => cert.sha1)).toEqual([fingerprint.toLowerCase()]);
+  });
+
+  it("fails closed when a bannerless hash is malformed instead of borrowing the next hash", () => {
+    const run = vi.fn<WindowsCACommandRunner>(() =>
+      [
+        "Subject: CN=portless Local CA",
+        "Cert Hash(sha1): not-a-hash",
+        "Subject: CN=Other Local CA",
+        `Cert Hash(sha1): ${fingerprint}`,
+      ].join("\n")
+    );
+
+    expect(
+      listWindowsRootCAsMatching("portless Local CA", { command: "certutil.exe", run })
+    ).toEqual({
+      certs: [],
+      error: "Could not parse a matching Windows Root certificate thumbprint from certutil output.",
+    });
+  });
+
+  it("fails closed when a hash value is longer than a SHA-1", () => {
+    const overlong = "ab".repeat(21);
+    const run = vi.fn<WindowsCACommandRunner>(() =>
+      [
+        "================ Certificate 0 ================",
+        "Subject: CN=portless Local CA",
+        `Cert Hash(sha1): ${overlong}`,
+      ].join("\n")
+    );
+
+    expect(
+      listWindowsRootCAsMatching("portless Local CA", { command: "certutil.exe", run })
+    ).toEqual({
+      certs: [],
+      error: "Could not parse a matching Windows Root certificate thumbprint from certutil output.",
+    });
+  });
+
+  it("fails closed when a matching Root block has an unparseable thumbprint", () => {
+    const run = vi.fn<WindowsCACommandRunner>(() =>
+      [
+        "================ Zertifikat 0 ================",
+        "Antragsteller: CN=portless Local CA",
+        "Zertifikathash(sha1): nicht verfuegbar",
+        "================ Zertifikat 1 ================",
+        "Antragsteller: CN=Andere Stelle",
+        `Zertifikathash(sha1): ${fingerprint}`,
+      ].join("\n")
+    );
+
+    expect(
+      listWindowsRootCAsMatching("portless Local CA", { command: "certutil.exe", run })
+    ).toEqual({
+      certs: [],
+      error: "Could not parse a matching Windows Root certificate thumbprint from certutil output.",
+    });
   });
 });

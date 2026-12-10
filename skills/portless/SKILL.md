@@ -684,7 +684,7 @@ The local CA may not be trusted yet. Run:
 portless trust
 ```
 
-This adds the portless local CA to your system trust store. On macOS, `portless trust` removes earlier `portless Local CA` certificates from the login and System keychains. Restart the browser after trusting the CA.
+This adds the portless local CA to your system trust store. On macOS, `portless trust` removes the CAs this state directory replaced from the login and System keychains. CAs that belong to another state directory stay untouched. Restart the browser after trusting the CA.
 
 Newly generated local CAs carry critical X.509 Name Constraints that limit certificates to `localhost`, `local`, and configured TLDs in browsers and TLS clients that enforce trust-anchor constraints. Adding a TLD outside a constrained CA's scope replaces that CA but does not affect existing unconstrained CAs.
 

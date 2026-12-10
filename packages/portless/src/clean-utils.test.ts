@@ -406,6 +406,42 @@ describe("attemptCATrustRemovalForCleanup", () => {
     }
   });
 
+  it("dispatches CA removal for a Linux CA that outlives ca.pem (#672)", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-orphan-"));
+    const untrust = vi.fn((_stateDir: string) => ({ removed: true }));
+    const trustMayRemain = vi.fn(() => true);
+
+    try {
+      fs.writeFileSync(path.join(tmpDir, "ca-key.pem"), "key");
+
+      const results = attemptCATrustRemovalForCleanup([tmpDir], untrust, trustMayRemain);
+
+      expect(trustMayRemain).toHaveBeenCalledWith(tmpDir);
+      expect(untrust).toHaveBeenCalledWith(tmpDir);
+      expect(results.get(tmpDir)).toEqual({ removed: true });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not dispatch CA removal for an empty profile with no trusted CA (#672)", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-empty-"));
+    const untrust = vi.fn((_stateDir: string) => ({ removed: true }));
+    const trustMayRemain = vi.fn(() => false);
+
+    try {
+      fs.writeFileSync(path.join(tmpDir, "routes.json"), "[]");
+
+      const results = attemptCATrustRemovalForCleanup([tmpDir], untrust, trustMayRemain);
+
+      expect(trustMayRemain).toHaveBeenCalledWith(tmpDir);
+      expect(untrust).not.toHaveBeenCalled();
+      expect(results.size).toBe(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("reports an lstat EACCES for the CA path without calling untrust", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-eacces-"));
     const untrust = vi.fn(() => ({ removed: true }));
@@ -472,4 +508,132 @@ describe("attemptCATrustRemovalForCleanup", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("attempts removal when ca.pem is gone but tracked CA history remains", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-history-"));
+    const untrust = vi.fn(() => ({ removed: true }));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "ca.history.json"), "[]\n", { mode: 0o600 });
+
+      const results = attemptCATrustRemovalForCleanup([tmpDir], untrust);
+
+      expect(untrust).toHaveBeenCalledWith(tmpDir);
+      expect(results.get(tmpDir)).toEqual({ removed: true });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("attempts removal when ca.pem is gone but a history overflow marker remains", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-overflow-"));
+    const untrust = vi.fn(() => ({ removed: true }));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "ca.history-overflow"), "1\n", { mode: 0o600 });
+
+      const results = attemptCATrustRemovalForCleanup([tmpDir], untrust);
+
+      expect(untrust).toHaveBeenCalledWith(tmpDir);
+      expect(results.get(tmpDir)).toEqual({ removed: true });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "fails closed on a symlinked history overflow marker",
+    () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-overflow-link-"));
+      const target = path.join(tmpDir, "elsewhere");
+      const markerPath = path.join(tmpDir, "ca.history-overflow");
+      const untrust = vi.fn(() => ({ removed: true }));
+      try {
+        fs.writeFileSync(target, "1\n", { mode: 0o600 });
+        fs.symlinkSync(target, markerPath);
+
+        const results = attemptCATrustRemovalForCleanup([tmpDir], untrust);
+
+        expect(untrust).not.toHaveBeenCalled();
+        expect(results.get(tmpDir)).toMatchObject({ removed: false });
+        expect(results.get(tmpDir)?.error).toContain("symlinked ca.history-overflow");
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it("fails closed on a directory history overflow marker", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-overflow-dir-"));
+    const markerPath = path.join(tmpDir, "ca.history-overflow");
+    const untrust = vi.fn(() => ({ removed: true }));
+    try {
+      fs.mkdirSync(markerPath);
+
+      const results = attemptCATrustRemovalForCleanup([tmpDir], untrust);
+
+      expect(untrust).not.toHaveBeenCalled();
+      expect(results.get(tmpDir)).toMatchObject({ removed: false });
+      expect(results.get(tmpDir)?.error).toContain("non-regular ca.history-overflow");
+      expect(fs.lstatSync(markerPath).isDirectory()).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("attempts removal when ca.pem is gone but a trust refresh is pending", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-refresh-"));
+    const untrust = vi.fn(() => ({ removed: false, error: "trust refresh failed" }));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "ca.trust-refresh-pending"), "1\n", { mode: 0o600 });
+
+      const results = attemptCATrustRemovalForCleanup([tmpDir], untrust);
+
+      expect(untrust).toHaveBeenCalledWith(tmpDir);
+      expect(results.get(tmpDir)).toEqual({ removed: false, error: "trust refresh failed" });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("fails closed on a symlinked CA history file", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-link-"));
+    const target = path.join(tmpDir, "elsewhere.json");
+    const historyPath = path.join(tmpDir, "ca.history.json");
+    const untrust = vi.fn(() => ({ removed: true }));
+    try {
+      fs.writeFileSync(target, "[]\n", { mode: 0o600 });
+      fs.symlinkSync(target, historyPath);
+
+      const results = attemptCATrustRemovalForCleanup([tmpDir], untrust);
+
+      expect(untrust).not.toHaveBeenCalled();
+      expect(results.get(tmpDir)).toMatchObject({ removed: false });
+      expect(results.get(tmpDir)?.error).toContain("symlinked ca.history.json");
+      expect(fs.lstatSync(historyPath).isSymbolicLink()).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "fails closed on a symlinked trust refresh marker",
+    () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-clean-trust-refresh-link-"));
+      const target = path.join(tmpDir, "elsewhere");
+      const markerPath = path.join(tmpDir, "ca.trust-refresh-pending");
+      const untrust = vi.fn(() => ({ removed: true }));
+      try {
+        fs.writeFileSync(target, "1\n", { mode: 0o600 });
+        fs.symlinkSync(target, markerPath);
+
+        const results = attemptCATrustRemovalForCleanup([tmpDir], untrust);
+
+        expect(untrust).not.toHaveBeenCalled();
+        expect(results.get(tmpDir)).toMatchObject({ removed: false });
+        expect(results.get(tmpDir)?.error).toContain("symlinked ca.trust-refresh-pending");
+        expect(fs.lstatSync(markerPath).isSymbolicLink()).toBe(true);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  );
 });
