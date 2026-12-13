@@ -501,7 +501,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "doctor",
     "Run doctor",
-    "Check local portless health, including the proxy, certificates, and routes.",
+    "Check local portless health, including the proxy, certificates, and routes. On Linux, NSS browser trust requires the matching CA fingerprint and TLS CA trust flags, regardless of the certificate's nickname.",
     {
       json: { type: "boolean", description: "Return the report as JSON." },
       lan: {

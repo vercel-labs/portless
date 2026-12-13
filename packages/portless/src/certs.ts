@@ -1278,12 +1278,17 @@ function nssCertutil(
 
 const NSS_TRUST_LINE = /^(.*?)\s+([^\s,]*,[^\s,]*,[^\s,]*)$/;
 
-function nssTrustFlagsForNickname(listing: string, nickname: string): string | undefined {
+function nssTrustedNicknames(listing: string, preferredNickname: string): string[] {
+  const nicknames: string[] = [];
   for (const line of listing.split(/\r?\n/)) {
     const match = NSS_TRUST_LINE.exec(line.trim());
-    if (match?.[1].trim() === nickname) return match[2];
+    if (!match || !match[2].split(",")[0].includes("C")) continue;
+    const nickname = match[1].trim();
+    // Check the usual name first without requiring certificates to use it.
+    if (nickname === preferredNickname) nicknames.unshift(nickname);
+    else nicknames.push(nickname);
   }
-  return undefined;
+  return nicknames;
 }
 
 type NSSAccess =
@@ -1324,21 +1329,18 @@ function inspectLinuxNSSStore(
   if (access.status === "unavailable") return { state: "unavailable", hint: access.hint };
 
   try {
-    const nickname = nssNickname(caCertPem);
     const listing = nssCertutil(access.database, ["-L"], undefined, access.certutilPath);
-    const flags = nssTrustFlagsForNickname(listing, nickname);
-    if (!flags?.split(",")[0].includes("C")) {
-      return { state: "untrusted", hint: "Run: portless trust" };
-    }
-    const pem = nssCertutil(
-      access.database,
-      ["-L", "-n", nickname, "-a"],
-      undefined,
-      access.certutilPath
-    );
     const expected = new crypto.X509Certificate(caCertPem).fingerprint256;
-    if (new crypto.X509Certificate(pem).fingerprint256 === expected) {
-      return { state: "trusted" };
+    for (const nickname of nssTrustedNicknames(listing, nssNickname(caCertPem))) {
+      const pem = nssCertutil(
+        access.database,
+        ["-L", "-n", nickname, "-a"],
+        undefined,
+        access.certutilPath
+      );
+      if (new crypto.X509Certificate(pem).fingerprint256 === expected) {
+        return { state: "trusted" };
+      }
     }
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error);

@@ -121,6 +121,7 @@ function certAgeMs(certPath: string): number {
 const localOpensslBackdates = opensslSupportsNotBefore(
   execFileSync("openssl", ["version"], { encoding: "utf-8" })
 );
+const hasNSSCertutil = process.platform === "linux" && !spawnSync("certutil", ["-H"]).error;
 
 describe("opensslSupportsNotBefore", () => {
   it("is true only from OpenSSL 3.4 on", () => {
@@ -2271,6 +2272,106 @@ describe("Linux CA trust", () => {
       vi.stubEnv("PATH", fakePath());
       expect(untrustCA(tmpDir)).toEqual({ removed: true });
       expect(fs.existsSync(path.join(nssdb, ".stub-nss-store.pem"))).toBe(false);
+    }
+  );
+
+  it.skipIf(process.platform !== "linux").each(["portless-ca", "My development CA"])(
+    "recognizes the trusted CA under the NSS nickname %s (#680)",
+    (nickname) => {
+      const { caPath } = ensureCerts(tmpDir);
+      const nssdb = path.join(homeDir, ".pki", "nssdb");
+      fs.mkdirSync(nssdb, { recursive: true });
+      const { bundlePath, config } = createTrustConfig();
+      fs.copyFileSync(caPath, bundlePath);
+      installFakeCertutil();
+      fs.copyFileSync(caPath, path.join(nssdb, ".stub-nss-store.pem"));
+      fs.writeFileSync(path.join(nssdb, ".stub-nss-store.nick"), nickname);
+      fs.writeFileSync(path.join(nssdb, ".stub-nss-store.trust"), "C,,");
+      const linux = { activeConfig: config, osRelease: "ID=ubuntu\n", envPath: fakePath() };
+
+      expect(inspectTrust(tmpDir, { linux }).stores.browser).toBe("trusted");
+      expect(ensureTrust(tmpDir, { linux }).state).toBe("trusted");
+      expect(fs.readFileSync(path.join(nssdb, ".stub-nss-store.nick"), "utf-8")).toBe(nickname);
+    }
+  );
+
+  it.skipIf(process.platform !== "linux").each([",C,", "c,,", "p,,"])(
+    "does not accept an NSS alias without TLS CA trust (%s)",
+    (flags) => {
+      const { caPath } = ensureCerts(tmpDir);
+      const nssdb = path.join(homeDir, ".pki", "nssdb");
+      fs.mkdirSync(nssdb, { recursive: true });
+      const { bundlePath, config } = createTrustConfig();
+      fs.copyFileSync(caPath, bundlePath);
+      installFakeCertutil();
+      fs.copyFileSync(caPath, path.join(nssdb, ".stub-nss-store.pem"));
+      fs.writeFileSync(path.join(nssdb, ".stub-nss-store.nick"), "portless-ca");
+      fs.writeFileSync(path.join(nssdb, ".stub-nss-store.trust"), flags);
+
+      const linux = { activeConfig: config, osRelease: "ID=ubuntu\n", envPath: fakePath() };
+      expect(inspectTrust(tmpDir, { linux }).stores.browser).toBe("untrusted");
+    }
+  );
+
+  it.skipIf(process.platform !== "linux")("rejects a trusted NSS alias for a different CA", () => {
+    const { caPath } = ensureCerts(tmpDir);
+    const previousCA = fs.readFileSync(caPath);
+    replaceCA(tmpDir);
+    const nssdb = path.join(homeDir, ".pki", "nssdb");
+    fs.mkdirSync(nssdb, { recursive: true });
+    const { bundlePath, config } = createTrustConfig();
+    fs.copyFileSync(caPath, bundlePath);
+    installFakeCertutil();
+    fs.writeFileSync(path.join(nssdb, ".stub-nss-store.pem"), previousCA);
+    fs.writeFileSync(path.join(nssdb, ".stub-nss-store.nick"), "portless-ca");
+    fs.writeFileSync(path.join(nssdb, ".stub-nss-store.trust"), "C,,");
+
+    const linux = { activeConfig: config, osRelease: "ID=ubuntu\n", envPath: fakePath() };
+    expect(inspectTrust(tmpDir, { linux }).stores.browser).toBe("untrusted");
+  });
+
+  it.skipIf(!hasNSSCertutil).each(["C,,", ",,"])(
+    "recognizes an existing certificate alias with real NSS certutil (%s)",
+    (flags) => {
+      const { caPath } = ensureCerts(tmpDir);
+      const nssdb = path.join(homeDir, ".pki", "nssdb");
+      fs.mkdirSync(nssdb, { recursive: true });
+      const { bundlePath, config } = createTrustConfig();
+      fs.copyFileSync(caPath, bundlePath);
+      execFileSync("certutil", ["-N", "-d", `sql:${nssdb}`, "--empty-password"]);
+      const otherCA = ensureCerts(path.join(tmpDir, "other-ca"));
+      execFileSync("certutil", [
+        "-d",
+        `sql:${nssdb}`,
+        "-A",
+        "-n",
+        "Other root",
+        "-t",
+        "C,,",
+        "-i",
+        otherCA.caPath,
+      ]);
+      execFileSync("certutil", [
+        "-d",
+        `sql:${nssdb}`,
+        "-A",
+        "-n",
+        "portless-ca",
+        "-t",
+        flags,
+        "-i",
+        caPath,
+      ]);
+      const linux = { activeConfig: config, osRelease: "ID=ubuntu\n", envPath: originalPath };
+
+      expect(inspectTrust(tmpDir, { linux }).stores.browser).toBe(
+        flags === "C,," ? "trusted" : "untrusted"
+      );
+      expect(ensureTrust(tmpDir, { linux }).state).toBe(flags === "C,," ? "trusted" : "installed");
+      expect(inspectTrust(tmpDir, { linux }).stores.browser).toBe("trusted");
+      const listing = execFileSync("certutil", ["-d", `sql:${nssdb}`, "-L"], { encoding: "utf-8" });
+      expect(listing).toContain("portless-ca");
+      expect(listing).toContain("Other root");
     }
   );
 

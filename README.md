@@ -37,6 +37,8 @@ Portless starts the proxy if needed, then runs your `dev` script and prints a UR
 
 By default, the proxy serves HTTPS on port 443. The first HTTPS run adds a local certificate authority to your system trust store and may prompt for `sudo` on macOS and Linux. See [HTTPS setup](https://portless.sh/https), or pass `--no-tls` to use HTTP.
 
+On Linux, Portless recognizes the same CA already trusted by Chrome or Chromium under a different NSS certificate nickname. It checks the CA's SHA-256 fingerprint and TLS CA trust flags.
+
 To choose the hostname yourself, pass a name and the dev server command. For example, from a Next.js project:
 
 ```bash
