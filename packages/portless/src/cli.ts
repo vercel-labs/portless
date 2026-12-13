@@ -3114,8 +3114,10 @@ the login and System keychains. When the CA is already trusted and no keychain
 cleanup needs authorization, the command exits without prompting.
 
 On Linux, Chrome and Chromium also read a per-user NSS database at
-~/.pki/nssdb or ~/.local/share/pki/nssdb, which needs certutil to update. On
-NixOS and other declarative systems, run portless with --no-tls or add the CA
+~/.pki/nssdb or ~/.local/share/pki/nssdb, which needs certutil to update.
+Browser trust checks match the CA fingerprint and TLS CA trust flags,
+regardless of the certificate's nickname. On NixOS and other declarative
+systems, run portless with --no-tls or add the CA
 to your system configuration instead.
 
 On macOS and Linux, the state directory and each parent directory must be

@@ -300,6 +300,8 @@ On Linux, `portless trust` supports Debian/Ubuntu, Arch, Fedora/RHEL/CentOS, and
 
 On Linux, `portless trust` also updates the invoking user's existing Chrome/Chromium NSS database (`~/.pki/nssdb`, or `~/.local/share/pki/nssdb` on Chromium M146 and later when `~/.pki/nssdb` does not exist). Install NSS `certutil` (`libnss3-tools` on Debian/Ubuntu, `nss-tools` on Fedora/RHEL, `nss` on Arch, or `mozilla-nss-tools` on openSUSE), rerun `portless trust`, and restart the browser. Without `certutil`, system trust still succeeds with a warning and `portless doctor` flags the missing browser trust. `portless clean` removes the CA from the NSS database too.
 
+Browser trust checks match the CA's SHA-256 fingerprint and require TLS CA trust in NSS, regardless of the certificate's nickname. A matching CA already trusted under another nickname does not need to be imported again.
+
 Portless sets `NODE_EXTRA_CA_CERTS` in child processes so Node.js trusts the portless CA. When the variable is already set, portless merges that bundle with the portless CA instead of replacing it, so an existing corporate CA bundle and local HTTPS routes are both trusted. For a Node.js process you start outside portless, run `eval "$(portless env)"` to export the combined bundle before the process starts; the same command exports `PORTLESS_LAN=1` in LAN mode. Without it, point `NODE_EXTRA_CA_CERTS` at `~/.portless/ca.pem`, or use `--no-tls`.
 
 Embedded macOS WebViews (`WKWebView`) and remote SSH sessions can reject the local CA; use `--no-tls` in those cases.
