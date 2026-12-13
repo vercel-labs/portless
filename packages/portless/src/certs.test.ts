@@ -2367,7 +2367,10 @@ describe("Linux CA trust", () => {
       expect(inspectTrust(tmpDir, { linux }).stores.browser).toBe(
         flags === "C,," ? "trusted" : "untrusted"
       );
-      expect(ensureTrust(tmpDir, { linux }).state).toBe(flags === "C,," ? "trusted" : "installed");
+      expect(ensureTrust(tmpDir, { linux }).stores).toEqual({
+        system: "trusted",
+        browser: "trusted",
+      });
       expect(inspectTrust(tmpDir, { linux }).stores.browser).toBe("trusted");
       const listing = execFileSync("certutil", ["-d", `sql:${nssdb}`, "-L"], { encoding: "utf-8" });
       expect(listing).toContain("portless-ca");
