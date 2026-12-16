@@ -6648,3 +6648,158 @@ if (mode === "measure") {
     }
   );
 });
+
+describe("CA cleanup attribution (#672)", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-attribution-test-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function linuxConfig(certDir: string, bundlePaths: string[] = []) {
+    return { certDir, updateCommand: "refresh-linux-trust", bundlePaths };
+  }
+
+  itPosix(
+    "does not dispatch CA removal for a profile that never had a CA when the browser store cannot be inspected (#672)",
+    () => {
+      const config = linuxConfig(path.join(tmpDir, "linux-trust"));
+      const databases = stubTwoNSSDatabases();
+      try {
+        // The user NSS database exists, but no certutil can read it.
+        const linux = () => ({
+          configs: [config],
+          activeConfig: config,
+          envPath: "/nonexistent-portless-path",
+        });
+        const untrust = vi.fn((stateDir: string) =>
+          withPlatform("linux", () => untrustCA(stateDir, { linux: linux() }))
+        );
+        const results = withPlatform("linux", () =>
+          attemptCATrustRemovalForCleanup([tmpDir], untrust, (stateDir) =>
+            hasRemainingCATrust(stateDir, { linux: linux() })
+          )
+        );
+
+        // An empty state directory never installed a CA, so the store it cannot
+        // read must not look like remaining trust or dispatch a removal.
+        expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux: linux() }))).toBe(
+          false
+        );
+        expect(results.size).toBe(0);
+        expect(untrust).not.toHaveBeenCalled();
+
+        // A directory that did install a CA still fails closed on the same store.
+        ensureCerts(tmpDir);
+        expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux: linux() }))).toBe(
+          true
+        );
+      } finally {
+        databases.cleanup();
+      }
+    }
+  );
+
+  itPosix(
+    "fails closed when a legacy profile keeps a replaced portless CA in the Linux anchor and bundle (#672)",
+    () => {
+      // A directory from before ca.history-complete existed: its journal cannot
+      // name the CA it replaced, so the copies below are the only evidence.
+      writeTestCA(tmpDir);
+      const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+      const otherCA = ensureCerts(otherDir).caPath;
+      const otherPem = fs.readFileSync(otherCA, "utf-8");
+      const trustDir = path.join(tmpDir, "linux-trust");
+      const installed = path.join(trustDir, "portless-ca.crt");
+      const bundlePath = path.join(tmpDir, "ca-certificates.crt");
+      const config = linuxConfig(trustDir, [bundlePath]);
+      fs.mkdirSync(trustDir);
+      fs.copyFileSync(otherCA, installed);
+      fs.writeFileSync(bundlePath, otherPem);
+      const runUpdate = vi.fn<(command: string) => void>();
+      const linux = { configs: [config], activeConfig: config };
+
+      expect(withPlatform("linux", () => hasRemainingCATrust(tmpDir, { linux }))).toBe(true);
+
+      const removal = untrustCALinux(tmpDir, { ...linux, runUpdate });
+
+      expect(removal.removed).toBe(false);
+      expect(removal.error).toContain("cannot attribute");
+      expect(runUpdate).not.toHaveBeenCalled();
+      expect(fs.readFileSync(installed, "utf-8")).toBe(otherPem);
+      expect(fs.readFileSync(bundlePath, "utf-8")).toBe(otherPem);
+    }
+  );
+
+  itPosix(
+    "keeps macOS cleanup closed when only server.pem proves the CA and the keychain copy cannot be attributed (#672)",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const current = readCert(caPath);
+      const keychain = simulateKeychain(false);
+      keychain.seed(keychain.loginKeychain, current);
+      fs.rmSync(caPath);
+      fs.rmSync(path.join(tmpDir, "ca-key.pem"));
+
+      // server.pem was issued by the CA still in the keychain, so cleanup must
+      // not delete the remaining identity and call the trust removed.
+      expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+      const removal = withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos }));
+
+      expect(removal.removed).toBe(false);
+      expect(removal.error).toContain("cannot attribute");
+      expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(current)]);
+
+      // With nothing left in the keychain the same identity files clean up.
+      const empty = simulateKeychain(false);
+      expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: empty.macos }))).toBe(false);
+      expect(withDarwin(() => untrustCA(tmpDir, { macos: empty.macos }))).toEqual({
+        removed: true,
+      });
+    }
+  );
+
+  itPosix(
+    "finishes macOS cleanup when an overflow marker meets only another state directory's keychain CA (#672)",
+    () => {
+      const profileA = fs.mkdtempSync(path.join(tmpDir, "profile-a-"));
+      const profileB = fs.mkdtempSync(path.join(tmpDir, "profile-b-"));
+      const other = readCert(ensureCerts(profileB).caPath);
+      const keychain = simulateKeychain(false);
+      keychain.seed(keychain.loginKeychain, other);
+      const overflowPath = path.join(profileA, "ca.history-overflow");
+      fs.writeFileSync(overflowPath, "1\n", { mode: 0o600 });
+      const savedStateDir = process.env.PORTLESS_STATE_DIR;
+      try {
+        // On its own the marker keeps the cleanup closed, because the leftover
+        // could be an evicted replaced CA of this directory.
+        expect(withDarwin(() => hasRemainingCATrust(profileA, { macos: keychain.macos }))).toBe(
+          true
+        );
+        const blocked = withDarwin(() => untrustCA(profileA, { macos: keychain.macos }));
+        expect(blocked.removed).toBe(false);
+        expect(blocked.error).toContain("ca.history-overflow");
+        expect(fs.existsSync(overflowPath)).toBe(true);
+
+        // Once profile B still names that CA it provably belongs to B, so the
+        // retry finishes instead of failing on every run.
+        process.env.PORTLESS_STATE_DIR = profileB;
+        expect(withDarwin(() => hasRemainingCATrust(profileA, { macos: keychain.macos }))).toBe(
+          false
+        );
+        expect(withDarwin(() => untrustCA(profileA, { macos: keychain.macos }))).toEqual({
+          removed: true,
+        });
+        expect(fs.existsSync(overflowPath)).toBe(false);
+        expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(other)]);
+      } finally {
+        if (savedStateDir === undefined) delete process.env.PORTLESS_STATE_DIR;
+        else process.env.PORTLESS_STATE_DIR = savedStateDir;
+      }
+    }
+  );
+});

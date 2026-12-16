@@ -1722,14 +1722,17 @@ function linuxTrustBundleHasPortlessCA(config: LinuxCATrustConfig, owns: LinuxTr
  * index. A portless-named CA they still carry that this directory cannot
  * attribute may therefore be one of its own, so cleanup fails closed instead of
  * deleting another directory's CA or reporting a removal it cannot prove.
- * Unreadable sources and bundles also fail closed.
+ * Unreadable sources and bundles also fail closed. A copy another state
+ * directory still names is that profile's CA, so it is not counted.
  */
 function linuxUnattributedPortlessCA(
   configs: readonly LinuxCATrustConfig[],
   activeConfig: LinuxCATrustConfig,
-  owns: LinuxTrustOwner
+  owns: LinuxTrustOwner,
+  claimedElsewhere?: (pem: string) => boolean
 ): boolean {
-  const unattributed: LinuxTrustOwner = (pem) => !owns(pem) && isPortlessLocalCAPem(pem);
+  const unattributed: LinuxTrustOwner = (pem) =>
+    !owns(pem) && isPortlessLocalCAPem(pem) && claimedElsewhere?.(pem) !== true;
   const sources = inspectLinuxTrustSources(configs, unattributed);
   if (sources.owned.length > 0 || sources.unknown.length > 0) return true;
   return linuxTrustBundleHasPortlessCA(activeConfig, unattributed);
@@ -1863,15 +1866,72 @@ function hasPriorCATrustEvidence(stateDir: string): boolean {
 }
 
 /**
+ * Other portless state directories this machine may hold a CA for. Cleanup uses
+ * them only to prove that a keychain, distro, or bundle copy belongs to another
+ * profile: a copy another directory still names is never this directory's
+ * ambiguous leftover, so it cannot keep cleanup failing forever. Fail-open, so
+ * an unreadable peer simply claims nothing.
+ */
+function otherPortlessStateDirs(stateDir: string): string[] {
+  const canonical = (dir: string): string => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return path.resolve(dir);
+    }
+  };
+  const own = canonical(stateDir);
+  const candidates = [
+    process.env.PORTLESS_STATE_DIR?.trim(),
+    path.join(resolveUserHome(), ".portless"),
+    process.platform === "win32" ? path.join(os.tmpdir(), "portless") : "/tmp/portless",
+  ];
+  const dirs = new Set<string>();
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const resolved = canonical(candidate);
+    if (resolved === own || !pathExists(resolved)) continue;
+    dirs.add(resolved);
+  }
+  return [...dirs];
+}
+
+/**
+ * Whether another state directory still names this CA as its own through its
+ * ca.pem, ca-key.pem public key, or recorded replaced CA fingerprints. Read
+ * only: cleanup never writes to or deletes from another state directory.
+ */
+function caNamedByOtherStateDir(stateDir: string, pem: string): boolean {
+  const cert = parseX509Certificate(pem);
+  if (cert === null) return false;
+  const sha256 = canonicalFingerprint(cert.fingerprint256);
+  const spki = certificateSpkiBytes(pem);
+  for (const dir of otherPortlessStateDirs(stateDir)) {
+    const history = inspectReplacedCAHistory(dir);
+    if (history.ok && history.entries.some((entry) => entry.sha256 === sha256)) return true;
+    const peerCA = readRegularFileBoundedNoFollow(path.join(dir, CA_CERT_FILE), MAX_CA_CERT_BYTES);
+    const peerCert = peerCA === undefined ? null : parseX509Certificate(peerCA);
+    if (peerCert !== null && canonicalFingerprint(peerCert.fingerprint256) === sha256) return true;
+    if (spki === null) continue;
+    const peerKey = readRegularFileBoundedNoFollow(path.join(dir, CA_KEY_FILE), MAX_CA_CERT_BYTES);
+    const peerSpki = peerKey === undefined ? null : privateKeySpkiBytes(peerKey);
+    if (peerSpki !== null && peerSpki.equals(spki)) return true;
+  }
+  return false;
+}
+
+/**
  * Whether Linux CA trust for this state directory is still installed: a distro
  * CA source it owns, a compiled bundle that still carries it, a Chrome/Chromium
  * NSS entry it owns, or a source or bundle that cannot be inspected. Uses the
  * same ownership and fail-closed rules as untrustCALinux so clean and sudo
  * retries never report a removal the system did not complete. A portless CA that
- * cannot be attributed counts as remaining when this directory still holds CA
- * identity files, because the CA it installed may be exactly that one, and in
- * the NSS database when the replaced-CA journal predates this directory's CA,
- * because the entry may be a root installed before replacements were tracked.
+ * cannot be attributed counts as remaining in a source or bundle when this
+ * directory still holds CA identity files, because the CA it installed may be
+ * exactly that one, and in the NSS database when the replaced-CA journal
+ * predates this directory's CA, because the entry may be a root installed
+ * before replacements were tracked. A copy another state directory names is
+ * that profile's CA and never keeps this cleanup open.
  */
 function linuxTrustRemains(
   stateDir: string,
@@ -1912,8 +1972,18 @@ function linuxTrustRemains(
     hasCAIdentityFiles(stateDir),
     overflowed
   );
+  // A journal that predates this directory's CA cannot name the replaced CAs it
+  // installed before ca.history.json existed, so a portless CA in a distro
+  // source or bundle that this directory cannot attribute may still be one of
+  // its own, exactly as for an NSS entry. Only a directory that still holds CA
+  // identity files can have installed one, and a copy another state directory
+  // names is that profile's CA and never keeps this cleanup open.
+  const legacyUnattributed = !widened && legacyHistory && hasCAIdentityFiles(stateDir);
   return (
-    (widened && linuxUnattributedPortlessCA(configs, activeConfig, owner.owns)) ||
+    ((widened || legacyUnattributed) &&
+      linuxUnattributedPortlessCA(configs, activeConfig, owner.owns, (pem) =>
+        caNamedByOtherStateDir(stateDir, pem)
+      )) ||
     linuxTrustBundleHasPortlessCA(activeConfig, owner.owns) ||
     linuxNSSRemains(
       {
@@ -1922,6 +1992,10 @@ function linuxTrustRemains(
         // Widening already counts every non-current entry, so only the plain
         // case needs the legacy journal to keep unattributed entries remaining.
         legacyHistory: !widened && legacyHistory,
+        // Without a CA, a journal, or a refresh marker this directory never
+        // installed a root, so a browser database it cannot inspect must not
+        // keep the cleanup open.
+        localCAEvidence: hasPriorCATrustEvidence(stateDir),
       },
       nss,
       options?.envPath
@@ -2301,6 +2375,12 @@ type LinuxNSSScope = {
   overflowed: boolean;
   /** ca.history.json predates this directory's CA, so unlisted entries may be its own. */
   legacyHistory?: boolean;
+  /**
+   * Whether this directory ever installed a CA. A database that cannot be
+   * inspected keeps cleanup open only when it did, so a profile that never had
+   * a CA is not blocked by a browser store it cannot read.
+   */
+  localCAEvidence?: boolean;
   /** Current CA fingerprint that stays installed during trust pruning. */
   keepSha256?: string | null;
   /** Message when a portless entry cleanup cannot attribute stays installed. */
@@ -2325,6 +2405,17 @@ function nssEntryUnattributed(scope: LinuxNSSScope, pem: string): boolean {
 }
 
 /**
+ * Whether a Chrome/Chromium database that cannot be inspected keeps cleanup
+ * open. A portless CA this directory may have installed stays unproven, so a
+ * directory with a CA, a journal, or a refresh marker fails closed, while one
+ * with none of them never installed an entry and cannot be blocked by a store
+ * it cannot read.
+ */
+function nssUnreadableKeepsCleanupOpen(scope: LinuxNSSScope): boolean {
+  return scope.overflowed || scope.legacyHistory === true || scope.localCAEvidence !== false;
+}
+
+/**
  * Whether the Chrome/Chromium NSS database still carries a portless CA this
  * state directory owns. After a history overflow an unattributed portless entry
  * may be an evicted replaced CA, and a directory whose journal predates its CA
@@ -2335,7 +2426,7 @@ function nssEntryUnattributed(scope: LinuxNSSScope, pem: string): boolean {
 function linuxNSSRemains(scope: LinuxNSSScope, nss?: LinuxNSSOptions, envPath?: string): boolean {
   const access = resolveNSSAccess(envPath, nss);
   if (access.status === "not-applicable") return false;
-  if (access.status === "unavailable") return true;
+  if (access.status === "unavailable") return nssUnreadableKeepsCleanupOpen(scope);
   try {
     return listLinuxNSSPortlessCerts(access, nss).some((cert) =>
       scope.overflowed
@@ -2375,7 +2466,11 @@ function removeOwnedLinuxNSSCerts(
 ): { removed: boolean; error?: string } {
   const access = resolveNSSAccess(envPath, nss);
   if (access.status === "not-applicable") return { removed: true };
-  if (access.status === "unavailable") return { removed: false, error: access.reason };
+  if (access.status === "unavailable") {
+    return nssUnreadableKeepsCleanupOpen(scope)
+      ? { removed: false, error: access.reason }
+      : { removed: true };
+  }
   try {
     const installed = listLinuxNSSPortlessCerts(access, nss);
     const owned = installed.filter((cert) => nssEntryOwned(scope, cert.pem));
@@ -4297,7 +4392,9 @@ function pruneStaleMacOSCAsUnlocked(
   const stale = initial.certs.filter((cert) => cert.sha256 !== currentSha256 && owner.owns(cert));
   if (stale.length === 0) {
     retainReplacedMacOSCAs(stateDir, recorded, initial.certs);
-    const unattributed = macOSUnattributedCAs(initial.certs, currentSha256, owner.owns);
+    const unattributed = macOSUnattributedCAs(initial.certs, currentSha256, owner.owns).filter(
+      (cert) => !caNamedByOtherStateDir(stateDir, cert.pem)
+    );
     if (overflow.state === "present" && unattributed.length > 0) {
       throw macOSHistoryOverflowError(unattributed);
     }
@@ -4333,7 +4430,9 @@ function pruneStaleMacOSCAsUnlocked(
     }
     throw error;
   }
-  const unattributed = macOSUnattributedCAs(after.certs, currentSha256, owner.owns);
+  const unattributed = macOSUnattributedCAs(after.certs, currentSha256, owner.owns).filter(
+    (cert) => !caNamedByOtherStateDir(stateDir, cert.pem)
+  );
   if (overflow.state === "present" && unattributed.length > 0) {
     throw macOSHistoryOverflowError(unattributed);
   }
@@ -4902,12 +5001,21 @@ export function hasRemainingCATrust(
     const owner = macOSKeychainOwner(stateDir, caCertPem, certs);
     if (!owner.ok) return true;
     if (certs.some((cert) => owner.owns(cert))) return true;
-    // After a history overflow an evicted replaced CA can no longer be told
-    // apart from another directory's portless CA, so any leftover portless CA
-    // keeps cleanup closed instead of reporting its trust removed.
-    return (
-      overflow.state === "present" &&
-      macOSUnattributedCAs(certs, currentSha256, owner.owns).length > 0
+    // Without ca.pem or a usable ca-key.pem no keychain copy can be attributed
+    // to this directory, so a directory that still holds CA identity files (a
+    // server.pem issued by that CA, for example) keeps cleanup closed instead
+    // of deleting its evidence while the CA stays trusted. After a history
+    // overflow an evicted replaced CA cannot be told apart from another
+    // directory's CA either, so any leftover portless CA keeps cleanup closed.
+    // A copy another state directory still names is that profile's CA.
+    const caKey =
+      currentCert === null ? inspectStateDirCAKey(stateDir) : { state: "missing" as const };
+    const ambiguous =
+      overflow.state === "present" ||
+      (currentCert === null && caKey.state !== "valid" && hasCAIdentityFiles(stateDir));
+    if (!ambiguous) return false;
+    return macOSUnattributedCAs(certs, currentSha256, owner.owns).some(
+      (cert) => !caNamedByOtherStateDir(stateDir, cert.pem)
     );
   }
   if (process.platform === "win32" || (process.platform === "linux" && isWSL())) {
@@ -5153,10 +5261,29 @@ function untrustCAMacOSScoped(
     const detail = `${CA_COMMON_NAME} certificates remain in ${keychains.join(", ")}${hint}`;
     return { removed: false, error: [detail, ...errors].join("; ") };
   }
-  if (overflow.state === "present") {
-    const unattributed = macOSUnattributedCAs(after.certs, current?.sha256, owner.owns);
+  const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
+  const caKey =
+    currentCert === null ? inspectStateDirCAKey(stateDir) : { state: "missing" as const };
+  const ambiguous =
+    overflow.state === "present" ||
+    (currentCert === null && caKey.state !== "valid" && hasCAIdentityFiles(stateDir));
+  if (ambiguous) {
+    // A keychain copy this directory cannot attribute may be an evicted
+    // replaced CA or the CA whose server.pem it still holds, so removal fails
+    // closed instead of reporting trust gone. A copy another state directory
+    // names belongs to that profile, which keeps this cleanup able to finish.
+    const unattributed = macOSUnattributedCAs(after.certs, current?.sha256, owner.owns).filter(
+      (cert) => !caNamedByOtherStateDir(stateDir, cert.pem)
+    );
     if (unattributed.length > 0) {
-      return { removed: false, error: macOSHistoryOverflowError(unattributed).message };
+      const keychains = [...new Set(unattributed.map((cert) => cert.keychain))];
+      return {
+        removed: false,
+        error:
+          overflow.state === "present"
+            ? macOSHistoryOverflowError(unattributed).message
+            : `A ${CA_COMMON_NAME} certificate this state directory cannot attribute remains in ${keychains.join(", ")}; restore ${CA_CERT_FILE}, then verify ownership before removing it manually, since it may belong to another profile`,
+      };
     }
   }
   const stillTrusted =
@@ -5306,6 +5433,16 @@ function untrustCALinuxWithHandle(
     hasCAIdentityFiles(handle.canonical),
     overflow.state === "present"
   );
+  // A journal that predates this directory's CA cannot name the replaced roots
+  // it installed before ca.history.json existed, so a portless CA in a source
+  // or bundle it cannot attribute may be one of its own, exactly as for an NSS
+  // entry. Only a directory that still holds CA identity files can have
+  // installed one, and a copy another state directory names is its own.
+  const legacyJournal =
+    completeness.state === "legacy" && hasPriorCATrustEvidence(handle.canonical);
+  const legacyUnattributed = !widened && legacyJournal && hasCAIdentityFiles(handle.canonical);
+  const ambiguousSources = widened || legacyUnattributed;
+  const claimedElsewhere = (pem: string): boolean => caNamedByOtherStateDir(handle.canonical, pem);
   const sources = inspectLinuxTrustSources(configs, owner.owns);
   errors.push(...sources.unknown);
 
@@ -5317,7 +5454,10 @@ function untrustCALinuxWithHandle(
     overflow.state === "present"
       ? `${CA_HISTORY_OVERFLOW_FILE} marks the ownership evidence as incomplete, so a portless CA that cannot be attributed to this state directory still appears in a Linux trust bundle or source`
       : `A ${CA_COMMON_NAME} certificate this state directory cannot attribute still appears in a Linux trust bundle or source; restore ${CA_CERT_FILE}, then verify ownership before removing it manually, since it may belong to another profile`;
-  if (widened && linuxUnattributedPortlessCA(configs, activeConfig, owner.owns)) {
+  if (
+    ambiguousSources &&
+    linuxUnattributedPortlessCA(configs, activeConfig, owner.owns, claimedElsewhere)
+  ) {
     return { removed: false, error: [...errors, unattributedSourceError()].join("; ") };
   }
 
@@ -5375,7 +5515,10 @@ function untrustCALinuxWithHandle(
   // A source or bundle that only now carries a portless CA this directory
   // cannot attribute may be one of its evicted replaced CAs, or a copy another
   // profile installed during this cleanup, so removal still fails closed.
-  if (widened && linuxUnattributedPortlessCA(configs, activeConfig, owner.owns)) {
+  if (
+    ambiguousSources &&
+    linuxUnattributedPortlessCA(configs, activeConfig, owner.owns, claimedElsewhere)
+  ) {
     errors.push(unattributedSourceError());
   }
 
@@ -5391,8 +5534,8 @@ function untrustCALinuxWithHandle(
     overflowed: widened,
     // Widening already fails closed on every non-current entry, so the legacy
     // journal only has to cover the case where the current CA still names it.
-    legacyHistory:
-      !widened && completeness.state === "legacy" && hasPriorCATrustEvidence(handle.canonical),
+    legacyHistory: !widened && legacyJournal,
+    localCAEvidence: hasPriorCATrustEvidence(handle.canonical),
     ...(widened && overflow.state !== "present"
       ? {
           unattributedError: `A ${CA_COMMON_NAME} entry this state directory cannot attribute remains in the Chrome/Chromium NSS database; restore ${CA_CERT_FILE}, then verify ownership before removing the entry manually, since it may belong to another profile`,

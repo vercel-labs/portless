@@ -3442,8 +3442,10 @@ directory, and PORTLESS_STATE_DIR when set), and removes the portless block
 from ${HOSTS_DISPLAY}. Hosts writes are atomic. Malformed # portless-start or
 # portless-end blocks fail with a nonzero exit and must be removed manually.
 
-On macOS, portless clean removes every matching portless Local CA certificate
-from the login and System keychains by fingerprint and clears its trust settings.
+On macOS, portless clean removes the portless Local CA certificates this state
+directory installed or replaced from the login and System keychains, by
+fingerprint or ca-key.pem public key, and clears their trust settings. A
+portless Local CA that belongs to another state directory is left in place.
 
 Only allowlisted filenames under each state directory are deleted. Custom
 certificate paths from --cert and --key are never removed. If trust removal
