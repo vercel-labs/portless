@@ -6802,4 +6802,125 @@ describe("CA cleanup attribution (#672)", () => {
       }
     }
   );
+
+  it("fails closed on a macOS root replaced before the journal existed when an older System copy survives (#672)", () => {
+    // A directory upgraded from a version that wrote no journal: the rows and
+    // the completeness marker are gone, so nothing records the replaced root an
+    // earlier non-root prune could not delete from the System keychain.
+    const { caPath } = ensureCerts(tmpDir);
+    const replaced = readCert(caPath);
+    replaceCA(tmpDir);
+    const current = readCert(path.join(tmpDir, "ca.pem"));
+    fs.rmSync(path.join(tmpDir, "ca.history.json"), { force: true });
+    fs.rmSync(path.join(tmpDir, "ca.history-complete"), { force: true });
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.systemKeychain, replaced);
+    keychain.seed(keychain.loginKeychain, current);
+
+    // Trust reports the leftover instead of claiming every root was removed.
+    const trust = withDarwin(() => ensureTrust(tmpDir, { macos: keychain.macos }));
+    expect(trust.state).toBe("trusted");
+    expect(trust.hint).toContain("cannot be attributed");
+
+    // Clean must not report the CA removed while that root stays trusted.
+    const removal = withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos }));
+
+    expect(removal.removed).toBe(false);
+    expect(removal.error).toContain("cannot be attributed");
+    expect(removal.error).toContain(keychain.systemKeychain);
+    expect(keychain.fingerprints(keychain.systemKeychain)).toEqual([sha1(replaced)]);
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([]);
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+
+    // Without the older copy the same directory cleans up and finishes.
+    const clean = simulateKeychain(false);
+    clean.seed(clean.loginKeychain, current);
+
+    expect(withDarwin(() => untrustCA(tmpDir, { macos: clean.macos }))).toEqual({ removed: true });
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: clean.macos }))).toBe(false);
+  });
+
+  function simulateWindowsRootStore(fingerprints: string[]) {
+    const store = new Set(fingerprints);
+    const windows = {
+      command: "certutil",
+      run: vi.fn((_command: string, args: string[]) => {
+        if (args[0] === "-store") {
+          return [...store]
+            .map(
+              (fingerprint) =>
+                `================ Certificate ================\nSubject: CN=portless Local CA\nCert Hash(sha1): ${fingerprint}`
+            )
+            .join("\n");
+        }
+        if (args[0] === "-delstore") {
+          store.delete(args[3].toLowerCase());
+          return "";
+        }
+        return "";
+      }),
+    };
+    return { windows, store };
+  }
+
+  /** A directory upgraded from a version that wrote no replaced-CA journal. */
+  function legacyDirectory(dir: string): {
+    replaced: crypto.X509Certificate;
+    current: crypto.X509Certificate;
+  } {
+    const { caPath } = ensureCerts(dir);
+    const replaced = readCert(caPath);
+    replaceCA(dir);
+    const current = readCert(path.join(dir, "ca.pem"));
+    fs.rmSync(path.join(dir, "ca.history.json"), { force: true });
+    fs.rmSync(path.join(dir, "ca.history-complete"), { force: true });
+    return { replaced, current };
+  }
+
+  it("fails closed on a Windows root replaced before the journal existed (#672)", () => {
+    const { replaced, current } = legacyDirectory(tmpDir);
+    const replacedSha1 = replaced.fingerprint.replace(/:/g, "").toLowerCase();
+    const { windows, store } = simulateWindowsRootStore([replacedSha1]);
+
+    // Nothing records the replaced root any more, so clean must not call the
+    // trust removed while the store still trusts it.
+    expect(withPlatform("win32", () => hasRemainingCATrust(tmpDir, { windows }))).toBe(true);
+
+    const removal = withPlatform("win32", () => untrustCA(tmpDir, { windows }));
+
+    expect(removal.removed).toBe(false);
+    expect(removal.error).toContain("does not record the CAs it replaced");
+    expect(store.has(replacedSha1)).toBe(true);
+
+    // With only its own current root the same directory cleans up and finishes.
+    store.clear();
+    store.add(current.fingerprint.replace(/:/g, "").toLowerCase());
+
+    expect(withPlatform("win32", () => untrustCA(tmpDir, { windows }))).toEqual({ removed: true });
+    expect(store.size).toBe(0);
+  });
+
+  it("finishes Windows cleanup when a legacy journal meets only another state directory's root (#672)", () => {
+    const profileA = fs.mkdtempSync(path.join(tmpDir, "profile-a-"));
+    writeTestCA(profileA);
+    const profileB = fs.mkdtempSync(path.join(tmpDir, "profile-b-"));
+    const other = readCert(ensureCerts(profileB).caPath);
+    const otherSha1 = other.fingerprint.replace(/:/g, "").toLowerCase();
+    const { windows, store } = simulateWindowsRootStore([otherSha1]);
+    const savedStateDir = process.env.PORTLESS_STATE_DIR;
+    try {
+      // The legacy journal makes any unrecorded portless root ambiguous, but
+      // profile B still names this one, so it belongs to B and cannot block A.
+      process.env.PORTLESS_STATE_DIR = profileB;
+
+      expect(withPlatform("win32", () => hasRemainingCATrust(profileA, { windows }))).toBe(false);
+      expect(withPlatform("win32", () => untrustCA(profileA, { windows }))).toEqual({
+        removed: true,
+      });
+      expect(store.has(otherSha1)).toBe(true);
+    } finally {
+      if (savedStateDir === undefined) delete process.env.PORTLESS_STATE_DIR;
+      else process.env.PORTLESS_STATE_DIR = savedStateDir;
+    }
+  });
 });

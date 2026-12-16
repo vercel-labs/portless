@@ -3784,16 +3784,66 @@ type WindowsHistoryPruneOptions = {
 };
 
 /**
+ * Whether another state directory records this Windows Root thumbprint as its
+ * own, through its ca.history.json SHA-1 rows or its ca.pem. Windows lists no
+ * certificate body, so ownership is compared by thumbprint only.
+ */
+function windowsFingerprintClaimedByOtherStateDir(stateDir: string, fingerprint: string): boolean {
+  const target = canonicalFingerprint(fingerprint);
+  for (const dir of otherPortlessStateDirs(stateDir)) {
+    const history = inspectReplacedCAHistory(dir);
+    if (
+      history.ok &&
+      history.entries.some((entry) => entry.sha1 && canonicalFingerprint(entry.sha1) === target)
+    ) {
+      return true;
+    }
+    const peerCA = readRegularFileBoundedNoFollow(path.join(dir, CA_CERT_FILE), MAX_CA_CERT_BYTES);
+    if (peerCA === undefined) continue;
+    const peerCert = parseX509Certificate(peerCA);
+    if (peerCert !== null && canonicalFingerprint(peerCert.fingerprint) === target) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a Windows Root entry this state directory cannot attribute may be one
+ * of its own. Windows keeps no ownership index beyond ca.pem and the recorded
+ * SHA-1 rows, so an entry neither names is invisible while ca.pem is missing or
+ * unreadable, and a journal that predates this directory's CA does not record
+ * the roots it replaced before ca.history.json existed: a rotation made by an
+ * earlier version wrote no row, so an older root that a non-root prune could
+ * not delete stays unrecorded. A directory without identity files and without a
+ * journal never installed a root, so it never claims another profile's entry.
+ */
+function windowsUnattributedRootsMayBelong(
+  stateDir: string,
+  current: ReplacedCAEntry | undefined,
+  history: readonly ReplacedCAEntry[],
+  overflow: CAHistoryOverflowInspection
+): boolean {
+  if (overflow.state === "present") return true;
+  if (!hasCAIdentityFiles(stateDir) && history.length === 0) return false;
+  if (current === undefined) return true;
+  const completeness = inspectCAHistoryCompleteness(stateDir);
+  if (completeness.state === "invalid") return true;
+  return completeness.state === "legacy";
+}
+
+/**
  * Portless-named Windows Root entries this directory cannot attribute to its
  * current CA or recorded history. After ca.history-overflow evicted
  * fingerprints, such an entry may be one of its own replaced CAs, so cleanup
  * keeps the store closed instead of deleting or ignoring it. Windows has no
  * SPKI index, so ownership is the current CA and the recorded SHA-1 rows only.
+ * An entry another state directory records is that profile's CA, so it never
+ * keeps this cleanup open.
  */
 function windowsUnattributedRoots(
   history: readonly ReplacedCAEntry[],
   current: ReplacedCAEntry | undefined,
-  options?: WindowsCAStoreOptions
+  options?: WindowsCAStoreOptions,
+  claimedElsewhere?: (fingerprint: string) => boolean
 ): { ok: true; fingerprints: string[] } | { ok: false; error: string } {
   const owned = new Set<string>();
   for (const entry of history) {
@@ -3804,7 +3854,9 @@ function windowsUnattributedRoots(
   if (listed.error !== undefined) return { ok: false, error: listed.error };
   return {
     ok: true,
-    fingerprints: listed.certs.map((cert) => cert.sha1).filter((sha1) => !owned.has(sha1)),
+    fingerprints: listed.certs
+      .map((cert) => cert.sha1)
+      .filter((sha1) => !owned.has(sha1) && claimedElsewhere?.(sha1) !== true),
   };
 }
 
@@ -3887,22 +3939,29 @@ function pruneStaleWindowsCAsUnlocked(
   }
   // Windows has no ownership index of its own, so a portless root that history
   // does not name cannot be told apart from this directory's CA once ca.pem is
-  // missing or unreadable. A leftover entry (or a store that cannot be listed)
-  // then fails closed instead of reporting trust removed. A state directory
-  // with no identity files and no history never generated a CA, so it must not
-  // block on another profile's Root entry or an unavailable store. An overflow
-  // marker widens the check unconditionally because ownership evidence is
-  // already known to be incomplete.
-  const hasLocalCAEvidence = hasCAIdentityFiles(stateDir) || history.entries.length > 0;
-  if (overflow.state === "present" || (current === undefined && hasLocalCAEvidence)) {
-    const unattributed = windowsUnattributedRoots(history.entries, current, options);
+  // missing or unreadable, or when the journal predates the CA and never
+  // recorded the roots it replaced. A leftover entry (or a store that cannot be
+  // listed) then fails closed instead of reporting trust removed. A state
+  // directory with no identity files and no history never generated a CA, so it
+  // must not block on another profile's Root entry or an unavailable store. An
+  // overflow marker widens the check unconditionally because ownership evidence
+  // is already known to be incomplete.
+  if (windowsUnattributedRootsMayBelong(stateDir, current, history.entries, overflow)) {
+    const unattributed = windowsUnattributedRoots(
+      history.entries,
+      current,
+      options,
+      (fingerprint) => windowsFingerprintClaimedByOtherStateDir(stateDir, fingerprint)
+    );
     if (!unattributed.ok) {
       errors.push(`Could not inspect the Windows Root store: ${unattributed.error}`);
     } else if (unattributed.fingerprints.length > 0) {
       errors.push(
         overflow.state === "present"
           ? `${CA_HISTORY_OVERFLOW_FILE} marks the ownership evidence as incomplete, so Windows Root entries (${unattributed.fingerprints.join(", ")}) cannot be attributed to this state directory`
-          : `Windows Root entries (${unattributed.fingerprints.join(", ")}) cannot be attributed to this state directory because ${CA_CERT_FILE} is missing or unreadable; restore it, then verify ownership before removing an entry manually, since it may belong to another profile`
+          : current === undefined
+            ? `Windows Root entries (${unattributed.fingerprints.join(", ")}) cannot be attributed to this state directory because ${CA_CERT_FILE} is missing or unreadable; restore it, then verify ownership before removing an entry manually, since it may belong to another profile`
+            : `Windows Root entries (${unattributed.fingerprints.join(", ")}) cannot be attributed to this state directory because ${CA_HISTORY_FILE} does not record the CAs it replaced before it existed; verify ownership before removing an entry manually, since it may belong to another profile`
       );
     }
   }
@@ -4366,6 +4425,37 @@ function macOSHistoryOverflowError(certs: readonly MacOSKeychainCert[]): Error {
   );
 }
 
+function macOSUnattributedError(certs: readonly MacOSKeychainCert[]): Error {
+  const keychains = [...new Set(certs.map((cert) => cert.keychain))];
+  return new Error(
+    `${CA_COMMON_NAME} certificates in ${keychains.join(", ")} cannot be attributed to this state directory, because ${CA_HISTORY_FILE} does not record the CAs it replaced before it existed`
+  );
+}
+
+/**
+ * Whether a keychain copy this state directory cannot attribute may be one of
+ * its own. That holds after ca.history-overflow, when only identity files are
+ * left to prove a CA (a missing or unparseable ca.pem without a usable
+ * ca-key.pem), and for a journal that predates this directory's CA: rotations
+ * made before ca.history.json existed wrote no row, so an older root that an
+ * earlier non-root prune failed to remove stays unrecorded in the System
+ * keychain. A directory without identity files never installed a CA, so it
+ * never claims another profile's root.
+ */
+function macOSUnattributedCAsMayBelong(
+  stateDir: string,
+  currentCert: crypto.X509Certificate | null,
+  caKey: CAKeyInspection,
+  overflow: CAHistoryOverflowInspection
+): boolean {
+  if (overflow.state === "present") return true;
+  if (!hasCAIdentityFiles(stateDir)) return false;
+  if (currentCert === null) return caKey.state !== "valid";
+  const completeness = inspectCAHistoryCompleteness(stateDir);
+  if (completeness.state === "invalid") return true;
+  return completeness.state === "legacy";
+}
+
 function pruneStaleMacOSCAsUnlocked(
   stateDir: string,
   caCertPath: string | null,
@@ -4381,8 +4471,12 @@ function pruneStaleMacOSCAsUnlocked(
   const current = caCertPath === null ? undefined : tryReadCertificateFingerprints(caCertPath);
   const currentSha256 = current?.sha256;
   const recorded = history.entries.filter((entry) => entry.sha256 !== currentSha256);
-  const currentParseable = caCertPem !== null && parseX509Certificate(caCertPem) !== null;
-  if (recorded.length === 0 && currentParseable && overflow.state === "absent") {
+  const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
+  const currentParseable = currentCert !== null;
+  const caKey =
+    currentCert === null ? inspectStateDirCAKey(stateDir) : { state: "missing" as const };
+  const ambiguous = macOSUnattributedCAsMayBelong(stateDir, currentCert, caKey, overflow);
+  if (recorded.length === 0 && currentParseable && overflow.state === "absent" && !ambiguous) {
     return;
   }
   const initial = listMacOSKeychainCAs(options);
@@ -4395,8 +4489,10 @@ function pruneStaleMacOSCAsUnlocked(
     const unattributed = macOSUnattributedCAs(initial.certs, currentSha256, owner.owns).filter(
       (cert) => !caNamedByOtherStateDir(stateDir, cert.pem)
     );
-    if (overflow.state === "present" && unattributed.length > 0) {
-      throw macOSHistoryOverflowError(unattributed);
+    if (ambiguous && unattributed.length > 0) {
+      throw overflow.state === "present"
+        ? macOSHistoryOverflowError(unattributed)
+        : macOSUnattributedError(unattributed);
     }
     return;
   }
@@ -4433,8 +4529,10 @@ function pruneStaleMacOSCAsUnlocked(
   const unattributed = macOSUnattributedCAs(after.certs, currentSha256, owner.owns).filter(
     (cert) => !caNamedByOtherStateDir(stateDir, cert.pem)
   );
-  if (overflow.state === "present" && unattributed.length > 0) {
-    throw macOSHistoryOverflowError(unattributed);
+  if (ambiguous && unattributed.length > 0) {
+    throw overflow.state === "present"
+      ? macOSHistoryOverflowError(unattributed)
+      : macOSUnattributedError(unattributed);
   }
 }
 
@@ -4992,7 +5090,21 @@ export function hasRemainingCATrust(
     const tracked = new Set(history.entries.map((entry) => entry.sha256));
     if (currentSha256) tracked.add(currentSha256);
     const currentParseable = currentCert !== null;
-    if (tracked.size === 0 && currentParseable && overflow.state === "absent") return false;
+    // Without ca.pem or a usable ca-key.pem no keychain copy can be attributed
+    // to this directory, so a directory that still holds CA identity files (a
+    // server.pem issued by that CA, for example) keeps cleanup closed instead
+    // of deleting its evidence while the CA stays trusted. After a history
+    // overflow an evicted replaced CA cannot be told apart from another
+    // directory's CA either, and a journal that predates this directory's CA
+    // does not name the roots it replaced before ca.history.json existed, so in
+    // those cases a leftover portless CA keeps cleanup closed too. A copy
+    // another state directory still names is that profile's CA.
+    const caKey =
+      currentCert === null ? inspectStateDirCAKey(stateDir) : { state: "missing" as const };
+    const ambiguous = macOSUnattributedCAsMayBelong(stateDir, currentCert, caKey, overflow);
+    if (tracked.size === 0 && currentParseable && overflow.state === "absent" && !ambiguous) {
+      return false;
+    }
     const { certs, errors } = listMacOSKeychainCAs(options?.macos);
     if (errors.length > 0) return true;
     if (certs.some((cert) => tracked.has(cert.sha256))) return true;
@@ -5001,18 +5113,6 @@ export function hasRemainingCATrust(
     const owner = macOSKeychainOwner(stateDir, caCertPem, certs);
     if (!owner.ok) return true;
     if (certs.some((cert) => owner.owns(cert))) return true;
-    // Without ca.pem or a usable ca-key.pem no keychain copy can be attributed
-    // to this directory, so a directory that still holds CA identity files (a
-    // server.pem issued by that CA, for example) keeps cleanup closed instead
-    // of deleting its evidence while the CA stays trusted. After a history
-    // overflow an evicted replaced CA cannot be told apart from another
-    // directory's CA either, so any leftover portless CA keeps cleanup closed.
-    // A copy another state directory still names is that profile's CA.
-    const caKey =
-      currentCert === null ? inspectStateDirCAKey(stateDir) : { state: "missing" as const };
-    const ambiguous =
-      overflow.state === "present" ||
-      (currentCert === null && caKey.state !== "valid" && hasCAIdentityFiles(stateDir));
     if (!ambiguous) return false;
     return macOSUnattributedCAs(certs, currentSha256, owner.owns).some(
       (cert) => !caNamedByOtherStateDir(stateDir, cert.pem)
@@ -5040,24 +5140,29 @@ export function hasRemainingCATrust(
     }
     // Windows keeps no ownership index beyond the current ca.pem and the
     // recorded SHA-1 rows, so a portless Root entry that neither names is
-    // invisible while ca.pem is missing or unreadable. Listing the store then
-    // keeps that leftover (and a store that cannot be listed) reported as
-    // remaining instead of letting clean exit 0 while the CA stays trusted.
-    // Without local identity files or history this directory never generated a
-    // CA, so it must not claim another profile's Root entry or an unavailable
-    // store. After a history overflow an evicted portless root cannot be told
-    // apart from another directory's CA either, and the marker widens the check
-    // unconditionally.
+    // invisible while ca.pem is missing or unreadable, and a journal that
+    // predates this directory's CA never recorded the roots it replaced before
+    // ca.history.json existed. Listing the store then keeps that leftover (and
+    // a store that cannot be listed) reported as remaining instead of letting
+    // clean exit 0 while the CA stays trusted. Without local identity files or
+    // history this directory never generated a CA, so it must not claim another
+    // profile's Root entry or an unavailable store. After a history overflow an
+    // evicted portless root cannot be told apart from another directory's CA
+    // either, and the marker widens the check unconditionally.
     const current = currentCert
       ? {
           sha256: canonicalFingerprint(currentCert.fingerprint256),
           sha1: currentCert.fingerprint.replace(/:/g, "").toLowerCase(),
         }
       : undefined;
-    const hasLocalCAEvidence = hasCAIdentityFiles(stateDir) || history.entries.length > 0;
-    if (overflow.state === "present" || (current === undefined && hasLocalCAEvidence)) {
+    if (windowsUnattributedRootsMayBelong(stateDir, current, history.entries, overflow)) {
       try {
-        const unattributed = windowsUnattributedRoots(history.entries, current, winOptions());
+        const unattributed = windowsUnattributedRoots(
+          history.entries,
+          current,
+          winOptions(),
+          (fingerprint) => windowsFingerprintClaimedByOtherStateDir(stateDir, fingerprint)
+        );
         if (!unattributed.ok || unattributed.fingerprints.length > 0) return true;
       } catch {
         return true;
@@ -5264,14 +5369,13 @@ function untrustCAMacOSScoped(
   const currentCert = caCertPem === null ? null : parseX509Certificate(caCertPem);
   const caKey =
     currentCert === null ? inspectStateDirCAKey(stateDir) : { state: "missing" as const };
-  const ambiguous =
-    overflow.state === "present" ||
-    (currentCert === null && caKey.state !== "valid" && hasCAIdentityFiles(stateDir));
+  const ambiguous = macOSUnattributedCAsMayBelong(stateDir, currentCert, caKey, overflow);
   if (ambiguous) {
     // A keychain copy this directory cannot attribute may be an evicted
-    // replaced CA or the CA whose server.pem it still holds, so removal fails
-    // closed instead of reporting trust gone. A copy another state directory
-    // names belongs to that profile, which keeps this cleanup able to finish.
+    // replaced CA, the CA whose server.pem it still holds, or a root it
+    // replaced before ca.history.json existed, so removal fails closed instead
+    // of reporting trust gone. A copy another state directory names belongs to
+    // that profile, which keeps this cleanup able to finish.
     const unattributed = macOSUnattributedCAs(after.certs, current?.sha256, owner.owns).filter(
       (cert) => !caNamedByOtherStateDir(stateDir, cert.pem)
     );
@@ -5282,7 +5386,9 @@ function untrustCAMacOSScoped(
         error:
           overflow.state === "present"
             ? macOSHistoryOverflowError(unattributed).message
-            : `A ${CA_COMMON_NAME} certificate this state directory cannot attribute remains in ${keychains.join(", ")}; restore ${CA_CERT_FILE}, then verify ownership before removing it manually, since it may belong to another profile`,
+            : currentCert === null
+              ? `A ${CA_COMMON_NAME} certificate this state directory cannot attribute remains in ${keychains.join(", ")}; restore ${CA_CERT_FILE}, then verify ownership before removing it manually, since it may belong to another profile`
+              : macOSUnattributedError(unattributed).message,
       };
     }
   }
