@@ -6803,10 +6803,53 @@ describe("CA cleanup attribution (#672)", () => {
     }
   );
 
-  it("fails closed on a macOS root replaced before the journal existed when an older System copy survives (#672)", () => {
+  it("ignores a peer profile another local user could write when attributing a leftover CA (#672)", () => {
+    const profileA = fs.mkdtempSync(path.join(tmpDir, "profile-a-"));
+    const evictedDir = fs.mkdtempSync(path.join(tmpDir, "evicted-"));
+    const evictedPath = ensureCerts(evictedDir).caPath;
+    const evicted = readCert(evictedPath);
+    const keychain = simulateKeychain(false);
+    keychain.seed(keychain.loginKeychain, evicted);
+    const overflowPath = path.join(profileA, "ca.history-overflow");
+    fs.writeFileSync(overflowPath, "1\n", { mode: 0o600 });
+    // A shared profile such as /tmp/portless that any local user can write:
+    // claiming the leftover there must not settle this directory's cleanup.
+    const peer = fs.mkdtempSync(path.join(tmpDir, "peer-"));
+    fs.copyFileSync(evictedPath, path.join(peer, "ca.pem"));
+    fs.chmodSync(peer, 0o777);
+    const savedStateDir = process.env.PORTLESS_STATE_DIR;
+    try {
+      process.env.PORTLESS_STATE_DIR = peer;
+
+      expect(withDarwin(() => hasRemainingCATrust(profileA, { macos: keychain.macos }))).toBe(true);
+      const blocked = withDarwin(() => untrustCA(profileA, { macos: keychain.macos }));
+      expect(blocked.removed).toBe(false);
+      expect(blocked.error).toContain("ca.history-overflow");
+      expect(fs.existsSync(overflowPath)).toBe(true);
+      expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(evicted)]);
+
+      // Once only its owner can write the profile, the same claim is evidence
+      // that the copy belongs to that profile, so this cleanup can finish.
+      fs.chmodSync(peer, 0o700);
+      expect(withDarwin(() => hasRemainingCATrust(profileA, { macos: keychain.macos }))).toBe(
+        false
+      );
+      expect(withDarwin(() => untrustCA(profileA, { macos: keychain.macos }))).toEqual({
+        removed: true,
+      });
+      expect(fs.existsSync(overflowPath)).toBe(false);
+      expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(evicted)]);
+    } finally {
+      if (savedStateDir === undefined) delete process.env.PORTLESS_STATE_DIR;
+      else process.env.PORTLESS_STATE_DIR = savedStateDir;
+    }
+  });
+
+  it("removes and verifies a macOS root replaced before the journal existed (#672)", () => {
     // A directory upgraded from a version that wrote no journal: the rows and
     // the completeness marker are gone, so nothing records the replaced root an
-    // earlier non-root prune could not delete from the System keychain.
+    // earlier non-root prune could not delete from the System keychain. Its
+    // portless identity files remain the only evidence that it installed one.
     const { caPath } = ensureCerts(tmpDir);
     const replaced = readCert(caPath);
     replaceCA(tmpDir);
@@ -6817,20 +6860,34 @@ describe("CA cleanup attribution (#672)", () => {
     keychain.seed(keychain.systemKeychain, replaced);
     keychain.seed(keychain.loginKeychain, current);
 
-    // Trust reports the leftover instead of claiming every root was removed.
+    // The leftover is this directory's old root, so trust asks for the elevated
+    // cleanup instead of reporting an unattributable certificate.
     const trust = withDarwin(() => ensureTrust(tmpDir, { macos: keychain.macos }));
     expect(trust.state).toBe("trusted");
-    expect(trust.hint).toContain("cannot be attributed");
+    expect(trust.hint).toContain("sudo portless trust");
 
-    // Clean must not report the CA removed while that root stays trusted.
+    // Clean cannot remove it without privileges, and must not report the CA
+    // removed while it is still trusted.
     const removal = withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos }));
 
     expect(removal.removed).toBe(false);
-    expect(removal.error).toContain("cannot be attributed");
+    expect(removal.error).toContain("try sudo");
     expect(removal.error).toContain(keychain.systemKeychain);
     expect(keychain.fingerprints(keychain.systemKeychain)).toEqual([sha1(replaced)]);
     expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([]);
     expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+
+    // The elevated retry removes both roots and finishes the cleanup.
+    const elevated = simulateKeychain(true);
+    elevated.seed(elevated.systemKeychain, replaced);
+    elevated.seed(elevated.loginKeychain, current);
+
+    expect(withDarwin(() => untrustCA(tmpDir, { macos: elevated.macos }))).toEqual({
+      removed: true,
+    });
+    expect(elevated.fingerprints(elevated.systemKeychain)).toEqual([]);
+    expect(elevated.fingerprints(elevated.loginKeychain)).toEqual([]);
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: elevated.macos }))).toBe(false);
 
     // Without the older copy the same directory cleans up and finishes.
     const clean = simulateKeychain(false);
@@ -6838,6 +6895,28 @@ describe("CA cleanup attribution (#672)", () => {
 
     expect(withDarwin(() => untrustCA(tmpDir, { macos: clean.macos }))).toEqual({ removed: true });
     expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: clean.macos }))).toBe(false);
+  });
+
+  it("keeps a journaled profile from claiming a portless root it never recorded (#672)", () => {
+    // A complete marker proves ca.history.json names every CA this directory
+    // replaced, so this unrecorded portless root is another profile's and stays
+    // in place while this directory removes only its own CA.
+    const { caPath } = ensureCerts(tmpDir);
+    const current = readCert(caPath);
+    const otherDir = fs.mkdtempSync(path.join(tmpDir, "other-profile-"));
+    const other = readCert(ensureCerts(otherDir).caPath);
+    const keychain = simulateKeychain(true);
+    keychain.seed(keychain.loginKeychain, current);
+    keychain.seed(keychain.loginKeychain, other);
+
+    expect(fs.existsSync(path.join(tmpDir, "ca.history-complete"))).toBe(true);
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(true);
+
+    expect(withDarwin(() => untrustCA(tmpDir, { macos: keychain.macos }))).toEqual({
+      removed: true,
+    });
+    expect(keychain.fingerprints(keychain.loginKeychain)).toEqual([sha1(other)]);
+    expect(withDarwin(() => hasRemainingCATrust(tmpDir, { macos: keychain.macos }))).toBe(false);
   });
 
   function simulateWindowsRootStore(fingerprints: string[]) {

@@ -1871,6 +1871,12 @@ function hasPriorCATrustEvidence(stateDir: string): boolean {
  * profile: a copy another directory still names is never this directory's
  * ambiguous leftover, so it cannot keep cleanup failing forever. Fail-open, so
  * an unreadable peer simply claims nothing.
+ *
+ * A peer only claims a CA when it passes the same ownership and safe-path checks
+ * a cleanup target passes, because some of these locations are shared: another
+ * local user who can write a profile such as /tmp/portless could otherwise name
+ * a leftover CA there and make this directory's cleanup treat its own root as
+ * another profile's.
  */
 function otherPortlessStateDirs(stateDir: string): string[] {
   const canonical = (dir: string): string => {
@@ -1889,7 +1895,9 @@ function otherPortlessStateDirs(stateDir: string): string[] {
   const dirs = new Set<string>();
   for (const candidate of candidates) {
     if (!candidate) continue;
-    const resolved = canonical(candidate);
+    const candidateDir = path.resolve(candidate);
+    if (!isCleanableStateDir(candidateDir)) continue;
+    const resolved = canonical(candidateDir);
     if (resolved === own || !pathExists(resolved)) continue;
     dirs.add(resolved);
   }
@@ -4371,12 +4379,13 @@ function pruneStaleMacOSCAs(
 
 /**
  * Ownership predicate for macOS keychain CAs. A keychain copy belongs to this
- * state directory when its SHA-256 matches ca.pem or ca.history.json, or when
- * its public key matches ca-key.pem. ca-key.pem is read only when ca.pem is
- * absent or unparseable. A symlinked or unreadable key fails closed; corrupt
- * key text fails closed only while a portless CA is present in the keychain, so
- * leftover dummy files still clean up and an empty profile never claims another
- * directory's CA.
+ * state directory when its SHA-256 matches ca.pem or ca.history.json, when its
+ * public key matches ca-key.pem, or, for a directory whose CA predates the
+ * journal, when it is a portless-issued root no other state directory names.
+ * ca-key.pem is read only when ca.pem is absent or unparseable. A symlinked or
+ * unreadable key fails closed; corrupt key text fails closed only while a
+ * portless CA is present in the keychain, so leftover dummy files still clean up
+ * and an empty profile never claims another directory's CA.
  */
 function macOSKeychainOwner(
   stateDir: string,
@@ -4393,13 +4402,31 @@ function macOSKeychainOwner(
     return { ok: false, error: key.error };
   }
   const keySpki = key.state === "valid" ? key.spki : null;
+  const completeness = inspectCAHistoryCompleteness(stateDir);
+  if (completeness.state === "invalid") return { ok: false, error: completeness.error };
+  const overflow = inspectCAHistoryOverflowAt(stateDir);
+  if (overflow.state === "invalid") return { ok: false, error: overflow.error };
+  // A CA that predates ca.history-complete replaced earlier CAs before the
+  // journal existed, so ca.history.json cannot name the roots an earlier prune
+  // left in a keychain. Neither removing them nor ignoring them is safe by
+  // fingerprint alone: leaving them makes cleanup report trust gone while an
+  // older portless root stays trusted, so a portless-issued copy this directory
+  // cannot otherwise attribute counts as its own. A complete marker proves the
+  // journal covers every replacement, a directory without CA identity files
+  // never installed a CA, and a copy another state directory still names is that
+  // profile's CA, so only a legacy directory with identity evidence widens.
+  const legacyOwnsPortlessNames =
+    completeness.state === "legacy" && overflow.state === "absent" && hasCAIdentityFiles(stateDir);
   return {
     ok: true,
     owns(cert: MacOSKeychainCert): boolean {
       if (fingerprints.has(cert.sha256)) return true;
-      if (keySpki === null) return false;
-      const certSpki = certificateSpkiBytes(cert.pem);
-      return certSpki !== null && certSpki.equals(keySpki);
+      if (keySpki !== null) {
+        const certSpki = certificateSpkiBytes(cert.pem);
+        if (certSpki !== null && certSpki.equals(keySpki)) return true;
+      }
+      if (!legacyOwnsPortlessNames) return false;
+      return isPortlessLocalCAPem(cert.pem) && !caNamedByOtherStateDir(stateDir, cert.pem);
     },
   };
 }
