@@ -3444,10 +3444,10 @@ from ${HOSTS_DISPLAY}. Hosts writes are atomic. Malformed # portless-start or
 
 On macOS, portless clean removes the portless Local CA certificates this state
 directory installed or replaced from the login and System keychains, by
-fingerprint or ca-key.pem public key, and by name when its CA predates the
-replaced-CA journal and no other state directory names that copy. It clears
-their trust settings. A portless Local CA that belongs to another state
-directory is left in place.
+fingerprint or ca-key.pem public key. It clears their trust settings. A
+portless Local CA it cannot attribute, such as a root the directory replaced
+before the replaced-CA journal existed, is left in place and keeps the cleanup
+failing closed.
 
 Only allowlisted filenames under each state directory are deleted. Custom
 certificate paths from --cert and --key are never removed. If trust removal

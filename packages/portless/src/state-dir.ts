@@ -199,6 +199,20 @@ export function isCleanableStateDir(dir: string): boolean {
 }
 
 /**
+ * Whether only trusted users can rewrite a file that portless reads as evidence
+ * that a CA belongs to a state directory. A directory can pass the check above
+ * and still hold a group- or world-writable file, which another local user could
+ * rewrite to name a CA that is not its own. Windows reports no POSIX owner or
+ * mode, so there the directory check is the only guard.
+ */
+export function isOwnerControlledFile(stat: { uid: number; mode: number }): boolean {
+  const owners = stateDirOwners();
+  if (!owners) return true;
+  if (!owners.direct.has(stat.uid)) return false;
+  return (stat.mode & 0o022) === 0;
+}
+
+/**
  * Resolve a state directory path through trusted symlinks only and check the
  * directory it names. `canonical` is null when the path cannot be used at all.
  */

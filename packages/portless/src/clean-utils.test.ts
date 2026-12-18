@@ -7,7 +7,7 @@ import {
   collectStateDirsForCleanupWithFailures,
   removePortlessStateFiles,
 } from "./clean-utils.js";
-import { findStateDirProblem, isCleanableStateDir } from "./utils.js";
+import { findStateDirProblem, isCleanableStateDir, isOwnerControlledFile } from "./utils.js";
 import { LEGACY_SYSTEM_STATE_DIR } from "./cli-utils.js";
 import { PROXY_FILES } from "./proxy-state.js";
 
@@ -631,6 +631,30 @@ describe("attemptCATrustRemovalForCleanup", () => {
         expect(results.get(tmpDir)).toMatchObject({ removed: false });
         expect(results.get(tmpDir)?.error).toContain("symlinked ca.trust-refresh-pending");
         expect(fs.lstatSync(markerPath).isSymbolicLink()).toBe(true);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  );
+});
+
+describe("isOwnerControlledFile", () => {
+  it.skipIf(process.platform === "win32")(
+    "rejects evidence another local user could rewrite",
+    () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-evidence-owner-"));
+      const evidencePath = path.join(tmpDir, "ca.pem");
+      try {
+        fs.writeFileSync(evidencePath, "certificate", { mode: 0o600 });
+        fs.chmodSync(evidencePath, 0o600);
+        expect(isOwnerControlledFile(fs.statSync(evidencePath))).toBe(true);
+
+        // A group- or world-writable file inside an otherwise safe directory
+        // can be rewritten by another user, so it proves nothing.
+        fs.chmodSync(evidencePath, 0o620);
+        expect(isOwnerControlledFile(fs.statSync(evidencePath))).toBe(false);
+        fs.chmodSync(evidencePath, 0o606);
+        expect(isOwnerControlledFile(fs.statSync(evidencePath))).toBe(false);
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }

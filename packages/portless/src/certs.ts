@@ -12,7 +12,12 @@ import {
   withTrustedStateDir,
   withTrustedStateDirAsync,
 } from "./state-dir.js";
-import { fixOwnership, isCleanableStateDir, resolveUserHome } from "./utils.js";
+import {
+  fixOwnership,
+  isCleanableStateDir,
+  isOwnerControlledFile,
+  resolveUserHome,
+} from "./utils.js";
 import {
   inspectWindowsCAFingerprintTrust,
   inspectWindowsCATrust,
@@ -657,7 +662,11 @@ function isTldCoveredByPermitted(tld: string, permittedDns: readonly string[]): 
 }
 
 /** Read a small regular file without following symlinks; returns `undefined` if missing or unsafe. */
-function readRegularFileBoundedNoFollow(filePath: string, maxBytes: number): string | undefined {
+function readRegularFileBoundedNoFollow(
+  filePath: string,
+  maxBytes: number,
+  options?: { ownerOnly?: boolean }
+): string | undefined {
   let fd: number | undefined;
   try {
     // Reject symlinks on all platforms, including Windows where O_NOFOLLOW is unavailable.
@@ -668,6 +677,9 @@ function readRegularFileBoundedNoFollow(filePath: string, maxBytes: number): str
     fd = fs.openSync(filePath, flags);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size > maxBytes) return undefined;
+    // A file another local user could rewrite is not evidence, so callers that
+    // read ownership evidence ask for this check on the opened descriptor.
+    if (options?.ownerOnly && !isOwnerControlledFile(stat)) return undefined;
     const buf = Buffer.alloc(stat.size + 1);
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     if (bytesRead > maxBytes) return undefined;
@@ -1907,7 +1919,10 @@ function otherPortlessStateDirs(stateDir: string): string[] {
 /**
  * Whether another state directory still names this CA as its own through its
  * ca.pem, ca-key.pem public key, or recorded replaced CA fingerprints. Read
- * only: cleanup never writes to or deletes from another state directory.
+ * only: cleanup never writes to or deletes from another state directory. Every
+ * evidence file must also be one no other local user can rewrite, because a
+ * writable file inside a cleanable directory would let another user claim this
+ * directory's leftover CA and hide a trusted root from cleanup.
  */
 function caNamedByOtherStateDir(stateDir: string, pem: string): boolean {
   const cert = parseX509Certificate(pem);
@@ -1915,13 +1930,17 @@ function caNamedByOtherStateDir(stateDir: string, pem: string): boolean {
   const sha256 = canonicalFingerprint(cert.fingerprint256);
   const spki = certificateSpkiBytes(pem);
   for (const dir of otherPortlessStateDirs(stateDir)) {
-    const history = inspectReplacedCAHistory(dir);
+    const history = inspectReplacedCAHistory(dir, { ownerOnly: true });
     if (history.ok && history.entries.some((entry) => entry.sha256 === sha256)) return true;
-    const peerCA = readRegularFileBoundedNoFollow(path.join(dir, CA_CERT_FILE), MAX_CA_CERT_BYTES);
+    const peerCA = readRegularFileBoundedNoFollow(path.join(dir, CA_CERT_FILE), MAX_CA_CERT_BYTES, {
+      ownerOnly: true,
+    });
     const peerCert = peerCA === undefined ? null : parseX509Certificate(peerCA);
     if (peerCert !== null && canonicalFingerprint(peerCert.fingerprint256) === sha256) return true;
     if (spki === null) continue;
-    const peerKey = readRegularFileBoundedNoFollow(path.join(dir, CA_KEY_FILE), MAX_CA_CERT_BYTES);
+    const peerKey = readRegularFileBoundedNoFollow(path.join(dir, CA_KEY_FILE), MAX_CA_CERT_BYTES, {
+      ownerOnly: true,
+    });
     const peerSpki = peerKey === undefined ? null : privateKeySpkiBytes(peerKey);
     if (peerSpki !== null && peerSpki.equals(spki)) return true;
   }
@@ -3334,8 +3353,13 @@ type ReplacedCAHistoryInspection =
 /**
  * Read replaced CA history for pruning. Absent history is empty; corrupt,
  * unreadable, or symlinked history fails closed so tracked roots are not lost.
+ * A peer's history only counts as evidence when no other local user can rewrite
+ * it, so `ownerOnly` reads it through the same guard as the directory checks.
  */
-function inspectReplacedCAHistory(stateDir: string): ReplacedCAHistoryInspection {
+function inspectReplacedCAHistory(
+  stateDir: string,
+  options?: { ownerOnly?: boolean }
+): ReplacedCAHistoryInspection {
   const historyPath = path.join(stateDir, CA_HISTORY_FILE);
   let stat: fs.Stats;
   try {
@@ -3346,7 +3370,7 @@ function inspectReplacedCAHistory(stateDir: string): ReplacedCAHistoryInspection
   }
   if (stat.isSymbolicLink()) return { ok: false, error: `${CA_HISTORY_FILE} is a symlink` };
   if (!stat.isFile()) return { ok: false, error: `${CA_HISTORY_FILE} is not a regular file` };
-  const raw = readRegularFileBoundedNoFollow(historyPath, MAX_CA_HISTORY_BYTES);
+  const raw = readRegularFileBoundedNoFollow(historyPath, MAX_CA_HISTORY_BYTES, options);
   if (raw === undefined) return { ok: false, error: `Could not read ${CA_HISTORY_FILE}` };
   let parsed: unknown;
   try {
@@ -3794,19 +3818,23 @@ type WindowsHistoryPruneOptions = {
 /**
  * Whether another state directory records this Windows Root thumbprint as its
  * own, through its ca.history.json SHA-1 rows or its ca.pem. Windows lists no
- * certificate body, so ownership is compared by thumbprint only.
+ * certificate body, so ownership is compared by thumbprint only. Evidence files
+ * must be ones no other local user can rewrite, so a writable file cannot make a
+ * claim this directory has to honor.
  */
 function windowsFingerprintClaimedByOtherStateDir(stateDir: string, fingerprint: string): boolean {
   const target = canonicalFingerprint(fingerprint);
   for (const dir of otherPortlessStateDirs(stateDir)) {
-    const history = inspectReplacedCAHistory(dir);
+    const history = inspectReplacedCAHistory(dir, { ownerOnly: true });
     if (
       history.ok &&
       history.entries.some((entry) => entry.sha1 && canonicalFingerprint(entry.sha1) === target)
     ) {
       return true;
     }
-    const peerCA = readRegularFileBoundedNoFollow(path.join(dir, CA_CERT_FILE), MAX_CA_CERT_BYTES);
+    const peerCA = readRegularFileBoundedNoFollow(path.join(dir, CA_CERT_FILE), MAX_CA_CERT_BYTES, {
+      ownerOnly: true,
+    });
     if (peerCA === undefined) continue;
     const peerCert = parseX509Certificate(peerCA);
     if (peerCert !== null && canonicalFingerprint(peerCert.fingerprint) === target) return true;
@@ -4379,13 +4407,15 @@ function pruneStaleMacOSCAs(
 
 /**
  * Ownership predicate for macOS keychain CAs. A keychain copy belongs to this
- * state directory when its SHA-256 matches ca.pem or ca.history.json, when its
- * public key matches ca-key.pem, or, for a directory whose CA predates the
- * journal, when it is a portless-issued root no other state directory names.
- * ca-key.pem is read only when ca.pem is absent or unparseable. A symlinked or
- * unreadable key fails closed; corrupt key text fails closed only while a
- * portless CA is present in the keychain, so leftover dummy files still clean up
- * and an empty profile never claims another directory's CA.
+ * state directory when its SHA-256 matches ca.pem or ca.history.json, or when
+ * its public key matches ca-key.pem. A copy this directory cannot attribute is
+ * never deleted by name, because another state directory whose CA predates the
+ * journal is not distinguishable from one of its own replaced roots: deleting it
+ * would remove another profile's trusted root. ca-key.pem is read only when
+ * ca.pem is absent or unparseable. A symlinked or unreadable key fails closed;
+ * corrupt key text fails closed only while a portless CA is present in the
+ * keychain, so leftover dummy files still clean up and an empty profile never
+ * claims another directory's CA.
  */
 function macOSKeychainOwner(
   stateDir: string,
@@ -4402,31 +4432,13 @@ function macOSKeychainOwner(
     return { ok: false, error: key.error };
   }
   const keySpki = key.state === "valid" ? key.spki : null;
-  const completeness = inspectCAHistoryCompleteness(stateDir);
-  if (completeness.state === "invalid") return { ok: false, error: completeness.error };
-  const overflow = inspectCAHistoryOverflowAt(stateDir);
-  if (overflow.state === "invalid") return { ok: false, error: overflow.error };
-  // A CA that predates ca.history-complete replaced earlier CAs before the
-  // journal existed, so ca.history.json cannot name the roots an earlier prune
-  // left in a keychain. Neither removing them nor ignoring them is safe by
-  // fingerprint alone: leaving them makes cleanup report trust gone while an
-  // older portless root stays trusted, so a portless-issued copy this directory
-  // cannot otherwise attribute counts as its own. A complete marker proves the
-  // journal covers every replacement, a directory without CA identity files
-  // never installed a CA, and a copy another state directory still names is that
-  // profile's CA, so only a legacy directory with identity evidence widens.
-  const legacyOwnsPortlessNames =
-    completeness.state === "legacy" && overflow.state === "absent" && hasCAIdentityFiles(stateDir);
   return {
     ok: true,
     owns(cert: MacOSKeychainCert): boolean {
       if (fingerprints.has(cert.sha256)) return true;
-      if (keySpki !== null) {
-        const certSpki = certificateSpkiBytes(cert.pem);
-        if (certSpki !== null && certSpki.equals(keySpki)) return true;
-      }
-      if (!legacyOwnsPortlessNames) return false;
-      return isPortlessLocalCAPem(cert.pem) && !caNamedByOtherStateDir(stateDir, cert.pem);
+      if (keySpki === null) return false;
+      const certSpki = certificateSpkiBytes(cert.pem);
+      return certSpki !== null && certSpki.equals(keySpki);
     },
   };
 }
