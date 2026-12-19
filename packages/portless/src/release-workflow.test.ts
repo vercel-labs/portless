@@ -13,6 +13,7 @@ const VERSION = "0.19.1";
 const PUBLISHED_SHA = "3f2c1a4e5b6d7c8e9f0a1b2c3d4e5f60718293a4";
 const BRANCH_TIP_SHA = "0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192";
 const STALE_TAG_SHA = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b";
+const MISSING_SHA = "5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e";
 
 interface WorkflowStep {
   name?: string;
@@ -69,12 +70,26 @@ const GIT_STUB = [
   '        printf "%s\\n" "$STUB_TAG_SHA"',
   "        ;;",
   "      *)",
-  '        printf "%s\\n" "${ref%^*}"',
+  '        commit="${ref%^*}"',
+  "        for known in $STUB_CHECKOUT_SHAS; do",
+  '          if [ "$known" = "$commit" ]; then',
+  '            printf "%s\\n" "$commit"',
+  "            exit 0",
+  "          fi",
+  "        done",
+  "        exit 1",
   "        ;;",
   "    esac",
   "    ;;",
   "  show)",
-  '    cat "$STUB_CHANGELOG"',
+  '    case "$1" in',
+  '      "$STUB_TARGET:CHANGELOG.md")',
+  '        cat "$STUB_CHANGELOG"',
+  "        ;;",
+  "      *)",
+  "        exit 1",
+  "        ;;",
+  "    esac",
   "    ;;",
   "  *)",
   "    exit 1",
@@ -109,6 +124,7 @@ function runReleaseStep(options: {
   marker: string;
   npmGitHead?: string;
   tagSha?: string;
+  checkoutShas?: string[];
 }): ReleaseRun {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-release-workflow-"));
   try {
@@ -134,6 +150,8 @@ function runReleaseStep(options: {
     const ghArgsPath = path.join(dir, "gh-args.txt");
     const npmCallsPath = path.join(dir, "npm-calls.txt");
     const notesPath = path.join(dir, "release-notes.md");
+    const checkoutShas = options.checkoutShas ?? [options.sha, options.npmGitHead ?? ""];
+    const target = options.publishResult === "success" ? options.sha : (options.npmGitHead ?? "");
     const result = spawnSync("bash", ["-e", "-c", scriptFor(options.publishResult)], {
       env: {
         ...process.env,
@@ -142,8 +160,10 @@ function runReleaseStep(options: {
         GH_ARGS: ghArgsPath,
         NPM_CALLS: npmCallsPath,
         STUB_CHANGELOG: changelog,
+        STUB_CHECKOUT_SHAS: checkoutShas.filter(Boolean).join(" "),
         STUB_NPM_GITHEAD: options.npmGitHead ?? "",
         STUB_TAG_SHA: options.tagSha ?? "",
+        STUB_TARGET: target,
         RUNNER_TEMP: dir,
         PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
       },
@@ -219,6 +239,25 @@ describe("release workflow", () => {
 
       expect(run.status).not.toBe(0);
       expect(run.stderr).toContain("no gitHead");
+      expect(run.ghArgs).toEqual([]);
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "fails when the released commit is not in the checkout",
+    () => {
+      const run = runReleaseStep({
+        publishResult: "skipped",
+        sha: BRANCH_TIP_SHA,
+        marker: "unknown commit",
+        npmGitHead: MISSING_SHA,
+        checkoutShas: [BRANCH_TIP_SHA],
+      });
+
+      expect(run.status).not.toBe(0);
+      expect(run.stderr).toContain(
+        `released commit ${MISSING_SHA} for v${VERSION} is not in this checkout`
+      );
       expect(run.ghArgs).toEqual([]);
     }
   );
