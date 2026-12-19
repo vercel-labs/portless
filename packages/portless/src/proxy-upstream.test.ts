@@ -32,12 +32,13 @@ vi.mock("./utils.js", async (importOriginal) => {
         dials.pending--;
         callback(error, error ? undefined : socket);
       };
-      const timer = setTimeout(() => {
-        if (dials.stalled) return;
-        socket = net.connect({ host: "127.0.0.1", port });
-        socket.once("connect", () => finish(null));
-        socket.once("error", finish);
-      }, dials.delayMs);
+      const timer = dials.stalled
+        ? undefined
+        : setTimeout(() => {
+            socket = net.connect({ host: "127.0.0.1", port });
+            socket.once("connect", () => finish(null));
+            socket.once("error", finish);
+          }, dials.delayMs);
       return () => {
         if (settled) return;
         clearTimeout(timer);
@@ -148,13 +149,12 @@ describe("upstream dialing", () => {
     dials.stalled = true;
     const onError = vi.fn();
     const backendPort = await listen(http.createServer((_req, res) => res.end("ok")));
-    const proxyPort = await listen(
-      createProxyServer({
-        getRoutes: () => [{ hostname: "myapp.localhost", port: backendPort }],
-        proxyPort: 1355,
-        onError,
-      }) as http.Server
-    );
+    const proxy = createProxyServer({
+      getRoutes: () => [{ hostname: "myapp.localhost", port: backendPort }],
+      proxyPort: 1355,
+      onError,
+    }) as http.Server;
+    const proxyPort = await listen(proxy);
     const clients = Array.from({ length: 8 }, () =>
       http
         .get({
@@ -166,6 +166,7 @@ describe("upstream dialing", () => {
         .on("error", () => {})
     );
     await vi.waitFor(() => expect(dials.pending).toBe(8));
+    const queued = new Promise<void>((resolve) => proxy.once("request", () => resolve()));
     const response = new Promise<string>((resolve, reject) => {
       http
         .get(
@@ -185,6 +186,8 @@ describe("upstream dialing", () => {
         )
         .on("error", reject);
     });
+    await Promise.race([queued, response]);
+    expect(dials.pending).toBe(8);
     dials.stalled = false;
     clients.forEach((client) => client.destroy());
     expect(await response).toBe("ok");
