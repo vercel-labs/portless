@@ -111,31 +111,63 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Extract changelog entry
-        run: |
-          VERSION="${{ needs.check-release.outputs.version }}"
-          awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' CHANGELOG.md > /tmp/release-notes.md
-
-          LINES=$(wc -l < /tmp/release-notes.md | tr -d ' ')
-          if [ "$LINES" -lt 2 ]; then
-            echo "Error: No release notes found between <!-- release:start --> and <!-- release:end --> markers in CHANGELOG.md"
-            exit 1
-          fi
-          echo "Extracted release notes for $VERSION ($LINES lines)"
+        with:
+          # The tag check and the release notes read the commit npm published,
+          # which can be an ancestor of the commit this run checked out.
+          fetch-depth: 0
 
       - name: Create GitHub Release
         run: |
+          set -euo pipefail
           VERSION="${{ needs.check-release.outputs.version }}"
           TAG="v$VERSION"
+          PUBLISH_RESULT="${{ needs.publish.result }}"
+          NOTES="${RUNNER_TEMP:-/tmp}/release-notes.md"
+
+          if [ "$PUBLISH_RESULT" = "success" ]; then
+            # This run built and published the workflow commit.
+            TARGET="$GITHUB_SHA"
+          else
+            # The publish job was skipped because npm already has this version,
+            # so the tarball came from the commit npm recorded, not the branch tip.
+            TARGET="$(npm view "portless@$VERSION" gitHead 2>/dev/null || true)"
+            if [ -z "$TARGET" ]; then
+              echo "Error: npm records no gitHead for portless@$VERSION, so the released commit is unknown" >&2
+              exit 1
+            fi
+          fi
+
+          if ! TARGET_SHA="$(git rev-parse --verify --quiet "$TARGET^{commit}")"; then
+            echo "Error: released commit $TARGET for $TAG is not in this checkout" >&2
+            exit 1
+          fi
+          echo "Releasing $TAG from $TARGET_SHA (publish: $PUBLISH_RESULT)"
+
+          EXISTING_TAG_SHA="$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" || true)"
+          if [ -n "$EXISTING_TAG_SHA" ] && [ "$EXISTING_TAG_SHA" != "$TARGET_SHA" ]; then
+            echo "Error: tag $TAG points at $EXISTING_TAG_SHA but portless@$VERSION was built from $TARGET_SHA" >&2
+            echo "Move or delete the tag before releasing again." >&2
+            exit 1
+          fi
+
+          git show "$TARGET_SHA:CHANGELOG.md" | awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' > "$NOTES"
+
+          LINES=$(wc -l < "$NOTES" | tr -d ' ')
+          if [ "$LINES" -lt 2 ]; then
+            echo "Error: no release notes for $TAG between the release markers in CHANGELOG.md at $TARGET_SHA" >&2
+            exit 1
+          fi
+          echo "Extracted $LINES lines of release notes for $TAG"
 
           if gh release view "$TAG" &>/dev/null; then
-            echo "Release $TAG already exists, skipping"
+            echo "Release $TAG already exists at $EXISTING_TAG_SHA, nothing to do"
           else
-            echo "Creating release $TAG..."
+            # Without a target, gh tags the branch tip, which moves while the
+            # run waits for approval.
             gh release create "$TAG" \
               --title "$TAG" \
-              --notes-file /tmp/release-notes.md
+              --notes-file "$NOTES" \
+              --target "$TARGET_SHA"
           fi
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
