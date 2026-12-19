@@ -199,6 +199,20 @@ export function isCleanableStateDir(dir: string): boolean {
 }
 
 /**
+ * Whether only trusted users can rewrite a file that portless reads as evidence
+ * that a CA belongs to a state directory. A directory can pass the check above
+ * and still hold a group- or world-writable file, which another local user could
+ * rewrite to name a CA that is not its own. Windows reports no POSIX owner or
+ * mode, so there the directory check is the only guard.
+ */
+export function isOwnerControlledFile(stat: { uid: number; mode: number }): boolean {
+  const owners = stateDirOwners();
+  if (!owners) return true;
+  if (!owners.direct.has(stat.uid)) return false;
+  return (stat.mode & 0o022) === 0;
+}
+
+/**
  * Resolve a state directory path through trusted symlinks only and check the
  * directory it names. `canonical` is null when the path cannot be used at all.
  */
@@ -284,6 +298,7 @@ export type TrustedStateDir = {
   readFile(name: string, maxBytes?: number): Buffer | null;
   hasRegularFile(name: string): boolean;
   writeAtomicFile(name: string, content: string | Buffer, mode?: number): void;
+  syncDirectory(): boolean;
   renameEntry(fromName: string, toName: string): void;
   removeFile(name: string): void;
   removeEntryRecursive(name: string): void;
@@ -315,6 +330,67 @@ type OpenedStateDir =
 
 function errnoCode(error: unknown): string | undefined {
   return error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+}
+
+/**
+ * Errors that mean the platform or filesystem cannot sync a directory at all,
+ * rather than that a supported sync failed. Only these are tolerated: a real
+ * error such as EIO leaves the entry's durability unknown and is rethrown.
+ */
+function isUnsupportedDirectorySync(code: string | undefined): boolean {
+  return (
+    code === "EINVAL" ||
+    code === "ENOTSUP" ||
+    code === "EOPNOTSUPP" ||
+    code === "ENOSYS" ||
+    code === "EBADF" ||
+    code === "EISDIR"
+  );
+}
+
+/**
+ * Flush a directory descriptor. Returns true when the directory was synced and
+ * false when the platform or filesystem cannot sync a directory at all. A real
+ * sync failure is rethrown so callers that need durable evidence never treat an
+ * unsynced entry as recorded.
+ */
+function syncDirectoryFd(fd: number): boolean {
+  if (process.platform === "win32") return false;
+  try {
+    fs.fsyncSync(fd);
+    return true;
+  } catch (error: unknown) {
+    if (isUnsupportedDirectorySync(errnoCode(error))) return false;
+    throw error;
+  }
+}
+
+/**
+ * Flush a directory entry after a rename so the published name survives a
+ * crash. Returns true when the directory entry was synced and false when the
+ * platform or filesystem cannot sync a directory at all, in which case the
+ * write itself is the most durability available. A real sync failure is
+ * rethrown: callers that need durable evidence must not treat an entry that was
+ * only renamed, and never flushed, as recorded.
+ */
+export function syncDirectoryEntry(dirPath: string): boolean {
+  if (process.platform === "win32") return false;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(dirPath, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
+    return syncDirectoryFd(fd);
+  } catch (error: unknown) {
+    if (isUnsupportedDirectorySync(errnoCode(error))) return false;
+    throw error;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
 }
 
 function isMissingPath(target: string): boolean {
@@ -552,6 +628,9 @@ function createHandle(
         fs.writeFileSync(fd, content);
         if (process.platform !== "win32") fs.fchmodSync(fd, mode);
         if (owners) fchownFd(fd, owners);
+        // Flush the contents (and the metadata above) before the caller
+        // publishes the temp file, so a crash cannot leave an empty marker.
+        fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
       }
@@ -1041,6 +1120,7 @@ function createHandle(
       writeExclusivePath(tempPath, content, mode);
       try {
         fs.renameSync(tempPath, destination);
+        syncDirectoryEntry(basePath);
       } catch (error) {
         try {
           fs.unlinkSync(tempPath);
@@ -1049,6 +1129,11 @@ function createHandle(
         }
         throw error;
       }
+    },
+    syncDirectory() {
+      assertOpen();
+      if (dirFd !== null) return syncDirectoryFd(dirFd);
+      return syncDirectoryEntry(basePath);
     },
     renameEntry(fromName, toName) {
       fs.renameSync(entryPath(fromName), entryPath(toName));

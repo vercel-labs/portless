@@ -338,6 +338,7 @@ export {
   explainUnsafeStateDir,
   findStateDirProblem,
   isCleanableStateDir,
+  isOwnerControlledFile,
   requireStateDir,
   type StateDirProblem,
 } from "./state-dir.js";
