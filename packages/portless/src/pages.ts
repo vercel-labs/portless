@@ -40,6 +40,56 @@ const FILTER_SCRIPT = `(function () {
   bar.hidden = false;
 })();`;
 
+/**
+ * Static inline script that reloads the page once the app answers. Interpolates
+ * no request or route data. Polls with HEAD and reloads once the status changes
+ * (404 to starting) or a response arrives without the X-Portless-Waiting
+ * header, backing off to 5s and pausing in hidden tabs. Redirects are not
+ * followed: an app that redirects to a cross-origin login page would reject
+ * the fetch and keep the tab waiting, while the opaque redirect reloads it.
+ */
+const WAIT_SCRIPT = `(function () {
+  var hint = document.querySelector("[data-wait]");
+  var dots = document.querySelector("[data-dots]");
+  if (dots && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    var frames = [".", "..", "..."];
+    var frame = 0;
+    setInterval(function () {
+      dots.textContent = frames[++frame % frames.length];
+    }, 400);
+  }
+  if (!window.fetch) return;
+  hint.hidden = false;
+  var delay = 1000;
+  function check() {
+    if (document.hidden) {
+      document.addEventListener("visibilitychange", check, { once: true });
+      return;
+    }
+    fetch(location.href, {
+      method: "HEAD",
+      cache: "no-store",
+      redirect: "manual",
+      headers: { accept: "text/html" },
+    })
+      .then(function (res) {
+        var same = String(res.status) === hint.getAttribute("data-wait");
+        if (same && res.headers.has("x-portless-waiting")) schedule();
+        else location.reload();
+      }, schedule);
+  }
+  function schedule() {
+    delay = Math.min(delay * 1.5, 5000);
+    setTimeout(check, delay);
+  }
+  setTimeout(check, delay);
+})();`;
+
+// Hidden until the wait script runs, so a page without scripting reads as before.
+function renderWaitHint(status: 404 | 503, text: string): string {
+  return `<p class="hint" data-wait="${status}" role="status" hidden>${escapeHtml(text)}</p><script>${WAIT_SCRIPT}</script>`;
+}
+
 const PAGE_STYLES = `
   @font-face {
     font-family: 'Geist';
@@ -304,6 +354,8 @@ const PAGE_STYLES = `
     text-align: center;
   }
   .formats a { color: var(--text-2); }
+  .waiting { position: relative; }
+  .dots { position: absolute; left: 100%; }
   .hint { margin-top: 10px; font-size: 13px; color: var(--text-3); text-align: center; }
   .footer {
     margin-top: 64px;
@@ -391,7 +443,7 @@ export function renderPage(context: ProxyPageContext): string {
     case 404:
       return renderErrorPage(
         status,
-        `<p class="desc">No app registered for <strong>${escapeHtml(host)}</strong></p>${renderRoutesSection(routes, { proxyPort, tls, path })}${renderTerminal(`portless ${stripTldSuffix(host, tlds)} your-command`)}`
+        `<p class="desc">No app registered for <strong>${escapeHtml(host)}</strong></p>${renderWaitHint(status, "This page reloads when an app starts here.")}${renderRoutesSection(routes, { proxyPort, tls, path })}${renderTerminal(`portless ${stripTldSuffix(host, tlds)} your-command`)}`
       );
     case 408:
       return renderMessagePage(status, message ?? "The request body timed out before completing.");
@@ -413,6 +465,15 @@ export function renderPage(context: ProxyPageContext): string {
     case 502:
       return renderMessagePage(status, message ?? "The target app may not be running.");
     case 503:
+      // A normal boot, not a failure: keep the 503 for clients, show no error.
+      if (context.code === "ECONNREFUSED") {
+        return renderBrandedPage(
+          "Starting",
+          '<span class="waiting">Starting<span class="dots" data-dots>...</span></span>',
+          "Waiting for the app",
+          `<div class="content"><p class="desc"><strong>${escapeHtml(host)}</strong></p>${renderWaitHint(status, "This page reloads when it responds.")}</div>`
+        );
+      }
       return renderMessagePage(status, message ?? "The target app is temporarily unavailable.");
     case 504:
       return renderMessagePage(status, message ?? "The target app took too long to respond.");

@@ -257,6 +257,13 @@ function buildForwardedHeaders(req: http.IncomingMessage, tls: boolean): Record<
 const PORTLESS_HOPS_HEADER = "x-portless-hops";
 
 /**
+ * Marks a response that stands in for an app that is not serving yet: no app
+ * is registered for the host, or its process is alive but not accepting
+ * connections. The built-in page polls until a response arrives without it.
+ */
+export const PORTLESS_WAITING_HEADER = "X-Portless-Waiting";
+
+/**
  * Maximum number of times a request may pass through the portless proxy
  * before it is rejected as a loop. Two hops is normal when a frontend
  * proxies API calls to a separate portless-managed backend; five gives
@@ -605,6 +612,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
         return;
       }
 
+      res.setHeader(PORTLESS_WAITING_HEADER, "1");
       sendError("not_found", host, {
         status: 404,
         message: `No app registered for ${host}`,
@@ -727,10 +735,22 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
             handleRequest(req, res, true);
             return;
           }
-          if (errWithCode.code !== "ABORT_ERR") {
+          // Route lookup skips dead owners, so a refused connection on a route
+          // with a live owner means the app has not bound its port yet: it is
+          // starting, or restarting inside the same run.
+          const starting = errWithCode.code === "ECONNREFUSED" && (route.pid ?? 0) > 0;
+          if (errWithCode.code !== "ABORT_ERR" && !starting) {
             onError(`Proxy error for ${getRequestHost(req)}: ${formatProxyError(err)}`);
           }
-          if (!res.headersSent) {
+          if (!res.headersSent && starting) {
+            res.setHeader(PORTLESS_WAITING_HEADER, "1");
+            res.setHeader("Retry-After", "1");
+            sendError("starting", getRequestHost(req), {
+              status: 503,
+              message: "The target app is not accepting connections yet.",
+              code: errWithCode.code,
+            });
+          } else if (!res.headersSent) {
             const detail = isTlsError(errWithCode)
               ? "Could not connect to the target app over HTTPS. Check that it supports TLS on the configured port."
               : errWithCode.code === "ECONNREFUSED"
