@@ -129,6 +129,8 @@ const localOpensslBackdates = opensslSupportsNotBefore(
   execFileSync("openssl", ["version"], { encoding: "utf-8" })
 );
 
+const hasNSSCertutil = process.platform === "linux" && !spawnSync("certutil", ["-H"]).error;
+
 describe("opensslSupportsNotBefore", () => {
   it("is true only from OpenSSL 3.4 on", () => {
     expect(opensslSupportsNotBefore("OpenSSL 3.4.0 22 Oct 2024")).toBe(true);
@@ -2782,6 +2784,218 @@ describe("Linux CA trust", () => {
 
       const removed = untrustCA(tmpDir);
       expect(removed.removed).toBe(false);
+    }
+  );
+
+  /** Generate a self-signed CA certificate PEM with the given CN and validity days. */
+  function createSelfSignedCA(fileName: string, commonName: string, days: number): string {
+    const certPath = path.join(tmpDir, `${fileName}.pem`);
+    const keyPath = path.join(tmpDir, `${fileName}-key.pem`);
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        keyPath,
+        "-out",
+        certPath,
+        "-days",
+        String(days),
+        "-subj",
+        `/CN=${commonName}`,
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+      ],
+      { stdio: "pipe" }
+    );
+    return certPath;
+  }
+
+  it.skipIf(!hasNSSCertutil)(
+    "rejects an untrusted newer CA sharing the portless subject with a trusted older canonical entry",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const caPem = fs.readFileSync(caPath, "utf-8");
+      const canonicalNickname = `portless Local CA ${new crypto.X509Certificate(caPem).fingerprint256.replace(/:/g, "")}`;
+      const olderCaPath = createSelfSignedCA("older-ca", "portless Local CA", 1);
+      const { bundlePath, config } = createTrustConfig();
+      fs.writeFileSync(bundlePath, caPem);
+      const nssdb = path.join(homeDir, ".pki", "nssdb");
+      fs.mkdirSync(nssdb, { recursive: true });
+      execFileSync("certutil", ["-N", "-d", `sql:${nssdb}`, "--empty-password"]);
+      execFileSync("certutil", [
+        "-A",
+        "-d",
+        `sql:${nssdb}`,
+        "-n",
+        canonicalNickname,
+        "-t",
+        "C,,",
+        "-i",
+        olderCaPath,
+      ]);
+      execFileSync("certutil", [
+        "-A",
+        "-d",
+        `sql:${nssdb}`,
+        "-n",
+        "portless-other",
+        "-t",
+        ",,",
+        "-i",
+        caPath,
+      ]);
+      vi.stubEnv("PATH", originalPath);
+      const linux = {
+        activeConfig: config,
+        osRelease: "ID=ubuntu\n",
+        envPath: originalPath,
+      };
+
+      expect(inspectTrust(tmpDir, { linux }).stores.browser).toBe("untrusted");
+    }
+  );
+
+  it.skipIf(!hasNSSCertutil)(
+    "recognizes a trusted canonical CA sharing the portless subject with an untrusted newer cert",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const caPem = fs.readFileSync(caPath, "utf-8");
+      const canonicalNickname = `portless Local CA ${new crypto.X509Certificate(caPem).fingerprint256.replace(/:/g, "")}`;
+      const newerCaPath = createSelfSignedCA("newer-ca", "portless Local CA", 5000);
+      const { bundlePath, config } = createTrustConfig();
+      fs.writeFileSync(bundlePath, caPem);
+      const nssdb = path.join(homeDir, ".pki", "nssdb");
+      fs.mkdirSync(nssdb, { recursive: true });
+      execFileSync("certutil", ["-N", "-d", `sql:${nssdb}`, "--empty-password"]);
+      execFileSync("certutil", [
+        "-A",
+        "-d",
+        `sql:${nssdb}`,
+        "-n",
+        canonicalNickname,
+        "-t",
+        "C,,",
+        "-i",
+        caPath,
+      ]);
+      execFileSync("certutil", [
+        "-A",
+        "-d",
+        `sql:${nssdb}`,
+        "-n",
+        "portless-newer",
+        "-t",
+        ",,",
+        "-i",
+        newerCaPath,
+      ]);
+      vi.stubEnv("PATH", originalPath);
+      const linux = {
+        activeConfig: config,
+        osRelease: "ID=ubuntu\n",
+        envPath: originalPath,
+      };
+
+      expect(inspectTrust(tmpDir, { linux }).stores.browser).toBe("trusted");
+      expect(ensureTrust(tmpDir, { linux }).state).toBe("trusted");
+    }
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "checks per-certificate SSL trust flags for multi-PEM NSS exports using certutil details",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const caPem = fs.readFileSync(caPath, "utf-8");
+      const otherPem = fs.readFileSync(
+        createSelfSignedCA("other-multi-ca", "Other CA", 1),
+        "utf-8"
+      );
+      const caFingerprint = new crypto.X509Certificate(caPem).fingerprint256;
+      const otherFingerprint = new crypto.X509Certificate(otherPem).fingerprint256;
+      const canonicalNickname = `portless Local CA ${caFingerprint.replace(/:/g, "")}`;
+      const { bundlePath, config } = createTrustConfig();
+      fs.writeFileSync(bundlePath, caPem);
+      const database = path.join(os.tmpdir(), "portless-fake-nssdb");
+      const certSection = (fingerprint: string, sslFlags: string[]) =>
+        [
+          "Certificate:",
+          "    Fingerprint (SHA-256):",
+          `        ${fingerprint}`,
+          "    Certificate Trust Flags:",
+          "        SSL Flags:",
+          ...sslFlags.map((flag) => `            ${flag}`),
+          "        Email Flags:",
+        ].join("\n");
+      const makeLinux = (details: string) => {
+        const run: LinuxNSSRunner = (_database, args) => {
+          const nicknameIndex = args.indexOf("-n");
+          if (args[0] === "-L" && nicknameIndex === -1) {
+            return `${canonicalNickname}   C,,`;
+          }
+          const nickname = nicknameIndex >= 0 ? args[nicknameIndex + 1] : undefined;
+          if (args[0] === "-L" && nickname === canonicalNickname && args.includes("-a")) {
+            return `${otherPem}\n${caPem}`;
+          }
+          if (args[0] === "-L" && nickname === canonicalNickname) {
+            return details;
+          }
+          throw new Error(`Unexpected certutil invocation: ${args.join(" ")}`);
+        };
+        return {
+          activeConfig: config,
+          osRelease: "ID=ubuntu\n",
+          envPath: fakePath(),
+          nss: { database, certutilPath: "certutil", run },
+        };
+      };
+
+      const trustedDetails = [
+        certSection(otherFingerprint, []),
+        certSection(caFingerprint, ["Valid CA", "Trusted CA"]),
+      ].join("\n");
+      expect(inspectTrust(tmpDir, { linux: makeLinux(trustedDetails) }).stores.browser).toBe(
+        "trusted"
+      );
+
+      const untrustedDetails = [
+        certSection(otherFingerprint, ["Valid CA", "Trusted CA"]),
+        certSection(caFingerprint, ["Valid CA", "Trusted Client CA"]),
+      ].join("\n");
+      expect(inspectTrust(tmpDir, { linux: makeLinux(untrustedDetails) }).stores.browser).toBe(
+        "untrusted"
+      );
+
+      expect(
+        inspectTrust(tmpDir, { linux: makeLinux("unexpected certutil output") }).stores.browser
+      ).toBe("unavailable");
+
+      const missingFingerprint = [
+        "Certificate:",
+        "    Certificate Trust Flags:",
+        "        SSL Flags:",
+        "            Valid CA",
+        "            Trusted CA",
+        "        Email Flags:",
+      ].join("\n");
+      expect(inspectTrust(tmpDir, { linux: makeLinux(missingFingerprint) }).stores.browser).toBe(
+        "unavailable"
+      );
+
+      const missingTrustFlags = [
+        "Certificate:",
+        "    Fingerprint (SHA-256):",
+        `        ${caFingerprint}`,
+      ].join("\n");
+      expect(inspectTrust(tmpDir, { linux: makeLinux(missingTrustFlags) }).stores.browser).toBe(
+        "unavailable"
+      );
     }
   );
 });
