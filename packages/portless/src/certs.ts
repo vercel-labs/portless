@@ -2425,7 +2425,7 @@ function inspectLinuxNSSStore(
   caCertPem: string,
   envPath?: string,
   nss?: LinuxNSSOptions
-): { state: BrowserTrustStoreState; hint?: string } {
+): { state: BrowserTrustStoreState; hint?: string; error?: string; entryReadError?: boolean } {
   const access = resolveNSSAccess(envPath, nss);
   if (access.status === "not-applicable") return { state: "not-applicable" };
   if (access.status === "unavailable") return { state: "unavailable", hint: access.hint };
@@ -2445,15 +2445,19 @@ function inspectLinuxNSSStore(
     };
   }
 
+  let readError: string | undefined;
   for (const nickname of nssTrustedNicknames(listing, preferredNickname)) {
     const result = inspectLinuxNSSEntry(access, nickname, expected, nss?.run);
     if (result.state === "trusted") return { state: "trusted" };
-    if (result.state === "error") {
-      return {
-        state: "unavailable",
-        hint: `Could not read the Chrome/Chromium NSS database: ${result.detail}. Run: portless trust`,
-      };
-    }
+    if (result.state === "error") readError ??= result.detail;
+  }
+  if (readError !== undefined) {
+    return {
+      state: "unavailable",
+      hint: `Could not read the Chrome/Chromium NSS database: ${readError}. Run: portless trust`,
+      error: readError,
+      entryReadError: true,
+    };
   }
   return { state: "untrusted", hint: "Run: portless trust" };
 }
@@ -5178,7 +5182,10 @@ function ensureTrustWithCA(
 
   if (process.platform === "linux" && stores.system === "trusted") {
     const browser = inspectLinuxNSSStore(caCertPem, linux?.envPath, linux?.nss);
-    if (browser.state === "untrusted") {
+    if (
+      browser.state === "untrusted" ||
+      (browser.state === "unavailable" && browser.entryReadError)
+    ) {
       const result = installLinuxNSSStore(caCertPem, linux?.envPath, linux?.nss);
       if (result.state === "trusted") {
         stores = { ...stores, browser: "trusted" };

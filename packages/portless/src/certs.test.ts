@@ -3121,6 +3121,70 @@ describe("Linux CA trust", () => {
       );
     }
   );
+
+  it.skipIf(process.platform !== "linux")(
+    "checks remaining NSS aliases when an unrelated entry fails to export, and fails closed when none match",
+    () => {
+      const { caPath } = ensureCerts(tmpDir);
+      const caPem = fs.readFileSync(caPath, "utf-8");
+      const otherPem = fs.readFileSync(
+        createSelfSignedCA("other-export-ca", "Other CA", 1),
+        "utf-8"
+      );
+      const { bundlePath, config } = createTrustConfig();
+      fs.writeFileSync(bundlePath, caPem);
+      const makeRunner = (matching: boolean): LinuxNSSRunner => {
+        const entries = new Map<string, { pem: string; trust: string }>([
+          ["portless-ca", { pem: matching ? caPem : otherPem, trust: "C,," }],
+        ]);
+        return (_database, args, input) => {
+          const nicknameIndex = args.indexOf("-n");
+          if (args[0] === "-L" && nicknameIndex === -1) {
+            return [
+              "Broken token cert   C,,",
+              ...[...entries].map(([name, entry]) => `${name}   ${entry.trust}`),
+            ].join("\n");
+          }
+          const nickname = nicknameIndex >= 0 ? args[nicknameIndex + 1] : undefined;
+          if (args[0] === "-L" && nickname === "Broken token cert" && args.includes("-a")) {
+            throw new Error("SEC_ERROR_IO");
+          }
+          if (args[0] === "-L" && nickname !== undefined && args.includes("-a")) {
+            const entry = entries.get(nickname);
+            if (!entry) throw new Error("SEC_ERROR_BAD_DATABASE");
+            return entry.pem;
+          }
+          if (args[0] === "-A" && nickname !== undefined && input !== undefined) {
+            const trustIndex = args.indexOf("-t");
+            entries.set(nickname, {
+              pem: input,
+              trust: trustIndex >= 0 ? (args[trustIndex + 1] ?? "C,,") : "C,,",
+            });
+            return "";
+          }
+          throw new Error(`Unexpected certutil invocation: ${args.join(" ")}`);
+        };
+      };
+      const database = path.join(os.tmpdir(), "portless-fake-nssdb");
+      const matchingLinux = {
+        activeConfig: config,
+        osRelease: "ID=ubuntu\n",
+        envPath: fakePath(),
+        nss: { database, certutilPath: "certutil", run: makeRunner(true) },
+      };
+      const nonMatchingLinux = {
+        activeConfig: config,
+        osRelease: "ID=ubuntu\n",
+        envPath: fakePath(),
+        nss: { database, certutilPath: "certutil", run: makeRunner(false) },
+      };
+
+      expect(inspectTrust(tmpDir, { linux: matchingLinux }).stores.browser).toBe("trusted");
+      expect(inspectTrust(tmpDir, { linux: nonMatchingLinux }).stores.browser).toBe("unavailable");
+      expect(ensureTrust(tmpDir, { linux: nonMatchingLinux }).stores.browser).toBe("trusted");
+      expect(inspectTrust(tmpDir, { linux: nonMatchingLinux }).stores.browser).toBe("trusted");
+    }
+  );
 });
 
 describe("untrustCA", () => {
