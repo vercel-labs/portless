@@ -2226,6 +2226,65 @@ function nssTrustedNicknames(listing: string, preferredNickname: string): string
   return nicknames;
 }
 
+type NSSDetailsCert = { sha256: string; trustedSSLCA: boolean };
+type NSSEntryInspection =
+  | { state: "trusted" }
+  | { state: "unmatched" }
+  | { state: "error"; detail: string };
+
+/** Extract the SHA-256 fingerprint and SSL Trusted CA flag from one certutil Certificate block. */
+function parseNSSDetailsSection(section: string): NSSDetailsCert {
+  const lines = section.split(/\r?\n/);
+  let sha256 = "";
+  for (let i = 0; i < lines.length; i++) {
+    const fpMatch = /^\s*Fingerprint \(SHA-256\):\s*(.*)$/.exec(lines[i]);
+    if (!fpMatch) continue;
+    let raw = fpMatch[1];
+    while (i + 1 < lines.length && /^\s+[0-9a-fA-F:]+\s*$/.test(lines[i + 1])) {
+      raw += lines[++i];
+    }
+    sha256 = raw.replace(/[:\s]/g, "").toUpperCase();
+    break;
+  }
+  let hasSSLFlags = false;
+  let trustedSSLCA = false;
+  const trustStart = lines.findIndex((line) => /^\s*Certificate Trust Flags:\s*$/.test(line));
+  if (trustStart !== -1) {
+    for (let j = trustStart + 1; j < lines.length; j++) {
+      const flagsMatch = /^(\s*)SSL Flags:\s*$/.exec(lines[j]);
+      if (!flagsMatch) continue;
+      hasSSLFlags = true;
+      const flagsIndent = flagsMatch[1].length;
+      for (let k = j + 1; k < lines.length; k++) {
+        const line = lines[k];
+        if (!line.trim()) break;
+        const lineIndent = /^(\s*)/.exec(line)?.[1].length ?? 0;
+        if (lineIndent <= flagsIndent) break;
+        if (line.trim() === "Trusted CA") {
+          trustedSSLCA = true;
+          break;
+        }
+      }
+      break;
+    }
+  }
+  if (!sha256 || !hasSSLFlags) {
+    throw new Error("Incomplete certutil certificate details output");
+  }
+  return { sha256, trustedSSLCA };
+}
+
+/** Return whether certutil details mark the certificate with expectedSha256 as a trusted SSL CA. */
+function nssDetailsHasTrustedSSLCA(details: string, expectedSha256: string): boolean {
+  const sections = details.split(/^Certificate:\s*$/m).slice(1);
+  if (sections.length === 0) {
+    throw new Error("Unexpected certutil certificate details output");
+  }
+  return sections
+    .map(parseNSSDetailsSection)
+    .some((cert) => cert.sha256 === expectedSha256 && cert.trustedSSLCA);
+}
+
 type NSSAccess =
   | { status: "not-applicable" }
   | { status: "unavailable"; reason: string; hint: string }
@@ -2294,6 +2353,73 @@ function resolveNSSAccess(envPath?: string, nss?: LinuxNSSOptions): NSSAccess {
   return { status: "ready", database, databases, certutilPath };
 }
 
+/** Decide the trust state of a single trusted NSS nickname for the expected CA fingerprint. */
+function inspectLinuxNSSEntry(
+  access: Extract<NSSAccess, { status: "ready" }>,
+  nickname: string,
+  expectedSha256: string,
+  run: LinuxNSSOptions["run"]
+): NSSEntryInspection {
+  try {
+    const exported = nssCertutil(
+      access.database,
+      ["-L", "-n", nickname, "-a"],
+      undefined,
+      access.certutilPath,
+      run
+    );
+    const pems = [...exported.matchAll(PEM_CERTIFICATE_PATTERN)].map((match) => match[0]);
+    if (pems.length === 0) {
+      return {
+        state: "error",
+        detail: `No PEM certificate exported for NSS entry "${nickname}"`,
+      };
+    }
+    if (pems.length === 1) {
+      const cert = new crypto.X509Certificate(pems[0]);
+      return canonicalFingerprint(cert.fingerprint256) === expectedSha256
+        ? { state: "trusted" }
+        : { state: "unmatched" };
+    }
+    let matched = false;
+    let hasUnparseable = false;
+    for (const pem of pems) {
+      const cert = parseX509Certificate(pem);
+      if (cert === null) {
+        hasUnparseable = true;
+        continue;
+      }
+      if (canonicalFingerprint(cert.fingerprint256) === expectedSha256) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return hasUnparseable
+        ? {
+            state: "error",
+            detail: `Could not parse PEM certificate for NSS entry "${nickname}"`,
+          }
+        : { state: "unmatched" };
+    }
+    const details = nssCertutil(
+      access.database,
+      ["-L", "-n", nickname],
+      undefined,
+      access.certutilPath,
+      run
+    );
+    return nssDetailsHasTrustedSSLCA(details, expectedSha256)
+      ? { state: "trusted" }
+      : { state: "unmatched" };
+  } catch (error: unknown) {
+    return {
+      state: "error",
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 /** Inspect whether Chrome/Chromium trusts the CA through its user NSS database. */
 function inspectLinuxNSSStore(
   caCertPem: string,
@@ -2304,27 +2430,30 @@ function inspectLinuxNSSStore(
   if (access.status === "not-applicable") return { state: "not-applicable" };
   if (access.status === "unavailable") return { state: "unavailable", hint: access.hint };
 
+  let listing: string;
+  let expected: string;
+  let preferredNickname: string;
   try {
-    const listing = nssCertutil(access.database, ["-L"], undefined, access.certutilPath, nss?.run);
-    const expected = new crypto.X509Certificate(caCertPem).fingerprint256;
-    for (const nickname of nssTrustedNicknames(listing, nssNickname(caCertPem))) {
-      const pem = nssCertutil(
-        access.database,
-        ["-L", "-n", nickname, "-a"],
-        undefined,
-        access.certutilPath,
-        nss?.run
-      );
-      if (new crypto.X509Certificate(pem).fingerprint256 === expected) {
-        return { state: "trusted" };
-      }
-    }
+    listing = nssCertutil(access.database, ["-L"], undefined, access.certutilPath, nss?.run);
+    expected = canonicalFingerprint(new crypto.X509Certificate(caCertPem).fingerprint256);
+    preferredNickname = nssNickname(caCertPem);
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error);
     return {
       state: "unavailable",
       hint: `Could not read the Chrome/Chromium NSS database: ${detail}. Run: portless trust`,
     };
+  }
+
+  for (const nickname of nssTrustedNicknames(listing, preferredNickname)) {
+    const result = inspectLinuxNSSEntry(access, nickname, expected, nss?.run);
+    if (result.state === "trusted") return { state: "trusted" };
+    if (result.state === "error") {
+      return {
+        state: "unavailable",
+        hint: `Could not read the Chrome/Chromium NSS database: ${result.detail}. Run: portless trust`,
+      };
+    }
   }
   return { state: "untrusted", hint: "Run: portless trust" };
 }
