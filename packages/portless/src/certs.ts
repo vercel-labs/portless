@@ -2208,12 +2208,22 @@ function nssCertutil(
 
 const NSS_TRUST_LINE = /^(.*?)\s+([^\s,]*,[^\s,]*,[^\s,]*)$/;
 
-function nssTrustFlagsForNickname(listing: string, nickname: string): string | undefined {
+function nssTrustedNicknames(listing: string, preferredNickname: string): string[] {
+  const seen = new Set<string>();
+  const nicknames: string[] = [];
   for (const line of listing.split(/\r?\n/)) {
     const match = NSS_TRUST_LINE.exec(line.trim());
-    if (match?.[1].trim() === nickname) return match[2];
+    if (!match || !match[2].split(",")[0].includes("C")) continue;
+    const nickname = match[1].trim();
+    if (!nickname || seen.has(nickname)) continue;
+    seen.add(nickname);
+    if (nickname === preferredNickname) {
+      nicknames.unshift(nickname);
+    } else {
+      nicknames.push(nickname);
+    }
   }
-  return undefined;
+  return nicknames;
 }
 
 type NSSDetailsCert = { sha256: string; trustedSSLCA: boolean };
@@ -2415,18 +2425,18 @@ function inspectLinuxNSSStore(
   caCertPem: string,
   envPath?: string,
   nss?: LinuxNSSOptions
-): { state: BrowserTrustStoreState; hint?: string } {
+): { state: BrowserTrustStoreState; hint?: string; error?: string; entryReadError?: boolean } {
   const access = resolveNSSAccess(envPath, nss);
   if (access.status === "not-applicable") return { state: "not-applicable" };
   if (access.status === "unavailable") return { state: "unavailable", hint: access.hint };
 
   let listing: string;
   let expected: string;
-  let nickname: string;
+  let preferredNickname: string;
   try {
     listing = nssCertutil(access.database, ["-L"], undefined, access.certutilPath, nss?.run);
     expected = canonicalFingerprint(new crypto.X509Certificate(caCertPem).fingerprint256);
-    nickname = nssNickname(caCertPem);
+    preferredNickname = nssNickname(caCertPem);
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error);
     return {
@@ -2435,16 +2445,18 @@ function inspectLinuxNSSStore(
     };
   }
 
-  const flags = nssTrustFlagsForNickname(listing, nickname);
-  if (!flags?.split(",")[0].includes("C")) {
-    return { state: "untrusted", hint: "Run: portless trust" };
+  let readError: string | undefined;
+  for (const nickname of nssTrustedNicknames(listing, preferredNickname)) {
+    const result = inspectLinuxNSSEntry(access, nickname, expected, nss?.run);
+    if (result.state === "trusted") return { state: "trusted" };
+    if (result.state === "error") readError ??= result.detail;
   }
-  const result = inspectLinuxNSSEntry(access, nickname, expected, nss?.run);
-  if (result.state === "trusted") return { state: "trusted" };
-  if (result.state === "error") {
+  if (readError !== undefined) {
     return {
       state: "unavailable",
-      hint: `Could not read the Chrome/Chromium NSS database: ${result.detail}. Run: portless trust`,
+      hint: `Could not read the Chrome/Chromium NSS database: ${readError}. Run: portless trust`,
+      error: readError,
+      entryReadError: true,
     };
   }
   return { state: "untrusted", hint: "Run: portless trust" };
@@ -5170,7 +5182,10 @@ function ensureTrustWithCA(
 
   if (process.platform === "linux" && stores.system === "trusted") {
     const browser = inspectLinuxNSSStore(caCertPem, linux?.envPath, linux?.nss);
-    if (browser.state === "untrusted") {
+    if (
+      browser.state === "untrusted" ||
+      (browser.state === "unavailable" && browser.entryReadError)
+    ) {
       const result = installLinuxNSSStore(caCertPem, linux?.envPath, linux?.nss);
       if (result.state === "trusted") {
         stores = { ...stores, browser: "trusted" };
