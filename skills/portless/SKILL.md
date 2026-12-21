@@ -248,6 +248,7 @@ With `PORTLESS_STATE_DIR` set, commands see only the proxy that directory starte
 | `PORTLESS_APP_PORT`          | Use a fixed port for the app; several proxied apps need per-app `appPort`              |
 | `PORTLESS_APP_PORT_STRATEGY` | `random`, `stable`, or `sequential`; a fixed port always wins                          |
 | `PORTLESS_APP_PORT_RANGE`    | Port range as `min-max` (e.g. `4200-4999`, default 4000-4999)                          |
+| `PORTLESS_APP_HOST`          | Loopback address the app binds to (default `127.0.0.1`, e.g. `127.0.0.2` or `::1`)     |
 | `PORTLESS_PORT_VAR`          | Rename the app port variable (same as `--port-var`, default: `PORT`)                   |
 | `PORTLESS_HOST_VAR`          | Rename the app host variable (same as `--host-var`, default: `HOST`)                   |
 | `PORTLESS_PREFIX`            | Set the worktree prefix (`""` for none, same as `--prefix`)                            |
@@ -282,7 +283,7 @@ With `PORTLESS_STATE_DIR` set, commands see only the proxy that directory starte
 
 portless writes its own status lines to stderr, so stdout carries only your app's output. `--quiet` or `PORTLESS_QUIET=1` hides the banner, proxy running status, name, hostname, prefix, assigned port, and `Running:` line while leaving app URLs, warnings, errors, proxy startup output, and monorepo URL tables visible. A non-empty `NO_COLOR` disables color, while `FORCE_COLOR=0` disables it and `FORCE_COLOR=1` forces it.
 
-Portless also sets variables in the child process. `PORT` and `HOST` carry the assigned port and host, under the names chosen by `--port-var` and `--host-var`, `PORTLESS_PORT_VAR` and `PORTLESS_HOST_VAR`, or the config fields `portVar` and `hostVar`. A CLI flag wins over the matching environment variable, which wins over the config field. For Laravel, run `portless run --port-var SERVER_PORT --host-var SERVER_HOST php artisan serve`. `PORTLESS_URL` holds the URL you open in the browser, and a monorepo run adds `PORTLESS_URL_<APP>` for every proxied app, including itself. For `bun --bun` (or `-b`), portless omits `HOST` from the child environment, as it does for Expo in LAN mode, so Bun's WebSocket origin check does not break Next.js fast refresh; frameworks that need an explicit host flag still receive `--host 127.0.0.1`. `NODE_EXTRA_CA_CERTS` points at the portless CA, merged with any bundle already set: portless writes a combined bundle that includes the existing certificates and the portless CA, so an existing corporate CA bundle and local HTTPS routes are both trusted. `portless env` prints the same trust and URL values for sibling processes.
+Portless also sets variables in the child process. `PORT` and `HOST` carry the assigned port and host, under the names chosen by `--port-var` and `--host-var`, `PORTLESS_PORT_VAR` and `PORTLESS_HOST_VAR`, or the config fields `portVar` and `hostVar`. A CLI flag wins over the matching environment variable, which wins over the config field. For Laravel, run `portless run --port-var SERVER_PORT --host-var SERVER_HOST php artisan serve`. `PORTLESS_URL` holds the URL you open in the browser, and a monorepo run adds `PORTLESS_URL_<APP>` for every proxied app, including itself. For `bun --bun` (or `-b`), portless omits `HOST` from the child environment, as it does for Expo in LAN mode, so Bun's WebSocket origin check does not break Next.js fast refresh; frameworks that need an explicit host flag still receive `--host 127.0.0.1`. `HOST` defaults to `127.0.0.1`. Use `--app-host <addr>`, `PORTLESS_APP_HOST`, or the config field `appHost` to bind the app to another loopback address, such as `127.0.0.2` or `::1`; portless sets `HOST` to that value, injects it as the framework host flag, records it on the route, and the proxy dials that address instead of racing `127.0.0.1` and `::1`. Sharing flags (`--tailscale`, `--funnel`, `--tailscale-service`, `--ngrok`, `--cloudflare`, `--netbird`, `--localtunnel`) forward to the app on `127.0.0.1`, so portless refuses them together with a non-default app host. On macOS only `127.0.0.1` is configured by default; add another address with `sudo ifconfig lo0 alias 127.0.0.2 up`, and portless stops with that command when the address is unavailable. A proxy started by an older portless dials `127.0.0.1` only, so restart it after upgrading. `NODE_EXTRA_CA_CERTS` points at the portless CA, merged with any bundle already set: portless writes a combined bundle that includes the existing certificates and the portless CA, so an existing corporate CA bundle and local HTTPS routes are both trusted. `portless env` prints the same trust and URL values for sibling processes.
 
 ### HTTP/2 + HTTPS
 
@@ -498,6 +499,7 @@ Exit codes: `0` success, `1` failure, `2` usage error (unknown flag or subcomman
 | `portless hosts sync`                             | Reconcile routes with /etc/hosts (fixes Safari)                                     |
 | `portless hosts clean`                            | Remove portless entries from /etc/hosts                                             |
 | `portless <name> --app-port <n> <cmd>`            | Use a fixed port for the app instead of auto-assignment                             |
+| `portless <name> --app-host <addr> <cmd>`         | Bind the app to a loopback address other than `127.0.0.1`                           |
 | `portless <name> --no-stdin <cmd>`                | Ignore stdin for the spawned app, useful for Elixir, Phoenix, or Erlang             |
 | `portless <name> --port-var <name> <cmd>`         | Rename the app port variable (default: `PORT`)                                      |
 | `portless <name> --host-var <name> <cmd>`         | Rename the app host variable (default: `HOST`)                                      |
@@ -575,6 +577,7 @@ Optional config file. Portless looks for it in the current directory; `worktree`
 | `appPort`         | number             | auto-assigned              | Fixed port for the child process                                           |
 | `appPortStrategy` | string             | `"random"`                 | Port strategy when `appPort` is unset: `random`, `stable`, or `sequential` |
 | `appPortRange`    | `[number, number]` | `[4000, 4999]`             | Inclusive port range for automatic assignment                              |
+| `appHost`         | string             | `127.0.0.1`                | Loopback address the app binds to, such as `127.0.0.2` or `::1`            |
 | `portVar`         | string             | `PORT`                     | Environment variable that carries the app port                             |
 | `hostVar`         | string             | `HOST`                     | Environment variable that carries the app host                             |
 | `proxy`           | boolean            | auto-detected              | Whether to route through the proxy (`false` for tasks)                     |
@@ -582,7 +585,7 @@ Optional config file. Portless looks for it in the current directory; `worktree`
 | `worktree`        | object             |                            | Worktree label style and hostname layout                                   |
 | `turbo`           | boolean            | `true`                     | Set `false` to use direct spawning instead of turborepo                    |
 
-Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `portVar`, `hostVar`, `proxy`, `worktree`). When `apps` is present, top-level fields apply only in single-app mode; the top-level `worktree` sets defaults for every app, app entries override it by key, top-level `appPortStrategy` applies to entries that set neither `appPort` nor `appPortStrategy`, and top-level `appPortRange` applies to entries that set no `appPortRange`.
+Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `appHost`, `portVar`, `hostVar`, `proxy`, `worktree`). When `apps` is present, top-level fields apply only in single-app mode; the top-level `worktree` sets defaults for every app, app entries override it by key, top-level `appPortStrategy` applies to entries that set neither `appPort` nor `appPortStrategy`, and top-level `appPortRange` applies to entries that set no `appPortRange`.
 
 ### package.json "portless" key
 
@@ -592,7 +595,7 @@ Instead of a separate `portless.json`, you can add a `"portless"` key to your `p
 { "portless": "myapp" }
 ```
 
-An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `portVar`, `hostVar`, `proxy`, `worktree`):
+An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `appHost`, `portVar`, `hostVar`, `proxy`, `worktree`):
 
 ```json
 { "portless": { "name": "myapp", "script": "dev:app" } }

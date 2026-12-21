@@ -266,7 +266,7 @@ export async function probeAppReadiness(
     ({ ...info, phase, detail, ...extra }) as ReadinessSnapshot;
 
   const validPort = Number.isInteger(route.port) && route.port >= 1 && route.port <= 65535;
-  if (!validPort || !(await isPortListening(route.port))) {
+  if (!validPort || !(await isPortListening(route.port, route.bindHost))) {
     const detail = `Route ${target.hostname} is registered on port ${route.port}, waiting for a listener.`;
     return state("waiting_for_listener", detail);
   }

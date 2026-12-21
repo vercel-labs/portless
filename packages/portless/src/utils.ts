@@ -10,6 +10,20 @@ export function isLoopbackPeer(address: string | undefined): boolean {
   return bare === "::1" || bare.startsWith("127.");
 }
 
+/**
+ * Return `value` as a loopback address portless can bind a backend to, or null.
+ * The whole 127.0.0.0/8 block counts, so a backend can use 127.0.0.2 and stay
+ * off the addresses other services use, plus IPv6 loopback (::1). Anything
+ * else would expose the app on another interface, outside the proxy.
+ */
+export function parseLoopbackAddress(value: string): string | null {
+  const trimmed = value.trim();
+  const bare = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  if (bare === "::1") return bare;
+  if (!net.isIPv4(bare)) return null;
+  return bare.startsWith("127.") ? bare : null;
+}
+
 type UserHomeOptions = {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
@@ -59,11 +73,37 @@ export function resolveUserHome(options: UserHomeOptions = {}): string {
 /**
  * Race both literal loopback addresses and hand off the first connected socket synchronously.
  * Return a cancel function that aborts pending attempts with ABORT_ERR.
+ *
+ * Pass `address` when the backend listens on one known loopback address, such
+ * as 127.0.0.2, so only that address is dialed.
  */
 export function createLoopbackConnection(
   port: number,
-  callback: (error: NodeJS.ErrnoException | null, socket?: net.Socket) => void
+  callback: (error: NodeJS.ErrnoException | null, socket?: net.Socket) => void,
+  address?: string
 ): () => void {
+  // The address reaches this dialer from routes.json, which another process may
+  // have written, so validate it here as well: dial only a loopback address and
+  // never fall back to the default race for one that is malformed.
+  const bindAddress = address === undefined ? undefined : parseLoopbackAddress(address);
+  if (address !== undefined && bindAddress === null) {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      callback(
+        Object.assign(new Error(`Refusing to dial non-loopback address "${address}"`), {
+          code: "EINVAL",
+          address,
+          port,
+          syscall: "connect",
+        })
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }
+
   let settled = false;
   const errors: NodeJS.ErrnoException[] = [];
   const cleanup: ((winner?: net.Socket) => void)[] = [];
@@ -74,22 +114,26 @@ export function createLoopbackConnection(
     callback(error, socket);
   };
 
+  // A non-loopback address returned above, so this one is dialable.
+  const hosts = address === undefined ? ["127.0.0.1", "::1"] : [bindAddress!];
+
   queueMicrotask(() => {
     if (settled) return;
-    for (const [index, host] of ["127.0.0.1", "::1"].entries()) {
+    for (const [index, host] of hosts.entries()) {
       const onError = (error: NodeJS.ErrnoException) => {
         if (settled || errors[index]) return;
         errors[index] = error;
-        if (errors[0] && errors[1]) {
-          finish(
-            Object.assign(new AggregateError(errors, "Both loopback connections failed"), {
-              code: errors[0].code,
-            })
-          );
+        // Sparse entries stay holes, so count the recorded errors instead.
+        if (errors.filter(Boolean).length === hosts.length) {
+          const message =
+            hosts.length === 1
+              ? `Connection to ${hosts[0]} failed`
+              : "Both loopback connections failed";
+          finish(Object.assign(new AggregateError(errors, message), { code: errors[0]!.code }));
         }
       };
       try {
-        const socket = net.connect({ host, port, family: index === 0 ? 4 : 6 });
+        const socket = net.connect({ host, port, family: net.isIPv6(host) ? 6 : 4 });
         const onConnect = () => finish(null, socket);
         const onClose = () => {
           socket.removeListener("connect", onConnect);

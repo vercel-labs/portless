@@ -75,6 +75,7 @@ import {
   isErrnoException,
   isProcessAlive as isPidAlive,
   parseHostnames,
+  parseLoopbackAddress,
   parsePort,
   stripTld,
 } from "./utils.js";
@@ -170,7 +171,9 @@ import {
   killTree,
   listProcessGroupMembers,
   listenOnProxyInterface,
+  checkAppHostBindable,
   prompt,
+  proxySupportsRouteBindHost,
   resolveStateDir,
   spawnChild,
   spawnCommand,
@@ -181,6 +184,7 @@ import {
   type ProxyInspection,
 } from "./cli-utils.js";
 import {
+  DEFAULT_APP_HOST,
   bindHostFor,
   prepareCommandForPort,
   resolveCommandRuntime,
@@ -231,6 +235,7 @@ import {
   loadEffectiveAppConfig,
   resolveAppAllocation,
   resolveAppConfig,
+  resolveAppHost,
   resolveScriptCommand,
   scriptRunCommand,
   packageManagerExec,
@@ -2037,6 +2042,7 @@ async function runApp(
   tlds: string[],
   force: boolean,
   allocation: AppPortAllocation,
+  appHost: string | undefined,
   origin: RouteOrigin,
   lanMode: boolean,
   lanIp: string | null | undefined,
@@ -2105,6 +2111,27 @@ async function runApp(
     console.error(colors.red(`Error: ${err instanceof Error ? err.message : String(err)}`));
     process.exit(1);
   }
+  // Sharing forwards to the app on loopback, and the tunnel binaries dial
+  // 127.0.0.1 themselves, so an app on another loopback address is unreachable
+  // through them. Fail here instead of serving a share that returns 502.
+  if (appHost !== undefined && appHost !== DEFAULT_APP_HOST) {
+    const share =
+      tailscaleRequest !== undefined
+        ? "--tailscale, --funnel, or --tailscale-service"
+        : requestedTunnels.length > 0
+          ? "a tunnel (--ngrok, --cloudflare, --netbird, or --localtunnel)"
+          : undefined;
+    if (share) {
+      console.error(colors.red(`Error: --app-host cannot be combined with ${share}.`));
+      console.error(
+        colors.blue(
+          `Sharing forwards to the app on ${DEFAULT_APP_HOST}; stop the share or bind the app there.`
+        )
+      );
+      process.exit(1);
+    }
+  }
+  if (appHost !== undefined) await requireAppHostAvailable(appHost);
   let tsReady: TailscaleReady | undefined;
   if (tailscaleRequest) {
     try {
@@ -2185,6 +2212,8 @@ async function runApp(
     reporter.status(chalk.gray("  Proxy is running"));
   }
 
+  await requireProxyBindHostSupport(proxyPort, tls, [appHost]);
+
   // Compute hostnames after auto-start so TLDs reflect the running proxy.
   const appTlds = desired.request.tlds ? selectAppTlds(tlds, desired.request.tlds) : tlds;
   const hostnames = buildAppHostnames(nameInputs, appTlds, name.baseNames);
@@ -2226,6 +2255,7 @@ async function runApp(
       strategy: allocation.strategy,
       range: allocation.range,
       force,
+      ...(appHost === undefined ? {} : { bindHost: appHost }),
       ...origin,
     });
     port = registration.port;
@@ -2454,10 +2484,11 @@ async function runApp(
     framework: resolveFrameworkBasename(commandArgs),
     runtime: resolveCommandRuntime(commandArgs),
     lanMode: effectiveLan,
+    appHost,
   });
   const prepared = prepareCommandForPort(commandArgs, {
     port,
-    host: "127.0.0.1",
+    host: hostBind ?? DEFAULT_APP_HOST,
     url: finalUrl,
     lanMode: effectiveLan,
   });
@@ -2532,6 +2563,8 @@ interface ParsedRunArgs {
   force: boolean;
   /** Fixed app port (overrides automatic assignment). */
   appPort?: number;
+  /** Loopback address the app binds to (overrides config and PORTLESS_APP_HOST). */
+  appHost?: string;
   names: string[];
   /** Override the worktree label (from --prefix flag). Empty disables it. */
   prefix?: string;
@@ -2554,6 +2587,19 @@ function parseAppPort(value: string | undefined): number {
     throw new UsageError(`Invalid app port "${value}". Must be 1-65535.`);
   }
   return port;
+}
+
+function parseAppHostFlag(value: string | undefined): string {
+  if (!value || value.startsWith("--")) {
+    throw new UsageError("--app-host requires an address.");
+  }
+  const address = parseLoopbackAddress(value);
+  if (address === null) {
+    throw new UsageError(
+      `Invalid app host "${value}". Use a loopback address, an IPv4 address in 127.0.0.0/8 such as 127.0.0.2, or ::1.`
+    );
+  }
+  return address;
 }
 
 const LAN_FLAG_SPEC = { "--lan": "boolean", "--ip": "value" } as const;
@@ -2609,6 +2655,7 @@ function resolveNamingOrThrow(overrides?: EnvVarOverrides, config?: EnvVarOverri
 const APP_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
   "--force": "boolean",
   "--app-port": "value",
+  "--app-host": "value",
   "--quiet": "boolean",
   "--no-stdin": "boolean",
   ...ENV_VAR_FLAG_SPEC,
@@ -2816,6 +2863,7 @@ ${colors.bold("Options:")}
   --no-worktree          Use the base name without worktree naming; overrides --prefix
   --force                Kill the existing process and take over its route
   --app-port <number>    Use a fixed port for the app (skip auto-assignment)
+  --app-host <address>   Bind the app to a loopback address other than 127.0.0.1
   --quiet                Hide startup status lines (keeps URLs, proxy startup, warnings, and errors; or PORTLESS_QUIET=1)
   --no-stdin             Detach stdin from the child process (useful for interactive runtimes)
   --port-var <name>      Set the app port environment variable name
@@ -2834,6 +2882,14 @@ ${colors.bold("Placeholders:")}
   when they apply.
 
   portless run my-server --port {PORT} --host {HOST}
+
+${colors.bold("App bind address:")}
+  Portless binds the app to 127.0.0.1 by default. --app-host takes a loopback
+  address, an IPv4 address in 127.0.0.0/8 such as 127.0.0.2, or ::1, so each
+  app can hold its own address. HOST and the framework host flag carry that
+  address, and the proxy dials it. Sharing flags (--tailscale, --funnel, and
+  the tunnels) forward to the app on 127.0.0.1 and are refused with it. On
+  macOS, add another address first with: sudo ifconfig lo0 alias 127.0.0.2 up
 
 ${colors.bold("Name inference (in order):")}
   1. Config "name" field (portless.json, .config/portless.json, or package.json portless)
@@ -2871,6 +2927,7 @@ ${colors.bold("Examples:")}
 function parseRunArgs(args: string[]): ParsedRunArgs {
   let force = false;
   let appPort: number | undefined;
+  let appHost: string | undefined;
   const names: string[] = [];
   let prefix: string | undefined;
   let noWorktree = false;
@@ -2886,6 +2943,9 @@ function parseRunArgs(args: string[]): ParsedRunArgs {
         break;
       case "--app-port":
         appPort = parseAppPort(value);
+        break;
+      case "--app-host":
+        appHost = parseAppHostFlag(value);
         break;
       case "--name":
         if (!value || value.startsWith("-")) throw new UsageError("--name requires a name.");
@@ -2905,6 +2965,7 @@ function parseRunArgs(args: string[]): ParsedRunArgs {
   return {
     force,
     appPort,
+    appHost,
     names,
     prefix,
     noWorktree,
@@ -2922,6 +2983,7 @@ function parseRunArgs(args: string[]): ParsedRunArgs {
 function parseAppArgs(args: string[]): ParsedAppArgs {
   let force = false;
   let appPort: number | undefined;
+  let appHost: string | undefined;
 
   const readFlag = (flag: string, value: string | undefined): void => {
     if (flag === "--help" || flag === "-h") {
@@ -2930,6 +2992,7 @@ function parseAppArgs(args: string[]): ParsedAppArgs {
     }
     if (flag === "--force") force = true;
     else if (flag === "--app-port") appPort = parseAppPort(value);
+    else if (flag === "--app-host") appHost = parseAppHostFlag(value);
     else applyGlobalFlag(flag, value);
   };
 
@@ -2945,6 +3008,7 @@ function parseAppArgs(args: string[]): ParsedAppArgs {
   return {
     force,
     appPort,
+    appHost,
     name,
     commandArgs,
   };
@@ -2961,7 +3025,7 @@ function readNamedArgs(args: readonly string[]): { name: string | undefined; has
   const words = flagRegion.filter(
     (arg, i) =>
       !arg.startsWith("-") &&
-      !["--app-port", "--port-var", "--host-var"].includes(flagRegion[i - 1])
+      !["--app-port", "--app-host", "--port-var", "--host-var"].includes(flagRegion[i - 1])
   );
   if (end !== -1) words.push(...args.slice(end + 1));
   return { name: words[0], hasCommand: words.length > 1 };
@@ -3035,6 +3099,7 @@ ${colors.bold("Options for run and <name> <command>:")}
   --name <name>                 Set the app name or bypass command dispatch
   --force                       Kill the existing process and take over its route
   --app-port <number>           Use a fixed port for the app
+  --app-host <address>          Bind the app to a loopback address other than 127.0.0.1
 
 ${colors.bold("Environment variables:")}
   PORTLESS=0                    Run app commands directly without the proxy
@@ -3042,6 +3107,7 @@ ${colors.bold("Environment variables:")}
   PORTLESS_APP_PORT=<number>    Set a fixed port for the app
   PORTLESS_APP_PORT_STRATEGY=<mode>  Pick app port: random, stable, or sequential
   PORTLESS_APP_PORT_RANGE=<min-max>  Port range for app port strategy (default 4000-4999)
+  PORTLESS_APP_HOST=<address>   Bind the app to a loopback address other than 127.0.0.1
   PORTLESS_PORT_VAR=<name>      Set the app port environment variable name
   PORTLESS_HOST_VAR=<name>      Set the app host environment variable name
   PORTLESS_HTTPS=0              Disable HTTPS for the proxy
@@ -3825,7 +3891,7 @@ async function handlePrune(args: string[]): Promise<void> {
       continue;
     }
     const holders = findPidsOnPort(route.port);
-    const held = holders.length > 0 || (await isPortListening(route.port));
+    const held = holders.length > 0 || (await isPortListening(route.port, route.bindHost));
     const tsRecord = tailscaleShareFromRoute(route);
     const removal = store.removeStaleRouteWithShare(route.hostname, route.pid, (rec) =>
       unshare(rec, { ignoreMissing: true })
@@ -4761,7 +4827,7 @@ async function handleDoctor(args: string[]): Promise<void> {
       return {
         route,
         invalidPort: !validPort,
-        listening: validPort ? await isPortListening(route.port) : false,
+        listening: validPort ? await isPortListening(route.port, route.bindHost) : false,
       };
     })
   );
@@ -5671,6 +5737,58 @@ function loadAppConfig(
 }
 
 /**
+ * Resolve the app bind address from config and the environment for modes that
+ * take no --app-host flag, exiting with a clean message on a bad value.
+ */
+function resolveAppHostOrExit(config?: Pick<AppConfig, "appHost"> | null): string | undefined {
+  try {
+    return resolveAppHost(undefined, config);
+  } catch (err) {
+    console.error(colors.red(`Error: ${err instanceof Error ? err.message : String(err)}`));
+    process.exit(1);
+  }
+}
+
+/**
+ * Fail with an actionable message when this machine cannot bind an app bind
+ * address, which on macOS needs an interface alias for anything but 127.0.0.1.
+ */
+async function requireAppHostAvailable(appHost: string): Promise<void> {
+  const problem = await checkAppHostBindable(appHost);
+  if (problem === null) return;
+  console.error(
+    colors.red(
+      `Error: ${appHost} is not available on this machine${problem.code === undefined ? "" : ` (${problem.code})`}.`
+    )
+  );
+  for (const line of problem.lines) console.error(colors.blue(line));
+  process.exit(1);
+}
+
+/**
+ * Fail when the running proxy was started by an older portless: it ignores a
+ * route's bind host, dials 127.0.0.1, and would turn every request into a 502.
+ */
+async function requireProxyBindHostSupport(
+  proxyPort: number,
+  tls: boolean,
+  appHosts: readonly (string | undefined)[]
+): Promise<void> {
+  if (!appHosts.some((host) => host !== undefined && host !== DEFAULT_APP_HOST)) return;
+  if (await proxySupportsRouteBindHost(proxyPort, tls)) return;
+  console.error(
+    colors.red("Error: The running portless proxy predates routes on another loopback address.")
+  );
+  console.error(
+    colors.blue(
+      `It dials ${DEFAULT_APP_HOST} for every route, so requests to this app would return 502. Restart it, then run the command again:`
+    )
+  );
+  console.error(colors.cyan("  portless proxy stop && portless proxy start"));
+  process.exit(1);
+}
+
+/**
  * Zero-arg dispatch: `portless` with no arguments.
  * Returns true if handled, false to fall through to help text.
  *
@@ -5814,6 +5932,7 @@ async function handleDefaultSingle(
   });
   const origin = routeOriginFromIdentity(cwd, identity);
   const allocation = resolveAppAllocation(appConfig, process.env);
+  const appHost = resolveAppHostOrExit(appConfig);
 
   const { dir, port, tls, tlds, lanMode, lanIp } = await discoverState();
   const store = new RouteStore(dir);
@@ -5827,6 +5946,7 @@ async function handleDefaultSingle(
     tlds,
     false,
     allocation,
+    appHost,
     origin,
     lanMode,
     lanIp,
@@ -5846,6 +5966,8 @@ interface MultiAppEntry extends WorktreeHostnameInput {
   label: string;
   commandArgs: string[];
   allocation: AppPortAllocation;
+  /** Loopback address the app binds to, when it is not the default 127.0.0.1. */
+  bindHost?: string;
   origin: RouteOrigin;
   proxied: boolean;
   usesPortless: boolean;
@@ -5940,6 +6062,7 @@ async function spawnProxiedApp(
         port: app.allocation.port,
         strategy: app.allocation.strategy,
         range: app.allocation.range,
+        ...(app.bindHost === undefined ? {} : { bindHost: app.bindHost }),
         ...app.origin,
       })
     ).port;
@@ -5953,10 +6076,11 @@ async function spawnProxiedApp(
       framework: resolveFrameworkBasename(app.commandArgs, app.pkg.dir),
       runtime: resolveCommandRuntime(app.commandArgs, app.pkg.dir),
       lanMode: effectiveLan,
+      appHost: app.bindHost,
     });
     const prepared = prepareCommandForPort(app.commandArgs, {
       port: appPort,
-      host: "127.0.0.1",
+      host: hostBind ?? DEFAULT_APP_HOST,
       url,
       packageDir: app.pkg.dir,
       lanMode: effectiveLan,
@@ -6283,6 +6407,7 @@ async function handleDefaultMulti(
       label,
       commandArgs,
       allocation: resolveAppAllocation(appOverride, process.env),
+      bindHost: resolveAppHostOrExit(appOverride),
       origin,
       proxied,
       usesPortless: scriptUsesPortless(effectiveScript, pkg.dir),
@@ -6343,6 +6468,9 @@ async function handleDefaultMulti(
     };
     const preflightTlds = await resolvePreflightTlds(tlds, multiDesired);
     checkHostnameCollisions(preflightTlds);
+    for (const appHost of new Set(proxiedApps.map((app) => app.bindHost))) {
+      if (appHost !== undefined) await requireAppHostAvailable(appHost);
+    }
 
     const ensureResult = await ensureProxyRunning(multiDesired);
     if (ensureResult.started) {
@@ -6362,6 +6490,12 @@ async function handleDefaultMulti(
     }
 
     await trustProxyCaIfAllowed(dir, tls);
+
+    await requireProxyBindHostSupport(
+      port,
+      tls,
+      proxiedApps.map((app) => app.bindHost)
+    );
   }
 
   const appTlds = selectAppTlds(tlds, requestedTldsFromEnv());
@@ -6497,6 +6631,7 @@ async function runWithTurbo(
           port: app.allocation.port,
           strategy: app.allocation.strategy,
           range: app.allocation.range,
+          ...(app.bindHost === undefined ? {} : { bindHost: app.bindHost }),
           ...app.origin,
         })
       ).port;
@@ -6511,6 +6646,7 @@ async function runWithTurbo(
         framework: resolveFrameworkBasename(app.commandArgs, app.pkg.dir),
         runtime: resolveCommandRuntime(app.commandArgs, app.pkg.dir),
         lanMode: lanMode || isLanEnvEnabled(),
+        appHost: app.bindHost,
       });
       manifest[app.pkg.dir] = childEnv(
         { port: appPort, host: hostBind, url, tlds, lan: lanMode },
@@ -6806,6 +6942,7 @@ async function handleRunMode(
   );
   const allocation: AppPortAllocation =
     parsed.appPort !== undefined ? { ...baseAllocation, port: parsed.appPort } : baseAllocation;
+  const appHost = resolveAppHost(parsed.appHost, appConfig);
 
   const { dir, port, tls, tlds, lanMode, lanIp } = await discoverState();
   const store = new RouteStore(dir);
@@ -6819,6 +6956,7 @@ async function handleRunMode(
     tlds,
     parsed.force,
     allocation,
+    appHost,
     origin,
     lanMode,
     lanIp,
@@ -6872,6 +7010,7 @@ async function handleNamedMode(
   );
   const allocation: AppPortAllocation =
     parsed.appPort !== undefined ? { ...baseAllocation, port: parsed.appPort } : baseAllocation;
+  const appHost = resolveAppHost(parsed.appHost, appConfig);
 
   const { dir, port, tls, tlds, lanMode, lanIp } = await discoverState();
   const store = new RouteStore(dir);
@@ -6885,6 +7024,7 @@ async function handleNamedMode(
     tlds,
     parsed.force,
     allocation,
+    appHost,
     origin,
     lanMode,
     lanIp,

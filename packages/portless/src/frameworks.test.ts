@@ -1867,6 +1867,24 @@ describe("bun runner and command runtime (#64/#238/#588)", () => {
     expect(bindHostFor({ framework: null, runtime: "default", lanMode: true })).toBe("127.0.0.1");
   });
 
+  it("lets an explicit app host replace the default bind address", () => {
+    expect(
+      bindHostFor({ framework: "next", runtime: "default", lanMode: false, appHost: "127.0.0.2" })
+    ).toBe("127.0.0.2");
+    // The address also reaches frameworks whose bind host portless normally leaves alone.
+    expect(
+      bindHostFor({
+        framework: "next",
+        runtime: "bun-native",
+        lanMode: false,
+        appHost: "127.0.0.3",
+      })
+    ).toBe("127.0.0.3");
+    expect(
+      bindHostFor({ framework: "expo", runtime: "default", lanMode: true, appHost: "::1" })
+    ).toBe("::1");
+  });
+
   it.each([["bun"], ["yarn"]])("prefers a local vite script over the %s binary", (runner) => {
     writeScripts({ vite: "node server.cjs" });
     const command = [runner, "vite", "dev"];
@@ -1996,6 +2014,19 @@ describe("scriptUsesPortless (#332)", () => {
       expect(scriptUsesPortless("dev", pkgDir)).toBe(false);
     }
   );
+
+  it.each([["portless run --app-host 127.0.0.2 --help"], ["portless --app-host=127.0.0.2 --help"]])(
+    "ignores help that follows an app host value in %s",
+    (script) => {
+      writeScripts({ dev: script });
+      expect(scriptUsesPortless("dev", pkgDir)).toBe(false);
+    }
+  );
+
+  it("still sees a launch after an app host value", () => {
+    writeScripts({ dev: "portless run --app-host 127.0.0.2 vite dev" });
+    expect(scriptUsesPortless("dev", pkgDir)).toBe(true);
+  });
 
   it("treats help after run as belonging to the child command", () => {
     writeScripts({ dev: "portless run next --help" });

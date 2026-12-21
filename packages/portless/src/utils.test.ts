@@ -12,6 +12,7 @@ import {
   isErrnoException,
   isProcessAlive,
   parseHostname,
+  parseLoopbackAddress,
   parseHostnames,
   parsePort,
   resolveUserHome,
@@ -442,6 +443,37 @@ describe("parsePort", () => {
   });
 });
 
+describe("parseLoopbackAddress", () => {
+  it.each(["127.0.0.1", "127.0.0.2", "127.1.2.3", "127.255.255.254", "::1"])(
+    "accepts the loopback address %s",
+    (address) => {
+      expect(parseLoopbackAddress(address)).toBe(address);
+    }
+  );
+
+  it.each([
+    "",
+    "localhost",
+    "0.0.0.0",
+    "128.0.0.1",
+    "10.0.0.2",
+    "192.168.1.5",
+    "::",
+    "fe80::1",
+    "::ffff:127.0.0.1",
+    "127.0.0",
+    "127.0.0.2/8",
+    "127.0.0.2:3000",
+  ])("rejects %s", (value) => {
+    expect(parseLoopbackAddress(value)).toBeNull();
+  });
+
+  it("trims surrounding whitespace and IPv6 brackets", () => {
+    expect(parseLoopbackAddress(" 127.0.0.2 ")).toBe("127.0.0.2");
+    expect(parseLoopbackAddress("[::1]")).toBe("::1");
+  });
+});
+
 describe("createLoopbackConnection", () => {
   afterEach(() => vi.useRealTimers());
 
@@ -475,6 +507,60 @@ describe("createLoopbackConnection", () => {
     cancel();
     expect(sockets[0].destroyed).toBe(false);
     sockets[0].destroy();
+  });
+
+  it("dials only the given loopback address and reports its failure alone", async () => {
+    const socket = new net.Socket();
+    const connect = vi.spyOn(net, "connect").mockReturnValue(socket);
+    const callback = vi.fn();
+    createLoopbackConnection(1234, callback, "127.0.0.2");
+    await Promise.resolve();
+    expect(connect.mock.calls).toEqual([[{ host: "127.0.0.2", port: 1234, family: 4 }]]);
+    const refused = Object.assign(new Error("refused"), {
+      code: "ECONNREFUSED",
+      address: "127.0.0.2",
+      port: 1234,
+      syscall: "connect",
+    });
+    socket.emit("error", refused);
+    expect(callback).toHaveBeenCalledTimes(1);
+    const error = callback.mock.calls[0][0];
+    expect(error.code).toBe("ECONNREFUSED");
+    expect(error.message).toBe("Connection to 127.0.0.2 failed");
+    expect(error.errors).toEqual([refused]);
+  });
+
+  it("refuses a non-loopback address instead of dialing it", async () => {
+    const connect = vi.spyOn(net, "connect");
+    const callback = vi.fn();
+    createLoopbackConnection(1234, callback, "10.0.0.2");
+    expect(connect).not.toHaveBeenCalled();
+    expect(callback).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(connect).not.toHaveBeenCalled();
+    expect(callback).toHaveBeenCalledTimes(1);
+    const error = callback.mock.calls[0][0];
+    expect(error.code).toBe("EINVAL");
+    expect(error.address).toBe("10.0.0.2");
+    expect(error.port).toBe(1234);
+    expect(error.message).toContain("non-loopback");
+  });
+
+  it("normalizes a bracketed loopback address before dialing", async () => {
+    const socket = new net.Socket();
+    const connect = vi.spyOn(net, "connect").mockReturnValue(socket);
+    createLoopbackConnection(1234, vi.fn(), "[::1]");
+    await Promise.resolve();
+    expect(connect.mock.calls).toEqual([[{ host: "::1", port: 1234, family: 6 }]]);
+    socket.destroy();
+  });
+
+  it("stays silent when a malformed address is cancelled first", async () => {
+    const callback = vi.fn();
+    const cancel = createLoopbackConnection(1234, callback, "localhost");
+    cancel();
+    await Promise.resolve();
+    expect(callback).not.toHaveBeenCalled();
   });
 
   it("preserves both family failures in an AggregateError", async () => {

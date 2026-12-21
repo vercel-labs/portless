@@ -19,6 +19,21 @@ import {
 export const PORTLESS_HEADER = "X-Portless";
 
 /**
+ * Response header naming what a running proxy understands, so the CLI can spot
+ * a proxy started by an older portless instead of serving 502s. A proxy from
+ * before this header sends no value, which means no capabilities.
+ */
+export const PORTLESS_CAPABILITIES_HEADER = "X-Portless-Capabilities";
+
+/** Route field this version dials instead of racing both loopback families. */
+export const ROUTE_BIND_HOST_CAPABILITY = "route-bind-host";
+
+const PORTLESS_RESPONSE_HEADERS: Readonly<Record<string, string>> = {
+  [PORTLESS_HEADER]: "1",
+  [PORTLESS_CAPABILITIES_HEADER]: ROUTE_BIND_HOST_CAPABILITY,
+};
+
+/**
  * RFC 6455 magic GUID: a compliant WebSocket backend answers an upgrade with
  * Sec-WebSocket-Accept = base64(sha1(Sec-WebSocket-Key + WS_GUID)).
  */
@@ -487,12 +502,14 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
 
   const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse, isReplay = false) => {
     if (refusesPeer(req.socket.remoteAddress)) {
-      res.writeHead(403, { "Content-Type": "text/plain", [PORTLESS_HEADER]: "1" });
+      res.writeHead(403, { "Content-Type": "text/plain", ...PORTLESS_RESPONSE_HEADERS });
       res.end("Forbidden");
       return;
     }
     const reqTls = isEncrypted(req);
-    res.setHeader(PORTLESS_HEADER, "1");
+    for (const [name, value] of Object.entries(PORTLESS_RESPONSE_HEADERS)) {
+      res.setHeader(name, value);
+    }
     const rawHost = getRequestHost(req);
     if (hostsSyncToken && isValidHostsSyncToken(hostsSyncToken)) {
       const challenge = getSingleRawHeader(req, HOSTS_SYNC_AUTH_CHALLENGE_HEADER);
@@ -909,7 +926,9 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
   const handleExtendedConnect = (req: http2.Http2ServerRequest, res: http2.Http2ServerResponse) => {
     const compatReq = req as unknown as http.IncomingMessage;
     req.stream.on("error", () => {});
-    res.setHeader(PORTLESS_HEADER, "1");
+    for (const [name, value] of Object.entries(PORTLESS_RESPONSE_HEADERS)) {
+      res.setHeader(name, value);
+    }
     if (refusesPeer(compatReq.socket?.remoteAddress)) {
       res.writeHead(403);
       res.end();
@@ -1116,7 +1135,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     const plainServer = http.createServer((req, res) => {
       const host = getRequestHost(req).split(":")[0] || "localhost";
       const location = `https://${host}${proxyPort === 443 ? "" : `:${proxyPort}`}${req.url || "/"}`;
-      res.writeHead(302, { Location: location, [PORTLESS_HEADER]: "1" });
+      res.writeHead(302, { Location: location, ...PORTLESS_RESPONSE_HEADERS });
       res.end();
     });
     // WebSocket clients cannot follow the 302 redirect a normal request
@@ -1225,7 +1244,7 @@ export function createHttpRedirectServer(httpsPort: number, loopbackOnly = false
     const host = (req.headers.host || "localhost").split(":")[0];
     const portSuffix = httpsPort === 443 ? "" : `:${httpsPort}`;
     const location = `https://${host}${portSuffix}${req.url || "/"}`;
-    res.writeHead(302, { Location: location, [PORTLESS_HEADER]: "1" });
+    res.writeHead(302, { Location: location, ...PORTLESS_RESPONSE_HEADERS });
     res.end();
   });
   return loopbackOnly ? guardLoopbackOnly(server) : server;
