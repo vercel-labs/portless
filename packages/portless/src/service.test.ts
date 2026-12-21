@@ -91,6 +91,16 @@ function setExecPath(value: string): () => void {
   return () => Object.defineProperty(process, "execPath", original);
 }
 
+function setBunVersion(version: string): () => void {
+  const versions = process.versions as Record<string, string | undefined>;
+  const original = Object.getOwnPropertyDescriptor(versions, "bun");
+  versions.bun = version;
+  return () => {
+    if (original) Object.defineProperty(versions, "bun", original);
+    else delete versions.bun;
+  };
+}
+
 function setLinuxUser(): string {
   setPlatform("linux");
   setGetuid(1000);
@@ -342,7 +352,12 @@ describe("buildServiceSpec", () => {
 
     if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
     expect(spec.scope).toBe("user");
-    expect(spec.execStart.slice(0, 2)).toEqual(["/usr/bin/env", "node"]);
+    expect(spec.execStart.slice(0, 3)).toEqual([
+      "/usr/bin/env",
+      "node",
+      "/home/alice/portless/cli.js",
+    ]);
+    expect(spec.unit).toContain('ExecStart="/usr/bin/env" "node"');
     expect(spec.unitPath).toBe("/home/alice/.config/systemd/user/portless.service");
     expect(spec.unit).toContain("WantedBy=default.target");
     expect(spec.unit).not.toContain("network-online.target");
@@ -384,6 +399,132 @@ describe("buildServiceSpec", () => {
     expect(shadowed.unit).toContain(
       'Environment=PATH="/home/alice/.nvm/versions/node/v22/bin:/usr/local/bin:/usr/bin"'
     );
+  });
+
+  it("runs a Linux user unit with the Bun runtime when portless runs on Bun", () => {
+    vi.mocked(existsSync).mockReturnValue(false);
+    const bunPath = "/home/alice/.bun/bin/bun";
+    const entryScript = "/home/alice/.bun/install/global/node_modules/portless/dist/cli.js";
+    const spec = buildServiceSpec({
+      platform: "linux",
+      nodePath: bunPath,
+      entryScript,
+      runtimeName: "bun",
+      userHome: "/home/alice",
+      uid: "1000",
+      gid: "1000",
+      pathEnv: "/usr/local/bin:/usr/bin:/bin",
+    });
+
+    if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
+    expect(spec.scope).toBe("user");
+    expect(spec.execStart).toEqual([
+      "/usr/bin/env",
+      "bun",
+      entryScript,
+      "proxy",
+      "start",
+      "--foreground",
+      "--port",
+      "443",
+      "--https",
+      "--skip-trust",
+    ]);
+    expect(spec.unit).toContain(`ExecStart="/usr/bin/env" "bun" "${entryScript}"`);
+    expect(spec.unit).not.toContain(`"${bunPath}"`);
+    expect(spec.unit).toContain(
+      'Environment=PATH="/usr/local/bin:/usr/bin:/bin:/home/alice/.bun/bin"'
+    );
+  });
+
+  it("uses the runtime name it was given even when the executable is named node", () => {
+    vi.mocked(existsSync).mockImplementation((file) => file === "/usr/local/bin/bun");
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === "/usr/local/bin/bun" || value === "/home/alice/.bun/bin/node") {
+        return String(value);
+      }
+      throw new Error("missing path");
+    });
+    const spec = buildServiceSpec({
+      platform: "linux",
+      nodePath: "/home/alice/.bun/bin/node",
+      entryScript: "/fake/cli.js",
+      runtimeName: "bun",
+      userHome: "/home/alice",
+      uid: "1000",
+      pathEnv: "/usr/local/bin:/usr/bin",
+    });
+
+    if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
+    expect(spec.scope).toBe("user");
+    expect(spec.execStart.slice(0, 3)).toEqual(["/usr/bin/env", "bun", "/fake/cli.js"]);
+    expect(spec.unit).toContain('ExecStart="/usr/bin/env" "bun" "/fake/cli.js"');
+    expect(spec.unit).toContain('Environment=PATH="/home/alice/.bun/bin:/usr/local/bin:/usr/bin"');
+  });
+
+  it("keeps a Linux user unit starting after the install runtime is removed", () => {
+    const nodePath = "/home/alice/.nvm/versions/node/v22/bin/node";
+    vi.mocked(existsSync).mockImplementation((file) => file === "/usr/local/bin/node");
+    vi.mocked(realpathSync).mockImplementation(() => {
+      throw new Error("missing path");
+    });
+    const spec = buildServiceSpec({
+      platform: "linux",
+      nodePath,
+      entryScript: "/fake/cli.js",
+      userHome: "/home/alice",
+      uid: "1000",
+      pathEnv: "/usr/local/bin:/usr/bin",
+    });
+
+    if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
+    expect(spec.scope).toBe("user");
+    expect(spec.execStart.slice(0, 3)).toEqual(["/usr/bin/env", "node", "/fake/cli.js"]);
+    expect(spec.unit).toContain('ExecStart="/usr/bin/env" "node" "/fake/cli.js"');
+    expect(spec.unit).not.toContain(`ExecStart="${nodePath}"`);
+    expect(spec.unit).toContain(
+      'Environment=PATH="/home/alice/.nvm/versions/node/v22/bin:/usr/local/bin:/usr/bin"'
+    );
+  });
+
+  it("keeps the Bun install directory ahead of a bun that shadows it on PATH", () => {
+    vi.mocked(existsSync).mockImplementation((file) => file === "/usr/local/bin/bun");
+    vi.mocked(realpathSync).mockImplementation((value) => {
+      if (value === "/usr/local/bin/bun" || value === "/home/alice/.bun/bin/bun") {
+        return String(value);
+      }
+      throw new Error("missing path");
+    });
+    const spec = buildServiceSpec({
+      platform: "linux",
+      nodePath: "/home/alice/.bun/bin/bun",
+      entryScript: "/fake/cli.js",
+      runtimeName: "bun",
+      userHome: "/home/alice",
+      uid: "1000",
+      pathEnv: "/usr/local/bin:/usr/bin",
+    });
+
+    if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
+    expect(spec.scope).toBe("user");
+    expect(spec.unit).toContain('Environment=PATH="/home/alice/.bun/bin:/usr/local/bin:/usr/bin"');
+  });
+
+  it("does not mistake a node binary on PATH for the active Bun runtime", () => {
+    vi.mocked(existsSync).mockImplementation((file) => file === "/usr/bin/node");
+    const spec = buildServiceSpec({
+      platform: "linux",
+      nodePath: "/home/alice/.bun/bin/bun",
+      entryScript: "/fake/cli.js",
+      runtimeName: "bun",
+      userHome: "/home/alice",
+      uid: "1000",
+      pathEnv: "/usr/bin:/usr/local/bin",
+    });
+
+    if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
+    expect(spec.scope).toBe("user");
+    expect(spec.unit).toContain('Environment=PATH="/usr/bin:/usr/local/bin:/home/alice/.bun/bin"');
   });
 
   it("recognizes Node under a symlinked home directory", () => {
@@ -1821,6 +1962,36 @@ describe("handleService", () => {
       expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("loginctl enable-linger alice"));
     } finally {
       warnSpy.mockRestore();
+      restoreExecPath();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("derives bun from the running runtime when Bun ships a hardlink named node", async () => {
+    const home = setLinuxUser();
+    const hardlinkPath = path.posix.join(home, ".bun/bin/node");
+    const restoreExecPath = setExecPath(hardlinkPath);
+    const restoreBun = setBunVersion("1.2.3");
+    const unitPath = path.posix.join(home, ".config/systemd/user/portless.service");
+    vi.mocked(existsSync).mockReturnValue(false);
+    const runner = vi.fn((_: string, _args: string[]) => ({ status: 0, stdout: "", stderr: "" }));
+
+    try {
+      await handleService(["service", "install", "--port", "8443"], {
+        entryScript: "/fake/cli.js",
+        runner,
+      });
+
+      expect(runner.mock.calls.some(([command]) => command === "sudo")).toBe(false);
+      const write = vi.mocked(writeFileSync).mock.calls.find(([file]) => file === unitPath);
+      expect(write).toBeDefined();
+      const unit = String(write?.[1]);
+      expect(unit).toContain('ExecStart="/usr/bin/env" "bun" "/fake/cli.js" "proxy" "start"');
+      expect(unit).not.toContain('ExecStart="/usr/bin/env" "node"');
+      expect(unit).not.toContain(`ExecStart="${hardlinkPath}"`);
+      expect(unit).toMatch(/Environment=PATH="[^"]*\/home\/alice\/\.bun\/bin"/);
+    } finally {
+      restoreBun();
       restoreExecPath();
       vi.unstubAllEnvs();
     }

@@ -64,6 +64,7 @@ type ServiceNodeContext = {
   platform: SupportedPlatform;
   nodePath: string;
   entryScript: string;
+  runtimeName: string;
   user: Pick<UserContext, "home" | "uid" | "username">;
   pathEnv: string;
 };
@@ -78,6 +79,7 @@ type ServiceContext = {
   platform: SupportedPlatform;
   nodePath: string;
   entryScript: string;
+  runtimeName: string;
   stateDir: string;
   user: UserContext;
   pathEnv: string;
@@ -602,7 +604,15 @@ function warnAboutLinuxUnit(scope: LinuxServiceScope, unitPath: string): void {
   console.warn(colors.yellow(message));
 }
 
-function userServicePathEnv(ctx: Pick<ServiceNodeContext, "nodePath" | "pathEnv">): string {
+/** Names the running runtime for service installs: bun when started by Bun, else node. */
+function runningRuntimeName(): string {
+  return process.versions.bun ? "bun" : "node";
+}
+
+function userServicePathEnv(
+  ctx: Pick<ServiceNodeContext, "nodePath" | "pathEnv">,
+  runtimeName: string
+): string {
   const normalize = (entry: string): string =>
     entry.replace(/\/+$/, "") || path.posix.parse(entry).root;
   const entries: string[] = [];
@@ -616,11 +626,11 @@ function userServicePathEnv(ctx: Pick<ServiceNodeContext, "nodePath" | "pathEnv"
   }
   const nodeDir = path.posix.isAbsolute(ctx.nodePath) ? path.posix.dirname(ctx.nodePath) : "";
   if (nodeDir && !seen.has(normalize(nodeDir))) {
-    const firstNode = entries
-      .map((dir) => path.posix.join(dir, "node"))
+    const firstRuntime = entries
+      .map((dir) => path.posix.join(dir, runtimeName))
       .find((candidate) => fs.existsSync(candidate));
     const canonical = (value: string): string => realPathOrNull(value) ?? path.posix.resolve(value);
-    if (firstNode && canonical(firstNode) !== canonical(ctx.nodePath)) {
+    if (firstRuntime && canonical(firstRuntime) !== canonical(ctx.nodePath)) {
       entries.unshift(nodeDir);
     } else {
       entries.push(nodeDir);
@@ -690,8 +700,8 @@ function resolveServiceNodePath(ctx: ServiceNodeContext): ResolvedServiceNode {
     });
     if (scope === "user") {
       return {
-        argv: ["/usr/bin/env", "node", ctx.entryScript],
-        env: { PATH: userServicePathEnv(ctx) },
+        argv: ["/usr/bin/env", ctx.runtimeName, ctx.entryScript],
+        env: { PATH: userServicePathEnv(ctx, ctx.runtimeName) },
         linuxScope: scope,
       };
     }
@@ -906,6 +916,7 @@ export function buildServiceSpec(options: {
   platform: SupportedPlatform;
   nodePath: string;
   entryScript: string;
+  runtimeName?: string;
   userHome: string;
   uid?: string;
   gid?: string;
@@ -948,6 +959,7 @@ export function buildServiceSpec(options: {
     platform: options.platform,
     nodePath: options.nodePath,
     entryScript: options.entryScript,
+    runtimeName: options.runtimeName ?? runningRuntimeName(),
     stateDir,
     user: {
       home: options.userHome,
@@ -1048,10 +1060,12 @@ function currentServiceSpec(
     stateDir,
     extraEnv: collectServiceExtraEnv(process.env),
   };
+  const runtimeName = runningRuntimeName();
   return buildServiceSpec({
     platform: process.platform,
     nodePath: process.execPath,
     entryScript,
+    runtimeName,
     userHome: user.home,
     uid: user.uid,
     gid: user.gid,
@@ -1230,6 +1244,7 @@ function buildElevatedServiceArgs(options: {
           platform,
           nodePath,
           entryScript,
+          runtimeName: runningRuntimeName(),
           user: { home, uid: "0", username: "root" },
           pathEnv: env.PATH ?? "",
         }).argv
@@ -1711,11 +1726,12 @@ ${colors.bold("Notes:")}
   Idle exit (--idle-exit, --idle-exit-after, PORTLESS_IDLE_EXIT=1, or
   PORTLESS_IDLE_EXIT_AFTER unless PORTLESS_IDLE_EXIT=0) is not supported with
   service install because the service manager restarts the proxy whenever it exits.
-  On Linux, Node under a non-root user's home directory (such as nvm, fnm,
-  volta, or mise) uses a systemd user service (systemctl --user) that resolves
-  node from PATH at startup, avoiding SELinux enforcing denials. User services
-  start at login (run loginctl enable-linger <username> to start at boot) and
-  require unprivileged port access or --port 1024 or higher.
+  On Linux, Node or Bun under a non-root user's home directory (such as nvm,
+  fnm, volta, or mise) uses a systemd user service (systemctl --user) that
+  resolves node or bun from PATH at startup, avoiding SELinux enforcing
+  denials. User services start at login (run loginctl enable-linger
+  <username> to start at boot) and require unprivileged port access or
+  --port 1024 or higher.
   Linux systemd units allow 5 starts per 60 seconds
   (StartLimitIntervalSec=60, StartLimitBurst=5).
   macOS, Windows, and Linux system services run as root or SYSTEM so port 443
