@@ -1,6 +1,6 @@
 import * as http from "node:http";
 import * as https from "node:https";
-import { HOSTS_SYNC_AUTH_HEADER } from "./hosts-sync-auth.js";
+import { HOSTS_SYNC_AUTH_HEADER, readHostsSyncToken } from "./hosts-sync-auth.js";
 
 /** How long an idle exit proxy keeps running after boot before any app has leased it. */
 export const IDLE_EXIT_BOOT_GRACE_MS = 30_000;
@@ -18,6 +18,12 @@ export const LEASE_HEADER = "x-portless-lease";
 export const LEASE_ACK = "leased\n";
 
 const LEASE_TIMEOUT_MS = 2000;
+
+/** Lease requests made while a proxy answers that it is shutting down. */
+export const LEASE_ACQUIRE_ATTEMPTS = 60;
+
+/** Pause between lease requests to a shutting down proxy. */
+export const LEASE_RETRY_INTERVAL_MS = 50;
 
 /** A held response a client keeps open, closing it to release the lease. */
 export interface LeaseConnection {
@@ -278,4 +284,74 @@ export async function holdProxyLease(
   token?: string | null
 ): Promise<ProxyLease> {
   return (await openProxyLease(port, tls, token)).result;
+}
+
+/** The proxy a lease is requested from. */
+export interface ProxyLeaseTarget {
+  port: number;
+  tls: boolean;
+  /** Idle exit seconds the proxy runs with; zero means it never idle exits. */
+  idleExit: number;
+  /** State directory holding the proxy's hosts-sync token, or null when unknown. */
+  stateDir: string | null;
+}
+
+/** The lease target of an inspected proxy. */
+export function leaseTargetOf(inspection: {
+  port: number;
+  settings: { tls: boolean; idleExit: number };
+  stateDir: string | null;
+}): ProxyLeaseTarget {
+  return {
+    port: inspection.port,
+    tls: inspection.settings.tls,
+    idleExit: inspection.settings.idleExit,
+    stateDir: inspection.stateDir,
+  };
+}
+
+/**
+ * Outcome of {@link acquireProxyLease}: no lease is needed, a lease is held,
+ * the proxy refused another holder, or the proxy is going away and the caller
+ * should start a fresh one.
+ */
+export type ProxyLeaseOutcome =
+  | { kind: "none" }
+  | { kind: "held"; release: () => void }
+  | { kind: "full" }
+  | { kind: "restart" };
+
+/**
+ * Lease policy shared by the CLI and the SDK. A proxy without idle exit, with
+ * an unknown state directory, or without a hosts-sync token needs no lease.
+ * While the proxy answers that it is shutting down, the request is repeated
+ * until it accepts, stops running, or the attempts run out.
+ */
+export async function acquireProxyLease(
+  target: ProxyLeaseTarget,
+  isRunning: (port: number) => Promise<boolean>
+): Promise<ProxyLeaseOutcome> {
+  if (target.stateDir === null || target.idleExit <= 0) return { kind: "none" };
+  for (let attempt = 0; attempt < LEASE_ACQUIRE_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, LEASE_RETRY_INTERVAL_MS));
+      if (!(await isRunning(target.port))) return { kind: "restart" };
+    }
+    const token = readHostsSyncToken(target.stateDir);
+    if (!token) return { kind: "none" };
+    const lease = await openProxyLease(target.port, target.tls, token);
+    switch (lease.result) {
+      case "held":
+        return { kind: "held", release: lease.release };
+      case "full":
+        return { kind: "full" };
+      case "unreachable":
+        return { kind: "restart" };
+      case "unsupported":
+        return { kind: "none" };
+      case "closing":
+        break;
+    }
+  }
+  return { kind: "restart" };
 }

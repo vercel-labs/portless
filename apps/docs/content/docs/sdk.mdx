@@ -39,7 +39,7 @@ Without `name`, the SDK resolves the project name the same way the CLI does:
 3. The git repository directory name
 4. The directory name
 
-A linked Git worktree on a branch adds that branch as a prefix, following the `worktree` config, unless `PORTLESS_PREFIX` sets it. The hostname is expanded for every TLD the proxy serves, such as `myapp.localhost` and `myapp.local` in LAN mode.
+A linked Git worktree on a branch adds that branch as a prefix, following the `worktree` config, unless `PORTLESS_PREFIX` sets it. In a workspace package, `worktree` settings from the workspace root config apply too, so the SDK and `portless get` produce the same hostname. The hostname is expanded for every TLD the proxy serves, such as `myapp.localhost` and `myapp.local` in LAN mode. When `PORTLESS_TLD` names TLDs the proxy serves, those lead, so `url` uses the first of them.
 
 ## Options
 
@@ -87,7 +87,10 @@ A linked Git worktree on a branch adds that branch as a prefix, following the `w
       <td>`force`</td>
       <td>`boolean`</td>
       <td>`false`</td>
-      <td>Replace a route that another live process holds. Without it, a conflict throws `RouteConflictError`.</td>
+      <td>
+        Replace a route that another live process holds. Without it, a conflict throws
+        `RouteConflictError`, which `portless/sdk` exports.
+      </td>
     </tr>
     <tr>
       <td>`startProxy`</td>
@@ -153,6 +156,20 @@ Call `close()` from the dev server's shutdown hook. A rejected `close()` leaves 
 import { defineConfig } from "vite";
 import { registerRoute, type PortlessRoute } from "portless/sdk";
 
+const CLOSE_ATTEMPTS = 3;
+
+/** Close the route, calling close() again after a rejection. */
+async function closeRoute(handle: PortlessRoute, log: (message: string) => void) {
+  for (let attempt = 1; attempt <= CLOSE_ATTEMPTS; attempt++) {
+    try {
+      await handle.close();
+      return;
+    } catch (error) {
+      log(`portless: ${String(error)}`);
+    }
+  }
+}
+
 export default defineConfig({
   plugins: [
     {
@@ -161,18 +178,14 @@ export default defineConfig({
       configureServer(server) {
         let route: PortlessRoute | null = null;
         let closing = false;
-        const closeRoute = (handle: PortlessRoute) => {
-          handle.close().catch((error: unknown) => {
-            server.config.logger.error(`portless: ${String(error)}`);
-          });
-        };
+        const logError = (message: string) => server.config.logger.error(message);
         server.httpServer?.once("listening", () => {
           const address = server.httpServer?.address();
           if (!address || typeof address === "string") return;
           registerRoute({ port: address.port }).then(
             (registered) => {
               if (closing) {
-                closeRoute(registered);
+                void closeRoute(registered, logError);
                 return;
               }
               route = registered;
@@ -183,7 +196,7 @@ export default defineConfig({
         });
         server.httpServer?.once("close", () => {
           closing = true;
-          if (route) closeRoute(route);
+          if (route) void closeRoute(route, logError);
         });
       },
     },
@@ -193,6 +206,6 @@ export default defineConfig({
 
 ## Nested runs and idle exit
 
-`registerRoute` throws when the app already runs under `portless run`, because that wrapper owns the route. Remove the wrapper from the dev script, or set `PORTLESS=skip` for it.
+`registerRoute` throws when the app already runs under `portless run`, because that wrapper owns the route. Remove the wrapper from the dev script, or set `PORTLESS=0` for it.
 
-When the proxy runs with idle exit, the SDK holds a lease while the route is open, so the proxy stays up for the dev server. If the proxy has reached its lease limit, registration throws `PortlessProxyError` and the route is not kept. If the proxy is shutting down as the route registers, the SDK waits for it to stop, starts a fresh proxy, and registers again. With `startProxy: false`, registration rejects instead and the route is not kept.
+When the proxy runs with idle exit, the SDK holds a lease while the route is open, so the proxy stays up for the dev server. If the proxy has reached its lease limit, registration throws `PortlessProxyError` and the route is not kept. The SDK follows the same lease rules as the CLI: it asks for a lease only when the proxy's state directory has a hosts-sync token, and while a running proxy answers that it is shutting down, it asks again for up to 3 seconds. If the proxy stops, the SDK starts a fresh proxy and registers again, with hostnames resolved for the TLDs the fresh proxy serves. With `startProxy: false`, registration rejects instead and the route is not kept.

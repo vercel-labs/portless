@@ -4,11 +4,40 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AddressInfo } from "node:net";
+import { fileURLToPath } from "node:url";
 import { defaultProxySettings } from "./proxy-state.js";
 import { LEASE_ACK, LEASE_HEADER, LEASE_PATH } from "./idle-exit.js";
 import { RouteStore, type RouteMapping } from "./routes.js";
-import { registerRoute, PortlessProxyError, type PortlessSdkHooks } from "./sdk.js";
+import { generateHostsSyncToken, writeHostsSyncToken } from "./hosts-sync-auth.js";
+import {
+  registerRoute,
+  PortlessProxyError,
+  RouteConflictError,
+  type PortlessRouteOptions,
+} from "./sdk.js";
+import { defaultCliPath, sdkProxyControl } from "./sdk-proxy.js";
 import type { ProxyInspection } from "./cli-utils.js";
+
+/** Test seams for proxy discovery and startup. */
+interface PortlessSdkHooks {
+  inspect?: () => Promise<ProxyInspection>;
+  startProxy?: () => Promise<void>;
+  cliPath?: string;
+}
+
+const defaultControl = { ...sdkProxyControl };
+
+/** Register through the internal proxy seams, which the public signature does not take. */
+function register(options: PortlessRouteOptions, hooks: PortlessSdkHooks = {}) {
+  if (hooks.inspect) sdkProxyControl.inspect = hooks.inspect;
+  if (hooks.startProxy) sdkProxyControl.startProxy = hooks.startProxy;
+  if (hooks.cliPath) sdkProxyControl.cliPath = hooks.cliPath;
+  return registerRoute(options);
+}
+
+afterEach(() => {
+  Object.assign(sdkProxyControl, defaultControl);
+});
 
 function runningProxy(
   stateDir: string,
@@ -94,7 +123,7 @@ describe("registerRoute", () => {
   });
 
   it("registers the port under the project name and returns its URL", async () => {
-    const route = await registerRoute(
+    const route = await register(
       { port: 3000, cwd: projectDir },
       { inspect: async () => runningProxy(stateDir) }
     );
@@ -117,7 +146,7 @@ describe("registerRoute", () => {
   });
 
   it("uses an explicit name instead of the inferred one", async () => {
-    const route = await registerRoute(
+    const route = await register(
       { port: 5173, name: "shop", cwd: projectDir },
       { inspect: async () => runningProxy(stateDir) }
     );
@@ -129,7 +158,7 @@ describe("registerRoute", () => {
   });
 
   it("keeps the proxy port in the URL when it is not a protocol default", async () => {
-    const route = await registerRoute(
+    const route = await register(
       { port: 3000, name: "myapp", cwd: projectDir },
       { inspect: async () => runningProxy(stateDir, { port: 1355, tls: false }) }
     );
@@ -142,7 +171,7 @@ describe("registerRoute", () => {
   });
 
   it("registers every TLD the proxy serves, plus aliases", async () => {
-    const route = await registerRoute(
+    const route = await register(
       { port: 3000, name: "myapp", aliases: ["api"], cwd: projectDir },
       { inspect: async () => runningProxy(stateDir, { tlds: ["localhost", "local"] }) }
     );
@@ -172,7 +201,7 @@ describe("registerRoute", () => {
   it("starts the proxy when none is running", async () => {
     const { hooks, counts } = sequenceOf([stoppedProxy(stateDir), runningProxy(stateDir)]);
 
-    const route = await registerRoute({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
+    const route = await register({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
 
     expect(counts.start).toBe(1);
     expect(route.url).toBe("https://myapp.localhost");
@@ -194,8 +223,8 @@ describe("registerRoute", () => {
     };
 
     const [first, second] = await Promise.all([
-      registerRoute({ port: 3000, name: "first", cwd: projectDir }, hooks),
-      registerRoute({ port: 3001, name: "second", cwd: projectDir }, hooks),
+      register({ port: 3000, name: "first", cwd: projectDir }, hooks),
+      register({ port: 3001, name: "second", cwd: projectDir }, hooks),
     ]);
 
     expect(starts).toBe(1);
@@ -219,7 +248,7 @@ describe("registerRoute", () => {
       },
     };
 
-    const route = await registerRoute({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
+    const route = await register({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
 
     expect(route.url).toBe("https://myapp.localhost");
     await route.close();
@@ -227,7 +256,7 @@ describe("registerRoute", () => {
 
   it("refuses to register without a running proxy when startProxy is false", async () => {
     await expect(
-      registerRoute(
+      register(
         { port: 3000, name: "myapp", startProxy: false, cwd: projectDir },
         { inspect: async () => stoppedProxy(stateDir) }
       )
@@ -239,7 +268,7 @@ describe("registerRoute", () => {
     vi.useFakeTimers();
     try {
       const { hooks } = sequenceOf([stoppedProxy(stateDir)]);
-      const pending = registerRoute({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
+      const pending = register({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
       const failure = expect(pending).rejects.toBeInstanceOf(PortlessProxyError);
       await vi.advanceTimersByTimeAsync(61_000);
       await failure;
@@ -258,7 +287,7 @@ describe("registerRoute", () => {
           throw new Error("start command failed");
         },
       };
-      const pending = registerRoute({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
+      const pending = register({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
       const failure = expect(pending).rejects.toThrow("start command failed");
       await vi.advanceTimersByTimeAsync(2_000);
       await failure;
@@ -271,21 +300,21 @@ describe("registerRoute", () => {
     process.env.PORTLESS_URL = "https://demo-app.localhost";
 
     await expect(
-      registerRoute(
-        { port: 3000, cwd: projectDir },
-        { inspect: async () => runningProxy(stateDir) }
-      )
+      register({ port: 3000, cwd: projectDir }, { inspect: async () => runningProxy(stateDir) })
     ).rejects.toThrow(/already served by portless/);
+    await expect(
+      register({ port: 3000, cwd: projectDir }, { inspect: async () => runningProxy(stateDir) })
+    ).rejects.toThrow(/set PORTLESS=0 for the wrapper/);
     expect(routesIn(stateDir)).toHaveLength(0);
   });
 
   it("rejects a port that is not a usable TCP port", async () => {
-    await expect(registerRoute({ port: 0, name: "myapp" })).rejects.toThrow(TypeError);
-    await expect(registerRoute({ port: 70_000, name: "myapp" })).rejects.toThrow(TypeError);
+    await expect(register({ port: 0, name: "myapp" })).rejects.toThrow(TypeError);
+    await expect(register({ port: 70_000, name: "myapp" })).rejects.toThrow(TypeError);
   });
 
   it("stores an upstream override on the route", async () => {
-    const route = await registerRoute(
+    const route = await register(
       {
         port: 3000,
         name: "myapp",
@@ -307,23 +336,20 @@ describe("registerRoute", () => {
     });
 
     await expect(
-      registerRoute(
-        { port: 3000, cwd: projectDir },
-        { inspect: async () => runningProxy(stateDir) }
-      )
+      register({ port: 3000, cwd: projectDir }, { inspect: async () => runningProxy(stateDir) })
     ).rejects.toMatchObject({ name: "RouteConflictError" });
 
     expect(routesIn(stateDir).map((entry) => entry.pid)).toEqual([process.ppid]);
   });
 
   it("refuses a second registration of a hostname this process already holds", async () => {
-    const first = await registerRoute(
+    const first = await register(
       { port: 3000, name: "same", cwd: projectDir },
       { inspect: async () => runningProxy(stateDir) }
     );
 
     await expect(
-      registerRoute(
+      register(
         { port: 3001, name: "same", cwd: projectDir },
         { inspect: async () => runningProxy(stateDir) }
       )
@@ -332,7 +358,7 @@ describe("registerRoute", () => {
 
     await first.close();
 
-    const second = await registerRoute(
+    const second = await register(
       { port: 3001, name: "same", cwd: projectDir },
       { inspect: async () => runningProxy(stateDir) }
     );
@@ -347,7 +373,7 @@ describe("registerRoute", () => {
       port: 4100,
     });
 
-    const route = await registerRoute(
+    const route = await register(
       { port: 3000, name: "myapp", cwd: projectDir },
       { inspect: async () => runningProxy(stateDir) }
     );
@@ -360,7 +386,7 @@ describe("registerRoute", () => {
   });
 
   it("keeps close retryable when the route table cannot be written", async () => {
-    const route = await registerRoute(
+    const route = await register(
       { port: 3000, name: "myapp", cwd: projectDir },
       { inspect: async () => runningProxy(stateDir) }
     );
@@ -405,6 +431,7 @@ describe("registerRoute idle exit lease", () => {
   beforeEach(async () => {
     stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-sdk-lease-state-"));
     projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-sdk-lease-project-"));
+    writeHostsSyncToken(stateDir, generateHostsSyncToken());
     leases = 0;
     released = 0;
     leaseStatus = 200;
@@ -460,7 +487,7 @@ describe("registerRoute idle exit lease", () => {
   });
 
   it("holds a lease while the route is open and releases it on close", async () => {
-    const route = await registerRoute(
+    const route = await register(
       { port: 3000, name: "myapp", cwd: projectDir },
       { inspect: async () => proxyWithIdleExit() }
     );
@@ -478,7 +505,7 @@ describe("registerRoute idle exit lease", () => {
     const inspection = proxyWithIdleExit();
     inspection.settings.idleExit = 0;
 
-    const route = await registerRoute(
+    const route = await register(
       { port: 3000, name: "myapp", cwd: projectDir },
       { inspect: async () => inspection }
     );
@@ -491,7 +518,7 @@ describe("registerRoute idle exit lease", () => {
     leaseStatus = 429;
 
     await expect(
-      registerRoute(
+      register(
         { port: 3000, name: "myapp", cwd: projectDir },
         { inspect: async () => proxyWithIdleExit() }
       )
@@ -521,7 +548,7 @@ describe("registerRoute idle exit lease", () => {
       originalHandler(req, res);
     });
 
-    const route = await registerRoute({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
+    const route = await register({ port: 3000, name: "myapp", cwd: projectDir }, hooks);
 
     expect(starts).toBe(1);
     expect(leases).toBe(2);
@@ -533,13 +560,220 @@ describe("registerRoute idle exit lease", () => {
 
   it("rolls back and rejects a shutting down proxy when it cannot start one", async () => {
     leaseStatus = 503;
+    let inspected = 0;
 
     await expect(
-      registerRoute(
+      register(
         { port: 3000, name: "myapp", startProxy: false, cwd: projectDir },
-        { inspect: async () => proxyWithIdleExit() }
+        {
+          // Running for the first look, then gone once it answered the lease with 503.
+          inspect: async () => (inspected++ === 0 ? proxyWithIdleExit() : stoppedProxy(stateDir)),
+        }
       )
     ).rejects.toThrow(/stopped answering/);
     expect(routesIn(stateDir)).toHaveLength(0);
+  });
+
+  it("keeps asking a proxy that is still running after a 503, as the CLI does", async () => {
+    leaseStatus = 503;
+    leaseStatusAfterFirst = 200;
+    let starts = 0;
+
+    const route = await register(
+      { port: 3000, name: "myapp", cwd: projectDir },
+      {
+        inspect: async () => proxyWithIdleExit(),
+        startProxy: async () => {
+          starts += 1;
+        },
+      }
+    );
+
+    expect(starts).toBe(0);
+    expect(leases).toBe(2);
+    expect(released).toBe(0);
+    await route.close();
+  });
+
+  it("does not ask for a lease when the state directory has no hosts-sync token", async () => {
+    fs.rmSync(path.join(stateDir, "proxy.hosts-sync-token"), { force: true });
+
+    const route = await register(
+      { port: 3000, name: "myapp", cwd: projectDir },
+      { inspect: async () => proxyWithIdleExit() }
+    );
+
+    expect(leases).toBe(0);
+    expect(routesIn(stateDir)).toHaveLength(1);
+    await route.close();
+  });
+
+  it("re-resolves hostnames for a restarted proxy that serves other TLDs", async () => {
+    let stopped = false;
+    let restarted = false;
+    leaseStatus = 503;
+    leaseStatusAfterFirst = 200;
+    const restartedProxy = (): ProxyInspection => {
+      const inspection = proxyWithIdleExit();
+      inspection.settings.tlds = ["test"];
+      return inspection;
+    };
+    const originalHandler = server.listeners("request")[0] as http.RequestListener;
+    server.removeAllListeners("request");
+    server.on("request", (req, res) => {
+      if (req.method === "POST" && req.url === LEASE_PATH && leases === 0) stopped = true;
+      originalHandler(req, res);
+    });
+
+    const route = await register(
+      { port: 3000, name: "myapp", cwd: projectDir },
+      {
+        inspect: async () =>
+          restarted ? restartedProxy() : stopped ? stoppedProxy(stateDir) : proxyWithIdleExit(),
+        startProxy: async () => {
+          restarted = true;
+        },
+      }
+    );
+
+    expect(route.hostnames).toEqual(["myapp.test"]);
+    expect(route.url).toBe(`http://myapp.test:${proxyPort}`);
+    expect(routesIn(stateDir).map((entry) => entry.hostname)).toEqual(["myapp.test"]);
+    await route.close();
+  });
+});
+
+describe("registerRoute CLI parity", () => {
+  let stateDir: string;
+  let rootDir: string;
+
+  beforeEach(() => {
+    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-sdk-parity-state-"));
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-sdk-parity-root-"));
+    delete process.env.PORTLESS_URL;
+    delete process.env.PORTLESS_PREFIX;
+    delete process.env.PORTLESS_TLD;
+  });
+
+  afterEach(() => {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(rootDir, { recursive: true, force: true });
+    delete process.env.PORTLESS_PREFIX;
+    delete process.env.PORTLESS_TLD;
+  });
+
+  it("inherits worktree settings from the workspace root config", async () => {
+    fs.writeFileSync(path.join(rootDir, "pnpm-workspace.yaml"), "packages:\n  - apps/*\n");
+    fs.writeFileSync(
+      path.join(rootDir, "portless.json"),
+      JSON.stringify({ worktree: { hostnameTemplate: "{worktree}-{name}" } })
+    );
+    const appDir = path.join(rootDir, "apps", "web");
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, "package.json"), JSON.stringify({ name: "web" }));
+    process.env.PORTLESS_PREFIX = "feature-login";
+
+    const route = await register(
+      { port: 3000, cwd: appDir },
+      { inspect: async () => runningProxy(stateDir) }
+    );
+
+    expect(route.hostnames).toEqual(["feature-login-web.localhost"]);
+    await route.close();
+  });
+
+  it("leads with the TLD that PORTLESS_TLD asks for", async () => {
+    process.env.PORTLESS_TLD = "local";
+
+    const route = await register(
+      { port: 3000, name: "myapp", cwd: rootDir },
+      { inspect: async () => runningProxy(stateDir, { tlds: ["localhost", "local"] }) }
+    );
+
+    expect(route.url).toBe("https://myapp.local");
+    expect(route.hostnames).toEqual(["myapp.local", "myapp.localhost"]);
+    await route.close();
+  });
+
+  it("moves a corrupt routes file aside before registering", async () => {
+    fs.writeFileSync(path.join(stateDir, "routes.json"), "{");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const route = await register(
+      { port: 3000, name: "myapp", cwd: rootDir },
+      { inspect: async () => runningProxy(stateDir) }
+    );
+
+    expect(routesIn(stateDir).map((entry) => entry.hostname)).toEqual(["myapp.localhost"]);
+    expect(fs.readdirSync(stateDir).some((name) => name.startsWith("routes.json.corrupt-"))).toBe(
+      true
+    );
+    warn.mockRestore();
+    await route.close();
+  });
+
+  it("starts the proxy through the CLI entry when none is running", async () => {
+    const marker = path.join(rootDir, "started");
+    const cliPath = path.join(rootDir, "cli.js");
+    fs.writeFileSync(
+      cliPath,
+      `require("node:fs").writeFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(" "));\n`
+    );
+
+    const route = await register(
+      { port: 3000, name: "myapp", cwd: rootDir },
+      {
+        cliPath,
+        inspect: async () =>
+          fs.existsSync(marker) ? runningProxy(stateDir) : stoppedProxy(stateDir),
+      }
+    );
+
+    expect(fs.readFileSync(marker, "utf-8")).toBe("proxy start");
+    expect(route.url).toBe("https://myapp.localhost");
+    await route.close();
+  });
+
+  it("reports the exit code when the CLI start command fails", async () => {
+    const cliPath = path.join(rootDir, "cli.js");
+    fs.writeFileSync(cliPath, "process.exit(3);\n");
+
+    const error = await register(
+      { port: 3000, name: "myapp", cwd: rootDir },
+      { cliPath, inspect: async () => stoppedProxy(stateDir) }
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(PortlessProxyError);
+    expect((error as Error).message).toMatch(/exit code 3/);
+    expect(routesIn(stateDir)).toHaveLength(0);
+  });
+
+  it("starts the CLI that ships next to the SDK by default", () => {
+    expect(path.basename(defaultCliPath())).toBe("cli.js");
+    expect(path.dirname(defaultCliPath())).toBe(
+      path.dirname(fileURLToPath(new URL("./sdk-proxy.ts", import.meta.url)))
+    );
+  });
+
+  it("exports only the public API, including RouteConflictError", async () => {
+    const sdk = await import("./sdk.js");
+
+    expect(Object.keys(sdk).sort()).toEqual([
+      "PortlessProxyError",
+      "RouteConflictError",
+      "registerRoute",
+    ]);
+    expect(registerRoute).toHaveLength(1);
+
+    await new RouteStore(stateDir).register({
+      hostnames: ["taken.localhost"],
+      pid: process.ppid,
+      port: 4100,
+    });
+    const error = await register(
+      { port: 3000, name: "taken", cwd: rootDir },
+      { inspect: async () => runningProxy(stateDir) }
+    ).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(RouteConflictError);
   });
 });
