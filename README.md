@@ -47,6 +47,21 @@ With the default proxy settings, open `https://myapp.localhost`.
 
 To use the proxy whenever you run `npm run dev`, prefix the command in your `dev` script with `portless run`. To pin the version for your project, use `npm install -D portless` and commit the lockfile.
 
+## Use from a framework dev server
+
+A framework integration can register its own route through the `portless/sdk` entry, without wrapping the dev server in `portless run`:
+
+```ts
+import { registerRoute } from "portless/sdk";
+
+const route = await registerRoute({ port: 3000 });
+console.log(route.url); // https://myapp.localhost
+
+await route.close();
+```
+
+The SDK starts the proxy when it is not running, registers the port under the project name, and removes the route on `close()`. See the [SDK guide](https://portless.sh/sdk) for options and the route handle.
+
 ## Common workflows
 
 | Task                                 | How                                                                                                                                                                                                                                     |
@@ -80,6 +95,7 @@ Clients that support [Skills over MCP](https://modelcontextprotocol.io/extension
 
 - [Getting started](https://portless.sh) and [why use named URLs](https://portless.sh/why)
 - [Command reference](https://portless.sh/commands)
+- [SDK](https://portless.sh/sdk)
 - [Configuration](https://portless.sh/configuration)
 - [Changelog](CHANGELOG.md)
 

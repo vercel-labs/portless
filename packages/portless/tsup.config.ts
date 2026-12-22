@@ -5,7 +5,7 @@ import { skillCatalogDefines } from "./skill-catalog";
 const pkg = JSON.parse(readFileSync("./package.json", "utf-8"));
 
 export default defineConfig({
-  entry: ["src/cli.ts", "src/index.ts"],
+  entry: ["src/cli.ts", "src/index.ts", "src/sdk.ts"],
   format: ["esm"],
   // Declaration files come from tsc (tsconfig.build.json), which needs no TypeScript API.
   dts: false,

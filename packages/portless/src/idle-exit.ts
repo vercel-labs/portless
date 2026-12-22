@@ -190,21 +190,30 @@ export function createIdleExitTracker(options: IdleExitTrackerOptions): {
   };
 }
 
+/** A lease attempt and the handle that closes a held lease. */
+export interface ProxyLeaseHandle {
+  result: ProxyLease;
+  /** Close the held socket, so the proxy can idle exit again. Safe to repeat. */
+  release(): void;
+}
+
 /**
- * Hold a lease against a running proxy, resolving once the proxy acknowledges
- * it. A held lease keeps the socket open until the caller drops it.
+ * Ask a running proxy for a lease and keep the handle, so a caller that is not
+ * a process can give the lease back. A held lease keeps the socket open until
+ * the caller releases it.
  */
-export function holdProxyLease(
+export function openProxyLease(
   port: number,
   tls = false,
   token?: string | null
-): Promise<ProxyLease> {
+): Promise<ProxyLeaseHandle> {
   return new Promise((resolve) => {
     let settled = false;
+    let release = (): void => {};
     const settle = (result: ProxyLease): void => {
       if (settled) return;
       settled = true;
-      resolve(result);
+      resolve({ result, release });
     };
     const options: https.RequestOptions = {
       host: "127.0.0.1",
@@ -219,16 +228,17 @@ export function holdProxyLease(
       timeout: LEASE_TIMEOUT_MS,
       ...(tls ? { rejectUnauthorized: false } : {}),
     };
-    const req = tls ? https.request(options) : http.request(options);
-    req.on("timeout", () => {
-      req.destroy();
+    const request = tls ? https.request(options) : http.request(options);
+    release = () => request.destroy();
+    request.on("timeout", () => {
+      request.destroy();
       settle("unreachable");
     });
-    req.on("error", () => {
-      req.destroy();
+    request.on("error", () => {
+      request.destroy();
       settle("unreachable");
     });
-    req.on("response", (res) => {
+    request.on("response", (res) => {
       if (res.statusCode !== 200) {
         res.resume();
         if (res.statusCode === 503) settle("closing");
@@ -242,18 +252,30 @@ export function holdProxyLease(
         if (settled) return;
         received += chunk;
         if (received.startsWith(LEASE_ACK)) {
-          req.setTimeout(0);
-          req.socket?.setTimeout(0);
-          req.socket?.unref();
+          request.setTimeout(0);
+          request.socket?.setTimeout(0);
+          request.socket?.unref();
           settle("held");
         } else if (received.length >= LEASE_ACK.length) {
-          req.destroy();
+          request.destroy();
           settle("unsupported");
         }
       });
       res.on("end", () => settle("unsupported"));
       res.on("error", () => settle("unreachable"));
     });
-    req.end();
+    request.end();
   });
+}
+
+/**
+ * Hold a lease against a running proxy, resolving once the proxy acknowledges
+ * it. A held lease keeps the socket open until the caller drops it.
+ */
+export async function holdProxyLease(
+  port: number,
+  tls = false,
+  token?: string | null
+): Promise<ProxyLease> {
+  return (await openProxyLease(port, tls, token)).result;
 }

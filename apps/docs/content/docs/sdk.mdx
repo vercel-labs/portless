@@ -1,0 +1,198 @@
+---
+title: "SDK"
+---
+
+The `portless/sdk` entry lets a framework dev server register its own route. The server keeps its normal command and the portless proxy still serves the URL, so an integration does not need to wrap the server in `portless run`.
+
+```ts
+import { registerRoute } from "portless/sdk";
+
+const route = await registerRoute({ port: 3000 });
+
+console.log(route.url); // https://myapp.localhost
+
+await route.close();
+```
+
+The package requires Node.js 24 or later. Install it as a project dependency so the import resolves:
+
+```bash
+npm install -D portless
+```
+
+## How it works
+
+`registerRoute` reads the running proxy on the machine. When no proxy is running, it starts one the same way `portless proxy start` does, so the first run on a privileged port can prompt for `sudo` in the terminal.
+
+The route is recorded in the shared route table owned by the current process. The proxy serves the hostname immediately, and the server can keep listening on `127.0.0.1` or `localhost`.
+
+A process holds one route per hostname. Registering a hostname that an open handle already holds rejects with an error until that handle closes. Use `close()` for the first handle, or register the second server under a different name.
+
+Pass `startProxy: false` when another process manages the proxy, such as a service unit. Registration then fails with `PortlessProxyError` when the proxy is not running, instead of starting one.
+
+## Name resolution
+
+Without `name`, the SDK resolves the project name the same way the CLI does:
+
+1. `portless.json`, `.config/portless.json`, or the `portless` key in `package.json`
+2. The `name` field in `package.json`, with a scope prefix removed
+3. The git repository directory name
+4. The directory name
+
+A linked Git worktree on a branch adds that branch as a prefix, following the `worktree` config, unless `PORTLESS_PREFIX` sets it. The hostname is expanded for every TLD the proxy serves, such as `myapp.localhost` and `myapp.local` in LAN mode.
+
+## Options
+
+<table>
+  <thead>
+    <tr>
+      <th>Option</th>
+      <th>Type</th>
+      <th>Default</th>
+      <th>Description</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>`port`</td>
+      <td>`number`</td>
+      <td>Required</td>
+      <td>Local port the dev server listens on.</td>
+    </tr>
+    <tr>
+      <td>`name`</td>
+      <td>`string`</td>
+      <td>Project name</td>
+      <td>Name before the TLD, such as `myapp` for `myapp.localhost`.</td>
+    </tr>
+    <tr>
+      <td>`aliases`</td>
+      <td>`string[]`</td>
+      <td>`[]`</td>
+      <td>Extra names that share the same route, such as `api`.</td>
+    </tr>
+    <tr>
+      <td>`cwd`</td>
+      <td>`string`</td>
+      <td>`process.cwd()`</td>
+      <td>Directory the route is attributed to. The project name and worktree prefix come from it.</td>
+    </tr>
+    <tr>
+      <td>`upstream`</td>
+      <td>`{ tls?: boolean; host?: string }`</td>
+      <td>Loopback, plain HTTP</td>
+      <td>Upstream override for a server that speaks TLS or listens on another host.</td>
+    </tr>
+    <tr>
+      <td>`force`</td>
+      <td>`boolean`</td>
+      <td>`false`</td>
+      <td>Replace a route that another live process holds. Without it, a conflict throws `RouteConflictError`.</td>
+    </tr>
+    <tr>
+      <td>`startProxy`</td>
+      <td>`boolean`</td>
+      <td>`true`</td>
+      <td>Start the proxy when none is running.</td>
+    </tr>
+  </tbody>
+</table>
+
+## The route handle
+
+<table>
+  <thead>
+    <tr>
+      <th>Field</th>
+      <th>Description</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>`url`</td>
+      <td>
+        URL for the first hostname, such as `https://myapp.localhost`. It includes the proxy port
+        when the port is not 80 or 443.
+      </td>
+    </tr>
+    <tr>
+      <td>`urls`</td>
+      <td>One URL per registered hostname, primary name first.</td>
+    </tr>
+    <tr>
+      <td>`hostnames`</td>
+      <td>Registered hostnames, including aliases and every configured TLD.</td>
+    </tr>
+    <tr>
+      <td>`port`</td>
+      <td>Local port the dev server listens on.</td>
+    </tr>
+    <tr>
+      <td>`proxyPort`</td>
+      <td>Port the proxy listens on.</td>
+    </tr>
+    <tr>
+      <td>`tls`</td>
+      <td>Whether the proxy serves HTTPS.</td>
+    </tr>
+    <tr>
+      <td>`close()`</td>
+      <td>
+        Removes the route and releases the proxy lease. Rejects when the route table cannot be
+        written, and can be called again after that. Safe to call more than once.
+      </td>
+    </tr>
+  </tbody>
+</table>
+
+Call `close()` from the dev server's shutdown hook. A rejected `close()` leaves the route in place, so call it again. When the owning process exits without closing, the proxy stops serving the route and `portless prune` removes the record.
+
+## Example: a Vite plugin
+
+```ts
+import { defineConfig } from "vite";
+import { registerRoute, type PortlessRoute } from "portless/sdk";
+
+export default defineConfig({
+  plugins: [
+    {
+      name: "portless",
+      apply: "serve",
+      configureServer(server) {
+        let route: PortlessRoute | null = null;
+        let closing = false;
+        const closeRoute = (handle: PortlessRoute) => {
+          handle.close().catch((error: unknown) => {
+            server.config.logger.error(`portless: ${String(error)}`);
+          });
+        };
+        server.httpServer?.once("listening", () => {
+          const address = server.httpServer?.address();
+          if (!address || typeof address === "string") return;
+          registerRoute({ port: address.port }).then(
+            (registered) => {
+              if (closing) {
+                closeRoute(registered);
+                return;
+              }
+              route = registered;
+              server.config.logger.info(`portless: ${registered.url}`);
+            },
+            (error: unknown) => server.config.logger.error(`portless: ${String(error)}`)
+          );
+        });
+        server.httpServer?.once("close", () => {
+          closing = true;
+          if (route) closeRoute(route);
+        });
+      },
+    },
+  ],
+});
+```
+
+## Nested runs and idle exit
+
+`registerRoute` throws when the app already runs under `portless run`, because that wrapper owns the route. Remove the wrapper from the dev script, or set `PORTLESS=skip` for it.
+
+When the proxy runs with idle exit, the SDK holds a lease while the route is open, so the proxy stays up for the dev server. If the proxy has reached its lease limit, registration throws `PortlessProxyError` and the route is not kept. If the proxy is shutting down as the route registers, the SDK waits for it to stop, starts a fresh proxy, and registers again. With `startProxy: false`, registration rejects instead and the route is not kept.
