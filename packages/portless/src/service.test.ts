@@ -437,6 +437,44 @@ describe("buildServiceSpec", () => {
     );
   });
 
+  it("defaults a Linux user unit to the runtime that built the spec", () => {
+    vi.mocked(existsSync).mockReturnValue(false);
+    const spec = buildServiceSpec({
+      platform: "linux",
+      nodePath: "/home/alice/.bun/bin/bun",
+      entryScript: "/fake/cli.js",
+      userHome: "/home/alice",
+      uid: "1000",
+      pathEnv: "/usr/bin:/bin",
+    });
+
+    if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
+    expect(spec.runtimeName).toBe("node");
+    expect(spec.execStart.slice(0, 3)).toEqual(["/usr/bin/env", "node", "/fake/cli.js"]);
+  });
+
+  it("defaults a Linux user unit to bun when the spec is built under Bun", () => {
+    const restoreBun = setBunVersion("1.2.3");
+
+    try {
+      vi.mocked(existsSync).mockReturnValue(false);
+      const spec = buildServiceSpec({
+        platform: "linux",
+        nodePath: "/home/alice/.bun/bin/bun",
+        entryScript: "/fake/cli.js",
+        userHome: "/home/alice",
+        uid: "1000",
+        pathEnv: "/usr/bin:/bin",
+      });
+
+      if (spec.platform !== "linux") throw new Error("Expected Linux service spec");
+      expect(spec.runtimeName).toBe("bun");
+      expect(spec.execStart.slice(0, 3)).toEqual(["/usr/bin/env", "bun", "/fake/cli.js"]);
+    } finally {
+      restoreBun();
+    }
+  });
+
   it("uses the runtime name it was given even when the executable is named node", () => {
     vi.mocked(existsSync).mockImplementation((file) => file === "/usr/local/bin/bun");
     vi.mocked(realpathSync).mockImplementation((value) => {
@@ -1353,6 +1391,7 @@ describe("handleService", () => {
     expect(output).toMatch(
       /On macOS, Homebrew Cellar paths use version-stable opt links\s+when available, with the install-time path as a fallback/
     );
+    expect(output).toMatch(/system services use the install-time Node or Bun path\./);
   });
 
   it("elevates a non-root macOS install with the Homebrew opt Node and entry paths", async () => {
@@ -2068,6 +2107,29 @@ describe("handleService", () => {
       expect(mkdirSync).not.toHaveBeenCalled();
       expect(writeFileSync).not.toHaveBeenCalled();
     } finally {
+      restoreExecPath();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("names Bun in the sudo install guard when portless runs on Bun", async () => {
+    const home = setLinuxUser();
+    setGetuid(0);
+    const restoreExecPath = setExecPath(path.posix.join(home, ".bun/bin/bun"));
+    const restoreBun = setBunVersion("1.2.3");
+    const runner = vi.fn(() => ({ status: 0, stdout: "", stderr: "" }));
+
+    try {
+      await expect(
+        handleService(["service", "install"], { entryScript: "/fake/cli.js", runner })
+      ).rejects.toThrow(
+        `Bun is installed under ${home}, which uses a systemd user service. Re-run \`portless service install\` without sudo.`
+      );
+      expect(runner).not.toHaveBeenCalled();
+      expect(mkdirSync).not.toHaveBeenCalled();
+      expect(writeFileSync).not.toHaveBeenCalled();
+    } finally {
+      restoreBun();
       restoreExecPath();
       vi.unstubAllEnvs();
     }

@@ -147,6 +147,7 @@ export type ServiceSpec =
       stateDir: string;
       config: NormalizedServiceConfig;
       execStart: string[];
+      runtimeName: string;
     }
   | {
       platform: "win32";
@@ -609,6 +610,11 @@ function runningRuntimeName(): string {
   return process.versions.bun ? "bun" : "node";
 }
 
+/** Capitalizes a runtime name for user-facing messages: Bun or Node. */
+function displayRuntimeName(runtimeName: string): string {
+  return runtimeName === "bun" ? "Bun" : "Node";
+}
+
 function userServicePathEnv(
   ctx: Pick<ServiceNodeContext, "nodePath" | "pathEnv">,
   runtimeName: string
@@ -1002,6 +1008,7 @@ export function buildServiceSpec(options: {
       stateDir: ctx.stateDir,
       config: ctx.config,
       execStart,
+      runtimeName: ctx.runtimeName,
     };
   }
 
@@ -1060,12 +1067,10 @@ function currentServiceSpec(
     stateDir,
     extraEnv: collectServiceExtraEnv(process.env),
   };
-  const runtimeName = runningRuntimeName();
   return buildServiceSpec({
     platform: process.platform,
     nodePath: process.execPath,
     entryScript,
-    runtimeName,
     userHome: user.home,
     uid: user.uid,
     gid: user.gid,
@@ -1427,7 +1432,7 @@ async function installService(
   if (spec.platform === "linux" && spec.scope === "user") {
     if ((process.getuid?.() ?? -1) === 0) {
       throw new Error(
-        `Node is installed under ${resolveUserContext("linux").home}, which uses a systemd user service. Re-run \`portless service install\` without sudo.`
+        `${displayRuntimeName(spec.runtimeName)} is installed under ${resolveUserContext("linux").home}, which uses a systemd user service. Re-run \`portless service install\` without sudo.`
       );
     }
     const bindCheck = canBindWithoutRoot(spec.config.proxyPort);
@@ -1737,7 +1742,7 @@ ${colors.bold("Notes:")}
   macOS, Windows, and Linux system services run as root or SYSTEM so port 443
   can bind at boot. On macOS, Homebrew Cellar paths use version-stable opt links
   when available, with the install-time path as a fallback. Windows and Linux
-  system services use the install-time Node path.
+  system services use the install-time Node or Bun path.
 `);
 }
 
