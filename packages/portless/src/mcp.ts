@@ -344,7 +344,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "wait_ready",
     "Wait for app readiness",
-    "Wait until a named Portless app is listening, or until an optional HTTP health path responds through the Portless proxy. Evaluates an explicit readiness state machine (waiting_for_route, waiting_for_listener, waiting_for_proxy, waiting_for_http, listening, ready), wakes on route table updates, and reports the last observed state on timeout without stopping or modifying the app.",
+    "Wait until a named Portless app is listening, or until an optional HTTP health path responds through the Portless proxy. Evaluates an explicit readiness state machine (waiting_for_route, waiting_for_listener, waiting_for_proxy, waiting_for_http, listening, ready), wakes on route table updates, and reports the last observed state on timeout without stopping or modifying the app. A --lazy route that has not started gets one request through the proxy so its command starts.",
     {
       name: NAME_PROPERTY,
       noWorktree: {
@@ -2066,6 +2066,8 @@ export function printMcpHelp(): void {
       "(service_unavailable, queue full or wait over 30s), and 504 (gateway_timeout,",
       "no upstream headers within 120s after upload) return portless JSON (error,",
       "upstream, message) for non-HTML clients; app errors pass through unchanged.",
+      "A --lazy route answers 503 with error starting and Retry-After: 1 while its",
+      "command starts on the first request; retry after the delay.",
       "",
       "Environment:",
       "  PORTLESS_STATE_DIR          Directory for portless state.",

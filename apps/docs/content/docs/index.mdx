@@ -56,7 +56,7 @@ portless run --lazy --name pdf-service pnpm dev
 # -> https://pdf-service.localhost, the command starts on its first request
 ```
 
-The route, its port, and the URL exist immediately, so other apps can read the URL with `portless get` or `PORTLESS_URL`. The first request starts the command. Until the app accepts connections, portless answers with `503` and `Retry-After: 1`, and the next request reaches the app. Lazy mode cannot be combined with a Tailscale share or a tunnel, because those bypass the proxy and cannot wake the app. A fixed `--app-port` must be free, and a proxy started by an older portless must be restarted with `portless proxy stop` before it can wake a lazy route.
+The route, its port, and the URL exist immediately, so other apps can read the URL with `portless get` or `PORTLESS_URL`. The first request starts the command. Until the app accepts connections, portless answers with `503` and `Retry-After: 1`, WebSocket handshakes included, and the next request reaches the app. Lazy mode cannot be combined with a Tailscale share or a tunnel, because those bypass the proxy and cannot wake the app. A fixed `--app-port` must be free and not used by another route, unless `--force` takes over the route that holds it, and a proxy started by an older portless must be restarted with `portless proxy stop` before it can wake a lazy route.
 
 ## Use in package.json
 

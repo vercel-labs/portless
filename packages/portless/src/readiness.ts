@@ -12,7 +12,7 @@ import { loadEffectiveAppConfig } from "./config.js";
 import { PORTLESS_HEADER } from "./proxy.js";
 import { selectAppTlds } from "./proxy-mode.js";
 import { DEFAULT_TLD, normalizeTlds, parseTldList } from "./proxy-state.js";
-import { classifyRoute, RouteStore, type RouteState } from "./routes.js";
+import { classifyRoute, lazyRouteState, RouteStore, type RouteState } from "./routes.js";
 import { openTrustedStateDir } from "./state-dir.js";
 import { formatUrl, parseHostnames, stripTld } from "./utils.js";
 
@@ -267,6 +267,28 @@ export async function probeAppReadiness(
 
   const validPort = Number.isInteger(route.port) && route.port >= 1 && route.port <= 65535;
   if (!validPort || !(await isPortListening(route.port))) {
+    const lazy = lazyRouteState(route);
+    if (lazy === "idle" && validPort) {
+      // A lazy route starts its command on the first request through the
+      // proxy. The app is not listening, so this request never reaches it;
+      // the proxy only wakes the command and answers that it is starting.
+      await probeHttpThroughProxy(
+        target,
+        options.path ?? "/",
+        options.signal,
+        options.timeoutMs ?? HTTP_PROBE_TIMEOUT_MS
+      );
+      return state(
+        "waiting_for_listener",
+        `Route ${target.hostname} is lazy on port ${route.port}; requested its start, waiting for a listener.`
+      );
+    }
+    if (lazy === "starting") {
+      return state(
+        "waiting_for_listener",
+        `Route ${target.hostname} is starting on port ${route.port}, waiting for a listener.`
+      );
+    }
     const detail = `Route ${target.hostname} is registered on port ${route.port}, waiting for a listener.`;
     return state("waiting_for_listener", detail);
   }

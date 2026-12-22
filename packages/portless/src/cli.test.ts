@@ -18,7 +18,12 @@ import {
 } from "./hosts-sync-auth.js";
 import { COMMAND_NAMES } from "./commands.js";
 import { ensureCerts } from "./certs.js";
-import { LAZY_CAPABILITY_HEADER, LAZY_CAPABILITY_PATH, LAZY_START_PATH } from "./lazy.js";
+import {
+  LAZY_CAPABILITY_HEADER,
+  LAZY_CAPABILITY_PATH,
+  LAZY_START_PATH,
+  LAZY_TOKEN_HEADER,
+} from "./lazy.js";
 import { DEFAULT_HTTP_REDIRECT_PORT, ProxyState } from "./proxy-state.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -560,7 +565,7 @@ async function stopChild(child: ReturnType<typeof spawn>): Promise<void> {
 type LazyRouteRecord = {
   hostname: string;
   port: number;
-  lazy?: { controlPort?: number; booting?: true };
+  lazy?: { controlPort?: number; token?: string };
 };
 
 function readRouteRecords(dir: string): LazyRouteRecord[] {
@@ -591,13 +596,16 @@ async function waitForRouteRecord(
 function waitForLazyRoute(
   dir: string,
   hostname: string
-): Promise<{ port: number; lazy: { controlPort: number } }> {
+): Promise<{ port: number; lazy: { controlPort: number; token: string } }> {
   return waitForRouteRecord(
     dir,
     hostname,
     (route) => route.lazy?.controlPort !== undefined,
     `a lazy route for ${hostname}`
-  ).then((route) => ({ port: route.port, lazy: { controlPort: route.lazy!.controlPort! } }));
+  ).then((route) => ({
+    port: route.port,
+    lazy: { controlPort: route.lazy!.controlPort!, token: route.lazy!.token! },
+  }));
 }
 
 /** Spawn the CLI with a state directory and the mock proxy settings. */
@@ -622,11 +630,53 @@ function spawnLazyCli(
   return spawn(process.execPath, [CLI_PATH, ...args], { cwd: dir, env });
 }
 
+/**
+ * Write a preload that delays `net.connect` to the port named in the file at
+ * PORTLESS_TEST_SLOW_CONNECT_FILE by 500ms, so a test can land a signal while
+ * the run probes its app port.
+ */
+function writeDelayConnectShim(dir: string): string {
+  const shimPath = path.join(dir, "delay-connect.cjs");
+  fs.writeFileSync(
+    shimPath,
+    [
+      'const fs = require("node:fs");',
+      'const net = require("node:net");',
+      "const connect = net.connect.bind(net);",
+      "function delayPort() {",
+      "  try {",
+      '    return Number(fs.readFileSync(process.env.PORTLESS_TEST_SLOW_CONNECT_FILE, "utf8"));',
+      "  } catch {",
+      "    return NaN;",
+      "  }",
+      "}",
+      "net.connect = function (options, ...rest) {",
+      '  if (options && typeof options === "object" && options.port === delayPort()) {',
+      "    const socket = new net.Socket();",
+      "    setTimeout(() => {",
+      "      if (!socket.destroyed) socket.connect(options);",
+      "    }, 500);",
+      "    return socket;",
+      "  }",
+      "  return connect(options, ...rest);",
+      "};",
+    ].join("\n")
+  );
+  return shimPath;
+}
+
 /** Post the start trigger the proxy sends before forwarding to a lazy route. */
-function postLazyStart(port: number): Promise<number> {
+function postLazyStart(lazy: { controlPort: number; token: string }): Promise<number> {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { host: "127.0.0.1", port, path: LAZY_START_PATH, method: "POST", agent: false },
+      {
+        host: "127.0.0.1",
+        port: lazy.controlPort,
+        path: LAZY_START_PATH,
+        method: "POST",
+        agent: false,
+        headers: { [LAZY_TOKEN_HEADER]: lazy.token },
+      },
       (res) => {
         res.resume();
         res.on("end", () => resolve(res.statusCode ?? 0));
@@ -5895,7 +5945,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         );
 
         // The proxy posts here before forwarding, so this is the proxy's wake-up.
-        await postLazyStart(route.lazy.controlPort);
+        await postLazyStart(route.lazy);
         await waitForFile(marker);
         const exited = await new Promise<number | null>((resolve) => {
           if (child.exitCode !== null) return resolve(child.exitCode);
@@ -5906,6 +5956,54 @@ describe("CLI", { timeout: 15_000 }, () => {
         await stopChild(child);
       }
     });
+    it.skipIf(process.platform === "win32")(
+      "holds the reserved app port while idle and hands it to the command",
+      async () => {
+        const marker = path.join(tmpDir, "bound.txt");
+        const scriptPath = path.join(tmpDir, "bind.cjs");
+        fs.writeFileSync(
+          scriptPath,
+          [
+            'const net = require("node:net");',
+            "const server = net.createServer();",
+            `server.on("error", (err) => { require("node:fs").writeFileSync(${JSON.stringify(marker)}, err.code); process.exit(1); });`,
+            `server.listen(Number(process.env.PORT), "127.0.0.1", () => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "bound"));`,
+          ].join("\n")
+        );
+        const child = spawnLazyCli(tmpDir, [
+          "run",
+          "--lazy",
+          "--name",
+          "held",
+          process.execPath,
+          scriptPath,
+        ]);
+        const stderr: string[] = [];
+        child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
+        try {
+          const route = await waitForLazyRoute(tmpDir, "held.localhost");
+          await waitForText(stderr, "Lazy: the command starts");
+
+          // Another program cannot take the reserved port while the route waits.
+          const otherListener = net.createServer();
+          const bindError = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+            otherListener.once("error", (err: NodeJS.ErrnoException) => resolve(err));
+            otherListener.listen(route.port, "127.0.0.1", () => resolve(null));
+          });
+          if (bindError === null) {
+            await new Promise<void>((resolve) => otherListener.close(() => resolve()));
+          }
+          expect(bindError?.code).toBe("EADDRINUSE");
+
+          await postLazyStart(route.lazy);
+          await waitForFile(marker);
+          expect(fs.readFileSync(marker, "utf8")).toBe("bound");
+        } finally {
+          await stopChild(child);
+        }
+      }
+    );
+
     it.skipIf(process.platform === "win32")(
       "removes the route when stopped before the first request",
       async () => {
@@ -5960,14 +6058,14 @@ describe("CLI", { timeout: 15_000 }, () => {
         ]);
         try {
           const route = await waitForLazyRoute(tmpDir, "slow.localhost");
-          await postLazyStart(route.lazy.controlPort);
+          await postLazyStart(route.lazy);
           const booting = await waitForRouteRecord(
             tmpDir,
             "slow.localhost",
-            (entry) => entry.lazy?.booting === true && entry.lazy.controlPort === undefined,
+            (entry) => entry.lazy !== undefined && entry.lazy.controlPort === undefined,
             "the boot marker without a wake endpoint"
           );
-          expect(booting.lazy).toEqual({ booting: true });
+          expect(booting.lazy).toEqual({});
 
           await waitForRouteRecord(
             tmpDir,
@@ -5989,32 +6087,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         // Delay the app-port probe the run makes just before spawning, so the
         // signal lands deterministically in the window before the child owns
         // signal forwarding.
-        const shimPath = path.join(tmpDir, "delay-connect.cjs");
-        fs.writeFileSync(
-          shimPath,
-          [
-            'const fs = require("node:fs");',
-            'const net = require("node:net");',
-            "const connect = net.connect.bind(net);",
-            "function delayPort() {",
-            "  try {",
-            '    return Number(fs.readFileSync(process.env.PORTLESS_TEST_SLOW_CONNECT_FILE, "utf8"));',
-            "  } catch {",
-            "    return NaN;",
-            "  }",
-            "}",
-            "net.connect = function (options, ...rest) {",
-            '  if (options && typeof options === "object" && options.port === delayPort()) {',
-            "    const socket = new net.Socket();",
-            "    setTimeout(() => {",
-            "      if (!socket.destroyed) socket.connect(options);",
-            "    }, 500);",
-            "    return socket;",
-            "  }",
-            "  return connect(options, ...rest);",
-            "};",
-          ].join("\n")
-        );
+        const shimPath = writeDelayConnectShim(tmpDir);
         const delayFile = path.join(tmpDir, "slow-port.txt");
         const child = spawnLazyCli(
           tmpDir,
@@ -6027,7 +6100,7 @@ describe("CLI", { timeout: 15_000 }, () => {
         try {
           const route = await waitForLazyRoute(tmpDir, "boot.localhost");
           fs.writeFileSync(delayFile, String(route.port));
-          await postLazyStart(route.lazy.controlPort);
+          await postLazyStart(route.lazy);
           // The start trigger answered, so the run is now inside the delayed
           // probe, before spawnCommand installs its signal forwarding.
           await new Promise((resolve) => setTimeout(resolve, 150));
@@ -6040,6 +6113,50 @@ describe("CLI", { timeout: 15_000 }, () => {
           expect(
             readRouteRecords(tmpDir).some((entry) => entry.hostname === "boot.localhost")
           ).toBe(false);
+        } finally {
+          await stopChild(child);
+        }
+      }
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "exits on a signal that arrives while an eager run probes its app port",
+      async () => {
+        const marker = path.join(tmpDir, "eager-started.txt");
+        const scriptPath = path.join(tmpDir, "eager.cjs");
+        fs.writeFileSync(
+          scriptPath,
+          `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");\nsetInterval(() => {}, 1000);\n`
+        );
+        const appPort = await getFreePort();
+        const delayFile = path.join(tmpDir, "slow-port.txt");
+        fs.writeFileSync(delayFile, String(appPort));
+        const child = spawnLazyCli(
+          tmpDir,
+          ["run", "--app-port", String(appPort), "--name", "eager", process.execPath, scriptPath],
+          {
+            NODE_OPTIONS: `--require ${writeDelayConnectShim(tmpDir)}`,
+            PORTLESS_TEST_SLOW_CONNECT_FILE: delayFile,
+          }
+        );
+        const stderr: string[] = [];
+        child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
+        try {
+          // "Running:" prints just before the delayed probe of the app port.
+          await waitForText(stderr, "Running:");
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          child.kill("SIGTERM");
+          const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+            (resolve) => {
+              if (child.exitCode !== null || child.signalCode !== null) {
+                return resolve({ code: child.exitCode, signal: child.signalCode });
+              }
+              child.once("exit", (code, signal) => resolve({ code, signal }));
+            }
+          );
+          expect(exit.signal === "SIGTERM" || exit.code === 143).toBe(true);
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          expect(fs.existsSync(marker)).toBe(false);
         } finally {
           await stopChild(child);
         }
@@ -6408,6 +6525,51 @@ describe("CLI", { timeout: 15_000 }, () => {
         url: JSON.parse(stale.stdout).url,
       });
       expect(fs.readFileSync(routePath, "utf-8")).toBe("{");
+    });
+
+    it("reports a lazy route's start state without its control port", () => {
+      const options = { cwd: tmpDir, env: { ...getEnv(), PORTLESS_PREFIX: "" } };
+      const routePath = path.join(tmpDir, "routes.json");
+      fs.writeFileSync(
+        routePath,
+        JSON.stringify([
+          {
+            hostname: "idle.localhost",
+            port: 4321,
+            pid: process.pid,
+            lazy: { controlPort: 4999, token: "c".repeat(64) },
+          },
+          { hostname: "boot.localhost", port: 4322, pid: process.pid, lazy: {} },
+          { hostname: "eager.localhost", port: 4323, pid: process.pid },
+        ])
+      );
+      const idle = run(["get", "idle", "--json"], options);
+      expect(idle.status, idle.stderr).toBe(0);
+      expect(JSON.parse(idle.stdout)).toMatchObject({ port: 4321, lazy: "idle" });
+      expect(idle.stdout).not.toContain("4999");
+      expect(idle.stdout).not.toContain("c".repeat(64));
+      expect(JSON.parse(run(["get", "boot", "--json"], options).stdout).lazy).toBe("starting");
+      expect(JSON.parse(run(["get", "eager", "--json"], options).stdout)).not.toHaveProperty(
+        "lazy"
+      );
+
+      const listed = run(["list", "--json"], options);
+      expect(listed.status, listed.stderr).toBe(0);
+      expect(listed.stdout).not.toContain("4999");
+      expect(listed.stdout).not.toContain("c".repeat(64));
+      const byHost = Object.fromEntries(
+        (JSON.parse(listed.stdout).routes as Array<{ hostname: string; lazy?: string }>).map(
+          (route) => [route.hostname, route.lazy]
+        )
+      );
+      expect(byHost).toEqual({
+        "idle.localhost": "idle",
+        "boot.localhost": "starting",
+        "eager.localhost": undefined,
+      });
+      const human = run(["list"], options).stdout;
+      expect(human).toContain("Lazy: starts on the first request");
+      expect(human).toContain("Lazy: starting");
     });
 
     it("prints URL for a dotted service name", () => {

@@ -9,6 +9,7 @@ import {
   type TailscaleShareRecord,
 } from "./tailscale.js";
 import type { RouteInfo } from "./types.js";
+import { LAZY_TOKEN_PATTERN } from "./lazy.js";
 import {
   openTrustedStateDir,
   StateDirLockError,
@@ -184,18 +185,30 @@ export function isValidUpstream(value: unknown): value is NonNullable<RouteInfo[
   return hostname.split(".").every((label) => /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i.test(label));
 }
 
+/**
+ * Public lazy start state of a route: `idle` before the first request starts
+ * its command, `starting` once the command runs but has not accepted a
+ * connection yet. Undefined for a route that is not lazy or already serving.
+ * The control port stays internal.
+ */
+export type LazyRouteState = "idle" | "starting";
+
+export function lazyRouteState(route: Pick<RouteInfo, "lazy">): LazyRouteState | undefined {
+  if (route.lazy === undefined) return undefined;
+  return route.lazy.controlPort !== undefined ? "idle" : "starting";
+}
+
 /** Runtime check that a parsed JSON value is a valid lazy route marker. */
 function isValidLazy(value: unknown): value is NonNullable<RouteInfo["lazy"]> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const lazy = value as Record<string, unknown>;
-  if (Object.keys(lazy).some((key) => key !== "controlPort" && key !== "booting")) return false;
-  if (!("controlPort" in lazy) && !("booting" in lazy)) return false;
-  if ("controlPort" in lazy) {
-    const port = lazy.controlPort;
-    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535)
-      return false;
-  }
-  return !("booting" in lazy) || lazy.booting === true;
+  if (Object.keys(lazy).some((key) => key !== "controlPort" && key !== "token")) return false;
+  // The wake endpoint and its token are recorded and retired together.
+  if ("controlPort" in lazy !== "token" in lazy) return false;
+  if (!("controlPort" in lazy)) return true;
+  const port = lazy.controlPort;
+  if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) return false;
+  return typeof lazy.token === "string" && LAZY_TOKEN_PATTERN.test(lazy.token);
 }
 
 /** Runtime check that a parsed JSON value is a valid RouteMapping. */
@@ -647,6 +660,24 @@ export class RouteStore {
           if (reservedByTunnel) {
             return { value: undefined, changed: false };
           }
+          // A lazy route wakes only when its port refuses a connection, so a
+          // second route on the same fixed port would be served by the other
+          // app and never start its own command.
+          if (input.port !== undefined) {
+            const sharing = routes.find(
+              (route) =>
+                route.port === port &&
+                !hostnames.includes(route.hostname) &&
+                route.pid !== pid &&
+                !isOwnerStale(route) &&
+                (input.lazy !== undefined || route.lazy !== undefined)
+            );
+            if (sharing) {
+              throw new Error(
+                `Port ${port} is already reserved by ${sharing.hostname}. A lazy route needs its own app port. Stop that app, or choose another app port.`
+              );
+            }
+          }
           const killedPids: number[] = [];
           for (const target of targets) {
             if (preKilledPids.includes(target)) continue;
@@ -690,8 +721,16 @@ export class RouteStore {
 
     if (input.port !== undefined) {
       // A lazy command cannot start until its port is free, so an occupied
-      // fixed port would leave the route pointing at another program.
-      if (input.lazy !== undefined && !(await isPortFree(input.port))) {
+      // fixed port would leave the route pointing at another program. With
+      // --force, a live route for these hostnames on that port is the one
+      // being taken over, so its listener is about to be stopped.
+      const takenOver =
+        force === true &&
+        hostnames.some((hostname) => {
+          const existing = this.findActiveRoute(hostname);
+          return existing !== undefined && existing.port === input.port && existing.pid !== pid;
+        });
+      if (input.lazy !== undefined && !takenOver && !(await isPortFree(input.port))) {
         throw new Error(
           `Port ${input.port} is already in use. A lazy route needs a free port for its app. Stop the process using it, or choose another app port.`
         );

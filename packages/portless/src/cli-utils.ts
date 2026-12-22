@@ -1028,20 +1028,34 @@ export async function discoverState(): Promise<{
  * (the proxy may use a self-signed or locally-trusted CA cert).
  */
 export function isProxyRunning(port: number, tls = false): Promise<boolean> {
+  return probeProxyHeader(port, tls, "HEAD", "/", PORTLESS_HEADER);
+}
+
+/**
+ * Send one loopback request to a proxy and resolve whether the response
+ * carries `header` set to "1". Any error or timeout resolves false.
+ */
+function probeProxyHeader(
+  port: number,
+  tls: boolean,
+  method: string,
+  requestPath: string,
+  header: string
+): Promise<boolean> {
   return new Promise((resolve) => {
     const requestFn = tls ? https.request : http.request;
     const req = requestFn(
       {
         hostname: "127.0.0.1",
         port,
-        path: "/",
-        method: "HEAD",
+        path: requestPath,
+        method,
         timeout: SOCKET_TIMEOUT_MS,
         ...(tls ? { rejectUnauthorized: false } : {}),
       },
       (res) => {
         res.resume();
-        resolve(res.headers[PORTLESS_HEADER.toLowerCase()] === "1");
+        resolve(res.headers[header.toLowerCase()] === "1");
       }
     );
     req.on("error", () => resolve(false));
@@ -1059,29 +1073,7 @@ export function isProxyRunning(port: number, tls = false): Promise<boolean> {
  * caller can ask for a restart instead of registering a route nothing wakes.
  */
 export function proxySupportsLazyRoutes(port: number, tls = false): Promise<boolean> {
-  return new Promise((resolve) => {
-    const requestFn = tls ? https.request : http.request;
-    const req = requestFn(
-      {
-        hostname: "127.0.0.1",
-        port,
-        path: LAZY_CAPABILITY_PATH,
-        method: "POST",
-        timeout: SOCKET_TIMEOUT_MS,
-        ...(tls ? { rejectUnauthorized: false } : {}),
-      },
-      (res) => {
-        res.resume();
-        resolve(res.headers[LAZY_CAPABILITY_HEADER.toLowerCase()] === "1");
-      }
-    );
-    req.on("error", () => resolve(false));
-    req.on("timeout", () => {
-      req.destroy();
-      resolve(false);
-    });
-    req.end();
-  });
+  return probeProxyHeader(port, tls, "POST", LAZY_CAPABILITY_PATH, LAZY_CAPABILITY_HEADER);
 }
 
 /** Display name for the hosts file in user-facing text. */

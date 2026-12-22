@@ -1680,6 +1680,11 @@ function cliHelp(...args: string[]): string[] {
 }
 
 describe("CLI coverage", () => {
+  it("documents the lazy start 503 in portless mcp --help", () => {
+    const help = cliHelp("mcp").join(" ");
+    expect(help).toContain("--lazy route answers 503 with error starting and Retry-After: 1");
+  });
+
   it("maps every command in portless --help to a tool or an omission", () => {
     const help = cliHelp();
     const start = help.indexOf("Usage:");

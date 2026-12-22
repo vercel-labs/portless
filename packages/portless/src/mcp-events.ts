@@ -7,7 +7,13 @@ import { randomBytes } from "node:crypto";
 import { discoverState } from "./cli-utils.js";
 import { META_SUBSCRIPTION_ID } from "./mcp-tasks.js";
 import { probeAppReadiness, resolveAppTarget, type ReadinessSnapshot } from "./readiness.js";
-import { classifyRoute, RouteStore, type RouteState } from "./routes.js";
+import {
+  classifyRoute,
+  lazyRouteState,
+  RouteStore,
+  type LazyRouteState,
+  type RouteState,
+} from "./routes.js";
 import { openTrustedStateDir } from "./state-dir.js";
 import { formatUrl } from "./utils.js";
 
@@ -91,6 +97,7 @@ export const EVENT_TYPES: EventTypeDescriptor[] = [
           type: "string",
           enum: ["active", "live-missing-dir", "dead", "stale-with-share"],
         },
+        lazy: { type: "string", enum: ["idle", "starting"] },
       },
     },
   },
@@ -136,6 +143,7 @@ interface RouteSnapshot {
   pid?: number;
   upstream: string;
   routeState: RouteState;
+  lazy?: LazyRouteState;
   url: string;
 }
 interface Monitor {
@@ -390,6 +398,7 @@ export function createEventManager(
     port: route.port,
     ...(route.pid !== undefined ? { pid: route.pid } : {}),
     routeState: route.routeState,
+    ...(route.lazy !== undefined ? { lazy: route.lazy } : {}),
   });
   function applyRouteChanges(monitor: Monitor, next: Map<string, RouteSnapshot>): void {
     for (const [hostname, route] of next) {
@@ -400,7 +409,8 @@ export function createEventManager(
         previous.port !== route.port ||
         previous.pid !== route.pid ||
         previous.upstream !== route.upstream ||
-        previous.routeState !== route.routeState
+        previous.routeState !== route.routeState ||
+        previous.lazy !== route.lazy
       )
         record(monitor, { change: "updated", hostname, ...routePayload(route) });
     }
@@ -435,6 +445,7 @@ export function createEventManager(
           ? `${route.upstream.tls === true ? "https" : "http"}://${route.upstream.host ?? "127.0.0.1"}`
           : "",
         routeState: classifyRoute(route),
+        ...(route.lazy !== undefined ? { lazy: lazyRouteState(route) } : {}),
         url: formatUrl(route.hostname, proxyPort, tls),
       });
     if (monitor.closed) return;

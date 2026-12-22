@@ -12,6 +12,7 @@ import {
   type ReadinessPhase,
 } from "./readiness.js";
 import { RouteStore } from "./routes.js";
+import { createLazyStarter } from "./lazy.js";
 
 const servers: net.Server[] = [];
 const savedEnv = { ...process.env };
@@ -85,6 +86,43 @@ describe("waitForAppReadiness", () => {
     const result = await waiting;
     expect(result).toMatchObject({ phase: "listening", ready: true, timedOut: false, port });
     expect(phases).toEqual(["waiting_for_route", "waiting_for_listener", "listening"]);
+  });
+
+  it("wakes an idle lazy route through the proxy and waits until it listens", async () => {
+    const appPort = await freePort();
+    const proxyPort = await freePort();
+    const starter = await createLazyStarter();
+    let starts = 0;
+    starter.arm(() => {
+      starts++;
+      void listen(
+        http.createServer((_request, response) => response.end("ok")),
+        appPort
+      );
+    });
+    try {
+      const lazy = { controlPort: starter.controlPort, token: starter.token };
+      const getRoutes = () => [{ hostname: "lazy.localhost", port: appPort, lazy }];
+      await listen(createProxyServer({ getRoutes, proxyPort }) as http.Server, proxyPort);
+      process.env.PORTLESS_PORT = String(proxyPort);
+      await new RouteStore(stateDir).register({
+        hostnames: ["lazy.localhost"],
+        pid: process.pid,
+        port: appPort,
+        lazy,
+      });
+
+      const result = await waitForAppReadiness({
+        name: "lazy",
+        noWorktree: true,
+        timeoutMs: 5_000,
+        pollIntervalMs: 25,
+      });
+      expect(result).toMatchObject({ phase: "listening", ready: true, timedOut: false });
+      expect(starts).toBe(1);
+    } finally {
+      starter.close();
+    }
   });
 
   it("waits for /health through the proxy from 503 to 200", async () => {

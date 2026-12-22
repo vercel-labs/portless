@@ -155,6 +155,32 @@ function isAuthorizedDaemonRequest(
   );
 }
 
+/** Message for a request that reached a lazy route before its app listens. */
+const LAZY_STARTING_MESSAGE = "The app is starting on its first request. Retry in a moment.";
+
+/** Plain-text body for a WebSocket handshake that reached a starting lazy app. */
+const LAZY_STARTING_TEXT = `Service Unavailable: ${LAZY_STARTING_MESSAGE}\n`;
+
+/** Raw HTTP/1.1 answer to a WebSocket upgrade that reached a starting lazy app. */
+const LAZY_STARTING_UPGRADE_RESPONSE =
+  "HTTP/1.1 503 Service Unavailable\r\n" +
+  "Content-Type: text/plain\r\n" +
+  "Retry-After: 1\r\n" +
+  "Connection: close\r\n" +
+  "\r\n" +
+  LAZY_STARTING_TEXT;
+
+/**
+ * Whether a lazy route's command has not started yet. Its app port belongs to
+ * no app of this route until the run hands it over, so the proxy must not
+ * forward there.
+ */
+function isIdleLazyRoute(
+  route: RouteInfo
+): route is RouteInfo & { lazy: NonNullable<RouteInfo["lazy"]> } {
+  return route.lazy?.controlPort !== undefined;
+}
+
 /**
  * Answer whether this proxy can wake lazy routes. It carries no state, so any
  * loopback client may ask, and it stays outside the route table.
@@ -635,6 +661,21 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       return;
     }
 
+    // An idle lazy route's command has not started, so nothing it owns listens
+    // on the app port yet. Never forward there: wake the command and answer
+    // that it is starting. The run retires the wake endpoint once it hands the
+    // port to the command, and only then does traffic reach the backend.
+    if (isIdleLazyRoute(route)) {
+      notifyLazyStart(route.lazy);
+      req.resume();
+      res.setHeader("Retry-After", "1");
+      sendError("starting", getRequestHost(req), {
+        status: 503,
+        message: LAZY_STARTING_MESSAGE,
+      });
+      return;
+    }
+
     const proxyReqHeaders = buildUpstreamHeaders(req, route, hops, true);
     // HTTP/2 frames the body itself, so a stream can carry DATA with no
     // content-length. Node only adds chunked framing by default for methods
@@ -764,7 +805,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
               res.setHeader("Retry-After", "1");
               sendError("starting", getRequestHost(req), {
                 status: 503,
-                message: "The app is starting on its first request. Retry in a moment.",
+                message: LAZY_STARTING_MESSAGE,
                 code: errWithCode.code,
               });
               return;
@@ -828,6 +869,13 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       return;
     }
 
+    if (isIdleLazyRoute(route)) {
+      notifyLazyStart(route.lazy);
+      if (socket.writable) socket.end(LAZY_STARTING_UPGRADE_RESPONSE);
+      else socket.destroy();
+      return;
+    }
+
     const proxyReqHeaders = buildUpstreamHeaders(req, route, hops, false);
 
     const connection: { cancel?: () => void } = {};
@@ -887,10 +935,16 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     proxyReq.on("error", (err) => {
       if (socket.destroyed) return;
       const code = (err as NodeJS.ErrnoException).code;
-      // Wake a lazy app; the client's retry reaches it once it binds.
-      if (route.lazy !== undefined && code === "ECONNREFUSED") notifyLazyStart(route.lazy);
-      if (code !== "ABORT_ERR") {
+      // A lazy app that is not listening yet is starting, not crashed: wake
+      // it and tell the client to retry, as the HTTP path does.
+      const starting = route.lazy !== undefined && code === "ECONNREFUSED";
+      if (starting && route.lazy) notifyLazyStart(route.lazy);
+      if (code !== "ABORT_ERR" && !starting) {
         onError(`WebSocket proxy error for ${getRequestHost(req)}: ${formatProxyError(err)}`);
+      }
+      if (starting && !handshakeRelayed && socket.writable) {
+        socket.end(LAZY_STARTING_UPGRADE_RESPONSE);
+        return;
       }
       // A dead backend (ECONNREFUSED) or a malformed rejection (e.g. Next.js
       // dev writes a bare "Unauthorized" with no status line when an Origin
@@ -987,6 +1041,13 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       return;
     }
 
+    if (isIdleLazyRoute(route)) {
+      notifyLazyStart(route.lazy);
+      res.writeHead(503, { "content-type": "text/plain", "retry-after": "1" });
+      res.end(LAZY_STARTING_TEXT);
+      return;
+    }
+
     const proxyReqHeaders = buildUpstreamHeaders(compatReq, route, hops, false);
     // Translate the extended CONNECT into the HTTP/1.1 Upgrade handshake the
     // backend expects. Sec-WebSocket-Protocol/-Extensions pass through from
@@ -1072,10 +1133,17 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     proxyReq.on("error", (err) => {
       if (res.destroyed || req.stream.destroyed || req.stream.closed) return;
       const code = (err as NodeJS.ErrnoException).code;
-      // Wake a lazy app; the client's retry reaches it once it binds.
-      if (route.lazy !== undefined && code === "ECONNREFUSED") notifyLazyStart(route.lazy);
-      if (code !== "ABORT_ERR") {
+      // A lazy app that is not listening yet is starting, not crashed: wake
+      // it and tell the client to retry, as the HTTP path does.
+      const starting = route.lazy !== undefined && code === "ECONNREFUSED";
+      if (starting && route.lazy) notifyLazyStart(route.lazy);
+      if (code !== "ABORT_ERR" && !starting) {
         onError(`WebSocket proxy error for ${getRequestHost(compatReq)}: ${formatProxyError(err)}`);
+      }
+      if (starting && !res.headersSent) {
+        res.writeHead(503, { "content-type": "text/plain", "retry-after": "1" });
+        res.end(LAZY_STARTING_TEXT);
+        return;
       }
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "text/plain" });
