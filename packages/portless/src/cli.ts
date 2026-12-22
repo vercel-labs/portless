@@ -96,6 +96,7 @@ import {
   type RouteMapping,
 } from "./routes.js";
 import type { RouteInfo } from "./types.js";
+import { createLazyStarter, type LazyStarter } from "./lazy.js";
 import {
   describeTailscaleShare,
   ensureTailscaleReady,
@@ -174,6 +175,8 @@ import {
   resolveStateDir,
   spawnChild,
   spawnCommand,
+  SIGNAL_CODES,
+  proxySupportsLazyRoutes,
   reportHostsSync,
   syncHostsWithWarning,
   waitForProxy,
@@ -2022,6 +2025,13 @@ function formatRouteConflict(
     ? `${err.hostname} is already registered by another process (PID ${err.existingPid}). Stop it, or rename the service with portless.name.`
     : `"${err.hostname}" is already registered by a running process (PID ${err.existingPid}). Use --force to override.`;
 }
+
+/** How often a started lazy command's port is checked while it boots (ms). */
+const LAZY_BOOT_POLL_MS = 250;
+
+/** How many boot checks a lazy route makes before it stops watching the port. */
+const LAZY_BOOT_POLL_ATTEMPTS = 120;
+
 async function runApp(
   initialStore: RouteStore,
   proxyPort: number,
@@ -2042,7 +2052,8 @@ async function runApp(
   lanIp: string | null | undefined,
   reporter: RunReporter,
   noStdin: boolean,
-  envVarNaming: EnvVarNaming
+  envVarNaming: EnvVarNaming,
+  lazy: boolean
 ) {
   let store = initialStore;
   initialStore.recoverCorruptRoutesFile();
@@ -2103,6 +2114,12 @@ async function runApp(
     requestedTunnels = resolveRequestedTunnels(process.env);
   } catch (err: unknown) {
     console.error(colors.red(`Error: ${err instanceof Error ? err.message : String(err)}`));
+    process.exit(1);
+  }
+  if (lazy && (tailscaleRequest !== undefined || requestedTunnels.length > 0)) {
+    console.error(
+      colors.red("Error: --lazy cannot be combined with a Tailscale share or a tunnel.")
+    );
     process.exit(1);
   }
   let tsReady: TailscaleReady | undefined;
@@ -2185,6 +2202,20 @@ async function runApp(
     reporter.status(chalk.gray("  Proxy is running"));
   }
 
+  // Lazy routes rely on the running proxy's wake and waiting behaviour. A proxy
+  // started by an older portless would answer 502 and never start the command,
+  // so say that instead of registering a route nothing can wake.
+  if (lazy && !(await proxySupportsLazyRoutes(proxyPort, tls))) {
+    console.error(
+      colors.red(
+        "Error: The running proxy does not support lazy routes. It was started by an older portless."
+      )
+    );
+    console.error(colors.blue("Restart the proxy, then run the command again:"));
+    console.error(colors.cyan("  portless proxy stop"));
+    process.exit(1);
+  }
+
   // Compute hostnames after auto-start so TLDs reflect the running proxy.
   const appTlds = desired.request.tlds ? selectAppTlds(tlds, desired.request.tlds) : tlds;
   const hostnames = buildAppHostnames(nameInputs, appTlds, name.baseNames);
@@ -2216,6 +2247,43 @@ async function runApp(
 
   await stopOrphanedProcessGroups(store);
 
+  let lazyStarter: LazyStarter | undefined;
+  if (lazy) {
+    try {
+      lazyStarter = await createLazyStarter();
+    } catch (err: unknown) {
+      console.error(
+        colors.red(
+          `Error: Could not start the lazy control server: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
+      process.exit(1);
+    }
+  }
+
+  let commandStarted = false;
+  let commandForwarding = false;
+  const stopBeforeStart = (signal: NodeJS.Signals): void => {
+    if (commandForwarding) return;
+    lazyStarter?.close();
+    try {
+      store.remove(hostnames, process.pid);
+    } catch {
+      // Exit cleanup is best-effort.
+    }
+    process.exit(128 + (SIGNAL_CODES[signal] || 15));
+  };
+
+  if (lazyStarter !== undefined) {
+    // Until the first request starts the command, this process owns the route
+    // and nothing else, so a signal just cleans up instead of forwarding. The
+    // handlers go in before registration, so a signal in the window between the
+    // route becoming visible and the command starting still removes it.
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      process.on(signal, () => stopBeforeStart(signal));
+    }
+  }
+
   let port: number;
   let killedPids: number[];
   try {
@@ -2227,6 +2295,7 @@ async function runApp(
       range: allocation.range,
       force,
       ...origin,
+      ...(lazyStarter === undefined ? {} : { lazy: { controlPort: lazyStarter.controlPort } }),
     });
     port = registration.port;
     killedPids = registration.killedPids;
@@ -2260,6 +2329,9 @@ async function runApp(
   const finalUrl = formatUrl(hostname, proxyPort, tls);
   const allUrls = formatUrls(hostnames, proxyPort, tls);
   reporter.urls(allUrls);
+  if (lazyStarter) {
+    reporter.status(chalk.gray(`  Lazy: the command starts on the first request to ${finalUrl}\n`));
+  }
   if (lanIp) {
     const lanHostname =
       hostnames.find((candidate) => isMdnsAnnouncedHostname(candidate, tlds)) ?? hostname;
@@ -2480,9 +2552,6 @@ async function runApp(
     },
     { naming: envVarNaming, shareUrl: tailscaleUrl, caPath }
   );
-  reporter.status(chalk.gray(`Running: ${built.display} ${prepared.args.join(" ")}\n`));
-
-  const preexistingListener = await findPreexistingListener(port);
 
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.once(signal, () => (stoppingTunnels = true));
@@ -2501,27 +2570,80 @@ async function runApp(
     deleteEnvVar(childBaseEnv, key);
   }
 
-  spawnCommand(prepared.args, {
-    noStdin,
-    env: { ...childBaseEnv, ...built.env },
-    onExit: (childPid, code) =>
-      transferRoutesToDaemon(store, hostnames, port, childPid, preexistingListener, code === 0),
-    onSpawn: (pid) => {
-      const childStartTime = getProcessStartTime(pid) ?? undefined;
+  /**
+   * While the command boots, the route answers a refused connection with a
+   * waiting 503. Once the app accepts connections, drop the marker so a later
+   * crash reports a bad gateway again instead of waiting forever.
+   */
+  const clearLazyMarkerWhenListening = async (): Promise<void> => {
+    for (let attempt = 0; attempt < LAZY_BOOT_POLL_ATTEMPTS; attempt++) {
+      if (await isPortListening(port)) {
+        for (const host of hostnames) {
+          try {
+            store.updateRoute(host, { lazy: null });
+          } catch {
+            // Best-effort; the marker only changes the refused-connection reply.
+          }
+        }
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, LAZY_BOOT_POLL_MS).unref();
+      });
+    }
+  };
+
+  const startCommand = async (): Promise<void> => {
+    if (commandStarted) return;
+    commandStarted = true;
+    lazyStarter?.close();
+    // The control server has closed, so drop its port from the route. The route
+    // still says the command is booting until it accepts a connection.
+    if (lazyStarter !== undefined) {
       for (const host of hostnames) {
         try {
-          store.updateRoute(host, { childPgid: pid, childStartTime });
+          store.updateRoute(host, { lazy: { booting: true } });
         } catch {
-          // Without the pgid, prune falls back to the route port; non-fatal
+          // Display metadata only; a stale endpoint fails silently.
         }
       }
-    },
-    onCleanup: () => {
-      stoppingTunnels = true;
-      for (const run of tunnelRuns) stopTunnelProcess(run.proc?.child);
-      cleanupTailscaleAndRoutes();
-    },
-  });
+    }
+    reporter.status(chalk.gray(`Running: ${built.display} ${prepared.args.join(" ")}\n`));
+    const preexistingListener = await findPreexistingListener(port);
+    // spawnCommand installs its signal forwarding synchronously on this call.
+    // Until then the pre-start handler must still cancel the launch, so this
+    // flag flips only on the line before the spawn.
+    commandForwarding = true;
+    spawnCommand(prepared.args, {
+      noStdin,
+      env: { ...childBaseEnv, ...built.env },
+      onExit: (childPid, code) =>
+        transferRoutesToDaemon(store, hostnames, port, childPid, preexistingListener, code === 0),
+      onSpawn: (pid) => {
+        const childStartTime = getProcessStartTime(pid) ?? undefined;
+        for (const host of hostnames) {
+          try {
+            store.updateRoute(host, { childPgid: pid, childStartTime });
+          } catch {
+            // Without the pgid, prune falls back to the route port; non-fatal
+          }
+        }
+      },
+      onCleanup: () => {
+        stoppingTunnels = true;
+        for (const run of tunnelRuns) stopTunnelProcess(run.proc?.child);
+        cleanupTailscaleAndRoutes();
+      },
+    });
+    if (lazyStarter !== undefined) void clearLazyMarkerWhenListening();
+  };
+
+  if (lazyStarter === undefined) {
+    await startCommand();
+    return;
+  }
+
+  lazyStarter.arm(() => void startCommand());
 }
 
 // ---------------------------------------------------------------------------
@@ -2532,6 +2654,8 @@ interface ParsedRunArgs {
   force: boolean;
   /** Fixed app port (overrides automatic assignment). */
   appPort?: number;
+  /** Start the command on its first request instead of at startup. */
+  lazy: boolean;
   names: string[];
   /** Override the worktree label (from --prefix flag). Empty disables it. */
   prefix?: string;
@@ -2609,6 +2733,7 @@ function resolveNamingOrThrow(overrides?: EnvVarOverrides, config?: EnvVarOverri
 const APP_FLAG_SPEC: Readonly<Record<string, FlagKind>> = {
   "--force": "boolean",
   "--app-port": "value",
+  "--lazy": "boolean",
   "--quiet": "boolean",
   "--no-stdin": "boolean",
   ...ENV_VAR_FLAG_SPEC,
@@ -2816,6 +2941,7 @@ ${colors.bold("Options:")}
   --no-worktree          Use the base name without worktree naming; overrides --prefix
   --force                Kill the existing process and take over its route
   --app-port <number>    Use a fixed port for the app (skip auto-assignment)
+  --lazy                 Register the route now and start the command on its first request
   --quiet                Hide startup status lines (keeps URLs, proxy startup, warnings, and errors; or PORTLESS_QUIET=1)
   --no-stdin             Detach stdin from the child process (useful for interactive runtimes)
   --port-var <name>      Set the app port environment variable name
@@ -2858,6 +2984,7 @@ ${colors.bold("Examples:")}
   portless run --prefix pr-42 next dev  # -> https://pr-42.<project>.localhost
   portless run vite dev               # -> https://<project>.localhost
   portless run --app-port 3000 pnpm start
+  portless run --lazy --name pdf-service pnpm dev
 `);
 }
 
@@ -2871,6 +2998,7 @@ ${colors.bold("Examples:")}
 function parseRunArgs(args: string[]): ParsedRunArgs {
   let force = false;
   let appPort: number | undefined;
+  let lazy = false;
   const names: string[] = [];
   let prefix: string | undefined;
   let noWorktree = false;
@@ -2883,6 +3011,9 @@ function parseRunArgs(args: string[]): ParsedRunArgs {
     switch (flag) {
       case "--force":
         force = true;
+        break;
+      case "--lazy":
+        lazy = true;
         break;
       case "--app-port":
         appPort = parseAppPort(value);
@@ -2905,6 +3036,7 @@ function parseRunArgs(args: string[]): ParsedRunArgs {
   return {
     force,
     appPort,
+    lazy,
     names,
     prefix,
     noWorktree,
@@ -2922,6 +3054,7 @@ function parseRunArgs(args: string[]): ParsedRunArgs {
 function parseAppArgs(args: string[]): ParsedAppArgs {
   let force = false;
   let appPort: number | undefined;
+  let lazy = false;
 
   const readFlag = (flag: string, value: string | undefined): void => {
     if (flag === "--help" || flag === "-h") {
@@ -2929,6 +3062,7 @@ function parseAppArgs(args: string[]): ParsedAppArgs {
       process.exit(0);
     }
     if (flag === "--force") force = true;
+    else if (flag === "--lazy") lazy = true;
     else if (flag === "--app-port") appPort = parseAppPort(value);
     else applyGlobalFlag(flag, value);
   };
@@ -2945,6 +3079,7 @@ function parseAppArgs(args: string[]): ParsedAppArgs {
   return {
     force,
     appPort,
+    lazy,
     name,
     commandArgs,
   };
@@ -3035,6 +3170,7 @@ ${colors.bold("Options for run and <name> <command>:")}
   --name <name>                 Set the app name or bypass command dispatch
   --force                       Kill the existing process and take over its route
   --app-port <number>           Use a fixed port for the app
+  --lazy                        Start the command on the first request to its URL
 
 ${colors.bold("Environment variables:")}
   PORTLESS=0                    Run app commands directly without the proxy
@@ -5832,7 +5968,8 @@ async function handleDefaultSingle(
     lanIp,
     reporter,
     noStdin,
-    resolveNamingOrThrow(envVarOverrides, appConfig ?? undefined)
+    resolveNamingOrThrow(envVarOverrides, appConfig ?? undefined),
+    false
   );
 }
 
@@ -6824,7 +6961,8 @@ async function handleRunMode(
     lanIp,
     reporter,
     noStdin,
-    resolveNamingOrThrow(envVarOverrides, appConfig ?? undefined)
+    resolveNamingOrThrow(envVarOverrides, appConfig ?? undefined),
+    parsed.lazy
   );
 }
 
@@ -6890,7 +7028,8 @@ async function handleNamedMode(
     lanIp,
     reporter,
     noStdin,
-    resolveNamingOrThrow(envVarOverrides, appConfig ?? undefined)
+    resolveNamingOrThrow(envVarOverrides, appConfig ?? undefined),
+    parsed.lazy
   );
 }
 

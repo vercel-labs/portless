@@ -134,6 +134,7 @@ export type RouteMetadataPatch = {
   tailscaleFunnel?: boolean | null;
   tunnels?: Partial<Record<ProcessTunnelId, RouteTunnelRecord | null>> | null;
   tunnelPending?: true | null;
+  lazy?: RouteInfo["lazy"] | null;
 };
 
 /** A live route that holds a port in the range a forced registration wants. */
@@ -183,6 +184,20 @@ export function isValidUpstream(value: unknown): value is NonNullable<RouteInfo[
   return hostname.split(".").every((label) => /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i.test(label));
 }
 
+/** Runtime check that a parsed JSON value is a valid lazy route marker. */
+function isValidLazy(value: unknown): value is NonNullable<RouteInfo["lazy"]> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const lazy = value as Record<string, unknown>;
+  if (Object.keys(lazy).some((key) => key !== "controlPort" && key !== "booting")) return false;
+  if (!("controlPort" in lazy) && !("booting" in lazy)) return false;
+  if ("controlPort" in lazy) {
+    const port = lazy.controlPort;
+    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535)
+      return false;
+  }
+  return !("booting" in lazy) || lazy.booting === true;
+}
+
 /** Runtime check that a parsed JSON value is a valid RouteMapping. */
 function isValidRoute(value: unknown): value is RouteMapping {
   if (typeof value !== "object" || value === null) return false;
@@ -192,6 +207,7 @@ function isValidRoute(value: unknown): value is RouteMapping {
     typeof r.port === "number" &&
     typeof r.pid === "number" &&
     (!("upstream" in value) || isValidUpstream(r.upstream)) &&
+    (!("lazy" in value) || isValidLazy(r.lazy)) &&
     (!("cwd" in value) || (typeof r.cwd === "string" && r.cwd.length > 0)) &&
     (!("worktreeRoot" in value) ||
       (typeof r.worktreeRoot === "string" && r.worktreeRoot.length > 0)) &&
@@ -562,6 +578,7 @@ export class RouteStore {
     range?: readonly [number, number];
     force?: boolean;
     upstream?: RouteInfo["upstream"];
+    lazy?: RouteInfo["lazy"];
     cwd?: string;
     worktreeRoot?: string;
     branch?: string;
@@ -575,6 +592,9 @@ export class RouteStore {
     };
     if (upstream !== undefined && !isValidUpstream(upstream)) {
       throw new Error("Invalid upstream configuration");
+    }
+    if (input.lazy !== undefined && !isValidLazy(input.lazy)) {
+      throw new Error("Invalid lazy configuration");
     }
     const registerPort = (
       port: number,
@@ -654,6 +674,7 @@ export class RouteStore {
               registeredAt: Date.now(),
               ...origin,
               ...(upstream === undefined ? {} : { upstream }),
+              ...(input.lazy === undefined ? {} : { lazy: input.lazy }),
             });
           }
           routes.length = 0;
@@ -667,7 +688,16 @@ export class RouteStore {
       );
     };
 
-    if (input.port !== undefined) return registerPort(input.port)!;
+    if (input.port !== undefined) {
+      // A lazy command cannot start until its port is free, so an occupied
+      // fixed port would leave the route pointing at another program.
+      if (input.lazy !== undefined && !(await isPortFree(input.port))) {
+        throw new Error(
+          `Port ${input.port} is already in use. A lazy route needs a free port for its app. Stop the process using it, or choose another app port.`
+        );
+      }
+      return registerPort(input.port)!;
+    }
     const strategy = input.strategy ?? "random";
     const range = input.range ?? DEFAULT_APP_PORT_RANGE;
     const key = hostnames[0] ?? "";
@@ -1061,6 +1091,10 @@ export class RouteStore {
         if (fields.tunnelPending === null) delete route.tunnelPending;
         else if (fields.tunnelPending !== undefined) route.tunnelPending = fields.tunnelPending;
       }
+      if ("lazy" in fields) {
+        if (fields.lazy === null) delete route.lazy;
+        else if (fields.lazy !== undefined) route.lazy = fields.lazy;
+      }
       return { value: undefined, changed: true };
     });
   }
@@ -1084,6 +1118,9 @@ export class RouteStore {
       delete route.tailscaleSharePending;
       delete route.tailscaleHttpsPort;
       delete route.tailscaleFunnel;
+      // Lazy start belongs to the run process; the listener that keeps the
+      // route now never wakes anything.
+      delete route.lazy;
       return { value: true, changed: true };
     });
   }

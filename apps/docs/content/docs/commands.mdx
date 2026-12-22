@@ -40,6 +40,7 @@ portless run next dev                    # infer name from project
 portless run --name myapp next dev       # override inferred name
 portless run --name brand-a --name brand-b vite dev
 portless run --no-stdin mix phx.server
+portless run --lazy --name pdf-service pnpm dev  # start on the first request
 portless myapp next dev                  # explicit name
 portless api pnpm start
 portless docs.myapp next dev
@@ -72,6 +73,10 @@ portless docs.myapp next dev
     <tr>
       <td>`--app-port <number>`</td>
       <td>Use a fixed port for the app instead of auto-assignment. Also configurable via `PORTLESS_APP_PORT` or `portless.json`. A monorepo run refuses `PORTLESS_APP_PORT` when several proxied apps would start; set a per-app `appPort` instead.</td>
+    </tr>
+    <tr>
+      <td>`--lazy`</td>
+      <td>Register the route and reserve its port now, and start the command on the first request to the URL. While the app boots, the proxy answers `503` with `Retry-After: 1`. Not accepted with a Tailscale share or a tunnel.</td>
     </tr>
     <tr>
       <td>`--quiet`</td>
@@ -147,6 +152,8 @@ When you press Ctrl+C, portless forwards the interrupt and waits for the command
 If a wrapped command self-daemonizes, exiting while its server keeps listening on the assigned port, portless keeps the route pointed at that server and prints its PID. The route goes away when the server stops.
 
 A conflict with an existing route names the owning process, its recorded directory, and its branch when available, and calls out a directory that no longer exists, which usually means a removed worktree. Use `--force` to take the route over, or stop the other process.
+
+With `--lazy`, portless registers the route, reserves the app port, and prints the URL without starting the command. The first request to the URL starts it. Until the app accepts connections, the proxy answers `503` with `Retry-After: 1`, and the next request reaches the app. Lazy mode cannot be combined with a Tailscale share or a tunnel, because those bypass the proxy and cannot wake the app. A fixed `--app-port` must be free, and a proxy started by an older portless must be restarted with `portless proxy stop` before it can wake a lazy route.
 
 In non-interactive environments (no TTY, or `CI=1`), portless exits with a descriptive error instead of prompting, so task runners such as Turborepo and CI scripts fail early with a clear message.
 

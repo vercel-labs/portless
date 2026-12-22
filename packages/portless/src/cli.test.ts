@@ -18,6 +18,7 @@ import {
 } from "./hosts-sync-auth.js";
 import { COMMAND_NAMES } from "./commands.js";
 import { ensureCerts } from "./certs.js";
+import { LAZY_CAPABILITY_HEADER, LAZY_CAPABILITY_PATH, LAZY_START_PATH } from "./lazy.js";
 import { DEFAULT_HTTP_REDIRECT_PORT, ProxyState } from "./proxy-state.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -462,6 +463,7 @@ async function startMockProxy(
     sigtermDelayMs?: number;
     pidFileOnSigterm?: string;
     portlessHeader?: boolean;
+    lazy?: boolean;
   } = {}
 ): Promise<{ port: number; child: ReturnType<typeof spawn> }> {
   const port = options.port ?? (await getFreePort());
@@ -486,6 +488,9 @@ async function startMockProxy(
         : "",
       token
         ? '  if (req.method === "POST" && req.url === "/.portless/hosts-sync") { res.writeHead(204); res.end(); return; }'
+        : "",
+      options.lazy === true
+        ? `  if (req.method === "POST" && req.url === ${JSON.stringify(LAZY_CAPABILITY_PATH)}) { res.writeHead(204, { ${JSON.stringify(LAZY_CAPABILITY_HEADER)}: "1" }); res.end(); return; }`
         : "",
       '  res.end("ok");',
       "});",
@@ -549,6 +554,106 @@ async function stopChild(child: ReturnType<typeof spawn>): Promise<void> {
       resolve();
     });
   });
+}
+
+/** Route entry fields a lazy test inspects in routes.json. */
+type LazyRouteRecord = {
+  hostname: string;
+  port: number;
+  lazy?: { controlPort?: number; booting?: true };
+};
+
+function readRouteRecords(dir: string): LazyRouteRecord[] {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, "routes.json"), "utf-8")) as LazyRouteRecord[];
+  } catch {
+    return [];
+  }
+}
+
+/** Wait until the route for `hostname` satisfies `check`. */
+async function waitForRouteRecord(
+  dir: string,
+  hostname: string,
+  check: (route: LazyRouteRecord) => boolean,
+  label: string
+): Promise<LazyRouteRecord> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const route = readRouteRecords(dir).find((entry) => entry.hostname === hostname);
+    if (route && check(route)) return route;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+/** Read routes.json until a lazy route for `hostname` appears. */
+function waitForLazyRoute(
+  dir: string,
+  hostname: string
+): Promise<{ port: number; lazy: { controlPort: number } }> {
+  return waitForRouteRecord(
+    dir,
+    hostname,
+    (route) => route.lazy?.controlPort !== undefined,
+    `a lazy route for ${hostname}`
+  ).then((route) => ({ port: route.port, lazy: { controlPort: route.lazy!.controlPort! } }));
+}
+
+/** Spawn the CLI with a state directory and the mock proxy settings. */
+function spawnLazyCli(
+  dir: string,
+  args: string[],
+  extraEnv: Record<string, string | undefined> = {}
+): ReturnType<typeof spawn> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...extraEnv,
+    NO_COLOR: "1",
+    PORTLESS_STATE_DIR: dir,
+    PORTLESS_HTTPS: "0",
+    PORTLESS_PREFIX: "",
+    PORTLESS: undefined,
+    PORTLESS_QUIET: undefined,
+  };
+  // Vitest runs under pnpm; keep the CLI from looking like pnpm dlx.
+  delete env.PNPM_SCRIPT_SRC_DIR;
+  if (env.npm_command === "exec") delete env.npm_command;
+  return spawn(process.execPath, [CLI_PATH, ...args], { cwd: dir, env });
+}
+
+/** Post the start trigger the proxy sends before forwarding to a lazy route. */
+function postLazyStart(port: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, path: LAZY_START_PATH, method: "POST", agent: false },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function waitForFile(file: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!fs.existsSync(file)) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${file}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Wait until the collected stderr chunks contain `text`. */
+async function waitForText(chunks: string[], text: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!chunks.join("").includes(text)) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for ${text}\nCLI stderr:\n${chunks.join("")}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 /**
@@ -628,12 +733,14 @@ describe("CLI", { timeout: 15_000 }, () => {
         .slice(stdout.indexOf("Options:"), stdout.indexOf("Environment variables:"))
         .split("Options for run and <name> <command>:");
       expect(zeroArgOptions).toContain("--script <name>");
-      for (const flag of ["--name <name>", "--force", "--app-port <number>"]) {
+      for (const flag of ["--name <name>", "--force", "--app-port <number>", "--lazy"]) {
         expect(zeroArgOptions).not.toContain(flag);
         expect(commandOptions).toContain(flag);
       }
       const runHelp = run(["run", "--help"]).stdout;
       expect(runHelp).toContain("--prefix <label>");
+      expect(runHelp).toContain("--lazy");
+      expect(runHelp).toContain("portless run --lazy");
       expect(runHelp).toContain("--port-var");
       expect(runHelp).toContain("--host-var");
       expect(stdout).not.toContain("--port");
@@ -5739,6 +5846,244 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(new Set(capture.routes.map((route) => route.port)).size).toBe(1);
       expect(result.stderr).toContain(`-> http://feature-brand-a.localhost:${proxy.port}`);
       expect(result.stderr).toContain(`also -> http://feature-brand-b.localhost:${proxy.port}`);
+    });
+  });
+
+  describe("run --lazy", () => {
+    let tmpDir: string;
+    let proxy: Awaited<ReturnType<typeof startMockProxy>>;
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-run-lazy-"));
+      proxy = await startMockProxy(tmpDir, { lazy: true });
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(proxy.port));
+    });
+
+    afterEach(async () => {
+      await stopChild(proxy.child);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("registers the route now and runs the command on the first start request", async () => {
+      const marker = path.join(tmpDir, "started.txt");
+      const scriptPath = path.join(tmpDir, "app.cjs");
+      fs.writeFileSync(
+        scriptPath,
+        `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");\n`
+      );
+      const child = spawnLazyCli(tmpDir, [
+        "run",
+        "--lazy",
+        "--name",
+        "pdf",
+        process.execPath,
+        scriptPath,
+      ]);
+      const stderr: string[] = [];
+      child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
+
+      try {
+        const route = await waitForLazyRoute(tmpDir, "pdf.localhost").catch((err: Error) => {
+          throw new Error(`${err.message}\nCLI stderr:\n${stderr.join("")}`);
+        });
+        expect(route.port).toBeGreaterThan(0);
+        expect(child.exitCode).toBeNull();
+        expect(fs.existsSync(marker)).toBe(false);
+        await waitForText(
+          stderr,
+          `Lazy: the command starts on the first request to http://pdf.localhost:${proxy.port}`
+        );
+
+        // The proxy posts here before forwarding, so this is the proxy's wake-up.
+        await postLazyStart(route.lazy.controlPort);
+        await waitForFile(marker);
+        const exited = await new Promise<number | null>((resolve) => {
+          if (child.exitCode !== null) return resolve(child.exitCode);
+          child.once("exit", (code) => resolve(code));
+        });
+        expect(exited).toBe(0);
+      } finally {
+        await stopChild(child);
+      }
+    });
+    it.skipIf(process.platform === "win32")(
+      "removes the route when stopped before the first request",
+      async () => {
+        const scriptPath = path.join(tmpDir, "idle.cjs");
+        fs.writeFileSync(scriptPath, "setInterval(() => {}, 1000);\n");
+        const child = spawnLazyCli(tmpDir, [
+          "run",
+          "--lazy",
+          "--name",
+          "idle",
+          process.execPath,
+          scriptPath,
+        ]);
+        try {
+          await waitForLazyRoute(tmpDir, "idle.localhost");
+          child.kill("SIGTERM");
+          const exited = await new Promise<number | null>((resolve) => {
+            if (child.exitCode !== null) return resolve(child.exitCode);
+            child.once("exit", (code) => resolve(code));
+          });
+          expect(exited).toBe(143);
+          const routes = JSON.parse(
+            fs.readFileSync(path.join(tmpDir, "routes.json"), "utf-8")
+          ) as Array<{ hostname: string }>;
+          expect(routes.some((route) => route.hostname === "idle.localhost")).toBe(false);
+        } finally {
+          await stopChild(child);
+        }
+      }
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "retires the wake endpoint while the app boots and clears the marker once it listens",
+      async () => {
+        const scriptPath = path.join(tmpDir, "slow.cjs");
+        fs.writeFileSync(
+          scriptPath,
+          [
+            'const http = require("node:http");',
+            "setTimeout(() => {",
+            '  http.createServer((_req, res) => res.end("ok")).listen(process.env.PORT, "127.0.0.1");',
+            "}, 700);",
+          ].join("\n")
+        );
+        const child = spawnLazyCli(tmpDir, [
+          "run",
+          "--lazy",
+          "--name",
+          "slow",
+          process.execPath,
+          scriptPath,
+        ]);
+        try {
+          const route = await waitForLazyRoute(tmpDir, "slow.localhost");
+          await postLazyStart(route.lazy.controlPort);
+          const booting = await waitForRouteRecord(
+            tmpDir,
+            "slow.localhost",
+            (entry) => entry.lazy?.booting === true && entry.lazy.controlPort === undefined,
+            "the boot marker without a wake endpoint"
+          );
+          expect(booting.lazy).toEqual({ booting: true });
+
+          await waitForRouteRecord(
+            tmpDir,
+            "slow.localhost",
+            (entry) => entry.lazy === undefined,
+            "the boot marker to clear once the app listens"
+          );
+        } finally {
+          await stopChild(child);
+        }
+      }
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "removes the route when interrupted while starting",
+      async () => {
+        const scriptPath = path.join(tmpDir, "boot.cjs");
+        fs.writeFileSync(scriptPath, "setInterval(() => {}, 1000);\n");
+        // Delay the app-port probe the run makes just before spawning, so the
+        // signal lands deterministically in the window before the child owns
+        // signal forwarding.
+        const shimPath = path.join(tmpDir, "delay-connect.cjs");
+        fs.writeFileSync(
+          shimPath,
+          [
+            'const fs = require("node:fs");',
+            'const net = require("node:net");',
+            "const connect = net.connect.bind(net);",
+            "function delayPort() {",
+            "  try {",
+            '    return Number(fs.readFileSync(process.env.PORTLESS_TEST_SLOW_CONNECT_FILE, "utf8"));',
+            "  } catch {",
+            "    return NaN;",
+            "  }",
+            "}",
+            "net.connect = function (options, ...rest) {",
+            '  if (options && typeof options === "object" && options.port === delayPort()) {',
+            "    const socket = new net.Socket();",
+            "    setTimeout(() => {",
+            "      if (!socket.destroyed) socket.connect(options);",
+            "    }, 500);",
+            "    return socket;",
+            "  }",
+            "  return connect(options, ...rest);",
+            "};",
+          ].join("\n")
+        );
+        const delayFile = path.join(tmpDir, "slow-port.txt");
+        const child = spawnLazyCli(
+          tmpDir,
+          ["run", "--lazy", "--name", "boot", process.execPath, scriptPath],
+          {
+            NODE_OPTIONS: `--require ${shimPath}`,
+            PORTLESS_TEST_SLOW_CONNECT_FILE: delayFile,
+          }
+        );
+        try {
+          const route = await waitForLazyRoute(tmpDir, "boot.localhost");
+          fs.writeFileSync(delayFile, String(route.port));
+          await postLazyStart(route.lazy.controlPort);
+          // The start trigger answered, so the run is now inside the delayed
+          // probe, before spawnCommand installs its signal forwarding.
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          child.kill("SIGTERM");
+          const exited = await new Promise<number | null>((resolve) => {
+            if (child.exitCode !== null) return resolve(child.exitCode);
+            child.once("exit", (code) => resolve(code));
+          });
+          expect(exited).toBe(143);
+          expect(
+            readRouteRecords(tmpDir).some((entry) => entry.hostname === "boot.localhost")
+          ).toBe(false);
+        } finally {
+          await stopChild(child);
+        }
+      }
+    );
+
+    it("refuses a tunnel or share in lazy mode", () => {
+      const scriptPath = path.join(tmpDir, "app.cjs");
+      fs.writeFileSync(scriptPath, "process.exit(0);\n");
+      const result = run(["run", "--lazy", "--funnel", process.execPath, scriptPath], {
+        cwd: tmpDir,
+        env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" },
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("--lazy cannot be combined");
+    });
+  });
+
+  describe("run --lazy with an older proxy", () => {
+    let tmpDir: string;
+    let proxy: Awaited<ReturnType<typeof startMockProxy>>;
+
+    beforeEach(async () => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-run-lazy-old-proxy-"));
+      proxy = await startMockProxy(tmpDir);
+      fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(proxy.port));
+    });
+
+    afterEach(async () => {
+      await stopChild(proxy.child);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("asks for a proxy restart instead of registering a route nothing wakes", () => {
+      const scriptPath = path.join(tmpDir, "app.cjs");
+      fs.writeFileSync(scriptPath, "process.exit(0);\n");
+      const result = run(["run", "--lazy", "--name", "old", process.execPath, scriptPath], {
+        cwd: tmpDir,
+        env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" },
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("does not support lazy routes");
+      expect(result.stderr).toContain("portless proxy stop");
+      expect(readRouteRecords(tmpDir)).toEqual([]);
     });
   });
 

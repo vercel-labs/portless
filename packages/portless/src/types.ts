@@ -1,5 +1,17 @@
 import type { LeaseConnection, LeaseResult } from "./idle-exit.js";
 
+/**
+ * Lazy start state recorded on a route. The proxy wakes the command through
+ * `controlPort` while it listens, then keeps answering a refused connection
+ * with a waiting response while the command boots.
+ */
+export interface LazyRouteInfo {
+  /** Loopback port of the owning run process's control server, while it listens. */
+  controlPort?: number;
+  /** Set while the started command has not accepted a connection yet. */
+  booting?: true;
+}
+
 /** Route info used by the proxy server to map hostnames to ports. */
 export interface RouteInfo {
   hostname: string;
@@ -21,6 +33,8 @@ export interface RouteInfo {
   worktreeRoot?: string;
   /** Checked-out git branch at registration. Absent outside git or on a detached HEAD. */
   branch?: string;
+  /** Present on a route whose command starts on its first request. */
+  lazy?: LazyRouteInfo;
 }
 
 /** Status codes for pages rendered directly by the proxy. */

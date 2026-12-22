@@ -28,6 +28,7 @@ import {
   isUnprivilegedEnvEnabled,
   isPortListening,
   isProxyRunning,
+  proxySupportsLazyRoutes,
   inspectProxy,
   toProxyStatus,
   reportHostsSync,
@@ -1910,5 +1911,54 @@ describe("spawnCommand", () => {
       exitSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+});
+
+describe("proxySupportsLazyRoutes", () => {
+  const servers: net.Server[] = [];
+
+  afterEach(async () => {
+    await Promise.all(
+      servers.splice(0).map(
+        (server) =>
+          new Promise<void>((resolve) => {
+            (server as http.Server).closeAllConnections?.();
+            server.close(() => resolve());
+          })
+      )
+    );
+  });
+
+  async function listen(
+    handler: (req: http.IncomingMessage, res: http.ServerResponse) => void
+  ): Promise<number> {
+    const server = http.createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return (server.address() as net.AddressInfo).port;
+  }
+
+  it("returns true when the proxy answers the capability header", async () => {
+    const port = await listen((_req, res) => {
+      res.writeHead(204, { "X-Portless-Lazy": "1" });
+      res.end();
+    });
+    await expect(proxySupportsLazyRoutes(port)).resolves.toBe(true);
+  });
+
+  it("returns false for a proxy without lazy support", async () => {
+    const port = await listen((_req, res) => {
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await expect(proxySupportsLazyRoutes(port)).resolves.toBe(false);
+  });
+
+  it("returns false when nothing listens", async () => {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const port = (probe.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    await expect(proxySupportsLazyRoutes(port)).resolves.toBe(false);
   });
 });

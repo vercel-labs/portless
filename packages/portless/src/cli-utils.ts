@@ -9,6 +9,7 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { execFileSync, execSync, spawn, type StdioOptions } from "node:child_process";
 import { HOSTS_SYNC_PATH, PORTLESS_HEADER } from "./proxy.js";
+import { LAZY_CAPABILITY_HEADER, LAZY_CAPABILITY_PATH } from "./lazy.js";
 import {
   DEFAULT_HTTP_REDIRECT_PORT,
   DEFAULT_TLD,
@@ -1041,6 +1042,37 @@ export function isProxyRunning(port: number, tls = false): Promise<boolean> {
       (res) => {
         res.resume();
         resolve(res.headers[PORTLESS_HEADER.toLowerCase()] === "1");
+      }
+    );
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.end();
+  });
+}
+
+/**
+ * Ask a running proxy whether its code supports lazy routes. Proxies started
+ * before lazy support answer without the capability header (or 404), so a
+ * caller can ask for a restart instead of registering a route nothing wakes.
+ */
+export function proxySupportsLazyRoutes(port: number, tls = false): Promise<boolean> {
+  return new Promise((resolve) => {
+    const requestFn = tls ? https.request : http.request;
+    const req = requestFn(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: LAZY_CAPABILITY_PATH,
+        method: "POST",
+        timeout: SOCKET_TIMEOUT_MS,
+        ...(tls ? { rejectUnauthorized: false } : {}),
+      },
+      (res) => {
+        res.resume();
+        resolve(res.headers[LAZY_CAPABILITY_HEADER.toLowerCase()] === "1");
       }
     );
     req.on("error", () => resolve(false));

@@ -4,6 +4,7 @@ import * as http2 from "node:http2";
 import * as net from "node:net";
 import type { ProxyPageContext, ProxyServerOptions, RouteInfo } from "./types.js";
 import { UpstreamPool } from "./upstream-pool.js";
+import { notifyLazyStart, LAZY_CAPABILITY_HEADER, LAZY_CAPABILITY_PATH } from "./lazy.js";
 import { isLoopbackPeer, parsePort } from "./utils.js";
 import { renderPage } from "./pages.js";
 import { LEASE_ACK, LEASE_HEADER, LEASE_PATH } from "./idle-exit.js";
@@ -152,6 +153,24 @@ function isAuthorizedDaemonRequest(
     isValidHostsSyncToken(hostsSyncToken) &&
     crypto.timingSafeEqual(Buffer.from(suppliedToken), Buffer.from(hostsSyncToken))
   );
+}
+
+/**
+ * Answer whether this proxy can wake lazy routes. It carries no state, so any
+ * loopback client may ask, and it stays outside the route table.
+ */
+function handleLazyCapabilityRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+  if (!isLoopbackPeer(req.socket.remoteAddress)) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("Forbidden");
+    return;
+  }
+  req.resume();
+  res.writeHead(204, {
+    [LAZY_CAPABILITY_HEADER]: "1",
+    "Cache-Control": "no-store",
+  });
+  res.end();
 }
 
 function handleHostsSyncRequest(
@@ -513,6 +532,10 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     }
 
     if (req.method === "POST" && isLoopbackAuthority(rawHost.toLowerCase())) {
+      if (req.url === LAZY_CAPABILITY_PATH) {
+        handleLazyCapabilityRequest(req, res);
+        return;
+      }
       if (req.url === HOSTS_SYNC_PATH) {
         handleHostsSyncRequest(req, res, onHostsSyncRequest, hostsSyncToken);
         return;
@@ -727,10 +750,25 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
             handleRequest(req, res, true);
             return;
           }
-          if (errWithCode.code !== "ABORT_ERR") {
+          // A lazy route whose command is still booting refuses connections
+          // until it binds. Starting it here covers the first request without
+          // waking the owner on every later one, and the refusal is a start in
+          // progress rather than a crash.
+          const starting = route.lazy !== undefined && errWithCode.code === "ECONNREFUSED";
+          if (starting && route.lazy) notifyLazyStart(route.lazy);
+          if (errWithCode.code !== "ABORT_ERR" && !starting) {
             onError(`Proxy error for ${getRequestHost(req)}: ${formatProxyError(err)}`);
           }
           if (!res.headersSent) {
+            if (starting) {
+              res.setHeader("Retry-After", "1");
+              sendError("starting", getRequestHost(req), {
+                status: 503,
+                message: "The app is starting on its first request. Retry in a moment.",
+                code: errWithCode.code,
+              });
+              return;
+            }
             const detail = isTlsError(errWithCode)
               ? "Could not connect to the target app over HTTPS. Check that it supports TLS on the configured port."
               : errWithCode.code === "ECONNREFUSED"
@@ -848,7 +886,10 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
 
     proxyReq.on("error", (err) => {
       if (socket.destroyed) return;
-      if ((err as NodeJS.ErrnoException).code !== "ABORT_ERR") {
+      const code = (err as NodeJS.ErrnoException).code;
+      // Wake a lazy app; the client's retry reaches it once it binds.
+      if (route.lazy !== undefined && code === "ECONNREFUSED") notifyLazyStart(route.lazy);
+      if (code !== "ABORT_ERR") {
         onError(`WebSocket proxy error for ${getRequestHost(req)}: ${formatProxyError(err)}`);
       }
       // A dead backend (ECONNREFUSED) or a malformed rejection (e.g. Next.js
@@ -1030,7 +1071,10 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
 
     proxyReq.on("error", (err) => {
       if (res.destroyed || req.stream.destroyed || req.stream.closed) return;
-      if ((err as NodeJS.ErrnoException).code !== "ABORT_ERR") {
+      const code = (err as NodeJS.ErrnoException).code;
+      // Wake a lazy app; the client's retry reaches it once it binds.
+      if (route.lazy !== undefined && code === "ECONNREFUSED") notifyLazyStart(route.lazy);
+      if (code !== "ABORT_ERR") {
         onError(`WebSocket proxy error for ${getRequestHost(compatReq)}: ${formatProxyError(err)}`);
       }
       if (!res.headersSent) {
