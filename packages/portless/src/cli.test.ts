@@ -2419,6 +2419,10 @@ describe("CLI", { timeout: 15_000 }, () => {
         ctx.skip();
       }
       const backendPort = (backend.address() as net.AddressInfo).port;
+      // Pin the proxy port. With HTTPS off the default is 80, and a Windows
+      // runner holds that port with System, so doctor reports a failure that
+      // has nothing to do with the route this test covers.
+      const proxyPort = await getFreePort();
       try {
         fs.writeFileSync(
           path.join(tmpDir, "routes.json"),
@@ -2433,11 +2437,16 @@ describe("CLI", { timeout: 15_000 }, () => {
         );
 
         const { status, stdout } = run(["doctor"], {
-          env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" },
+          env: {
+            PORTLESS_STATE_DIR: tmpDir,
+            PORTLESS_PORT: proxyPort.toString(),
+            PORTLESS_HTTPS: "0",
+          },
         });
 
         expect(status).toBe(0);
         expect(stdout).toContain("Routes: 1 active route");
+        expect(stdout).toContain("Summary: 0 failures");
         expect(stdout).not.toContain("but nothing is listening there");
       } finally {
         await new Promise<void>((resolve) => backend.close(() => resolve()));
