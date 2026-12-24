@@ -8,8 +8,8 @@
       "title": "portless | Named .localhost URLs for Development",
       "markdownTitle": "Getting Started",
       "description": "Replace port numbers with stable, named .localhost URLs. For humans and agents.",
-      "mdxSha256": "cbe59467db6d1c04116255d8d7954570ee05e8c117b875fc672131871fb66736",
-      "markdownBodySha256": "cbe59467db6d1c04116255d8d7954570ee05e8c117b875fc672131871fb66736",
+      "mdxSha256": "9901c32daf0e952047df1a75c12e2a10bdb086afe2873e075bc6fce06289ab4e",
+      "markdownBodySha256": "9901c32daf0e952047df1a75c12e2a10bdb086afe2873e075bc6fce06289ab4e",
       "ssr": [
         "Portless replaces port numbers with stable, named .localhost URLs for local development.",
         "npm install -g portless",
