@@ -27,6 +27,7 @@ import {
   explainUnsafeStateDir,
   isErrnoException,
   isProcessAlive as isPidAlive,
+  parseLoopbackAddress,
   requireStateDir,
 } from "./utils.js";
 
@@ -183,6 +184,11 @@ export function isValidUpstream(value: unknown): value is NonNullable<RouteInfo[
   return hostname.split(".").every((label) => /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i.test(label));
 }
 
+/** Runtime check for a stored loopback bind address: the exact form the proxy dials. */
+function isValidBindHost(value: unknown): value is string {
+  return typeof value === "string" && parseLoopbackAddress(value) === value;
+}
+
 /** Runtime check that a parsed JSON value is a valid RouteMapping. */
 function isValidRoute(value: unknown): value is RouteMapping {
   if (typeof value !== "object" || value === null) return false;
@@ -192,6 +198,7 @@ function isValidRoute(value: unknown): value is RouteMapping {
     typeof r.port === "number" &&
     typeof r.pid === "number" &&
     (!("upstream" in value) || isValidUpstream(r.upstream)) &&
+    (!("bindHost" in value) || isValidBindHost(r.bindHost)) &&
     (!("cwd" in value) || (typeof r.cwd === "string" && r.cwd.length > 0)) &&
     (!("worktreeRoot" in value) ||
       (typeof r.worktreeRoot === "string" && r.worktreeRoot.length > 0)) &&
@@ -562,6 +569,7 @@ export class RouteStore {
     range?: readonly [number, number];
     force?: boolean;
     upstream?: RouteInfo["upstream"];
+    bindHost?: string;
     cwd?: string;
     worktreeRoot?: string;
     branch?: string;
@@ -575,6 +583,10 @@ export class RouteStore {
     };
     if (upstream !== undefined && !isValidUpstream(upstream)) {
       throw new Error("Invalid upstream configuration");
+    }
+    const bindHost = input.bindHost;
+    if (bindHost !== undefined && !isValidBindHost(bindHost)) {
+      throw new Error("Invalid bind address");
     }
     const registerPort = (
       port: number,
@@ -654,6 +666,7 @@ export class RouteStore {
               registeredAt: Date.now(),
               ...origin,
               ...(upstream === undefined ? {} : { upstream }),
+              ...(bindHost === undefined ? {} : { bindHost }),
             });
           }
           routes.length = 0;

@@ -856,6 +856,56 @@ describe("CLI", { timeout: 15_000 }, () => {
       }
     });
 
+    it("includes bindHost in list text and JSON output when set", () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-list-bindhost-"));
+      try {
+        const options = { cwd: tmpDir, env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" } };
+        fs.writeFileSync(
+          path.join(tmpDir, "routes.json"),
+          JSON.stringify([
+            {
+              hostname: "a.localhost",
+              port: 4100,
+              bindHost: "127.0.0.2",
+              pid: 0,
+              registeredAt: 123,
+            },
+            {
+              hostname: "b.localhost",
+              port: 4100,
+              bindHost: "127.0.0.3",
+              pid: 0,
+              registeredAt: 123,
+            },
+            {
+              hostname: "c.localhost",
+              port: 4100,
+              bindHost: "::1",
+              pid: 0,
+              registeredAt: 123,
+            },
+          ])
+        );
+        const json = run(["list", "--json"], options);
+        const human = run(["list"], options);
+        expect(json.status).toBe(0);
+        expect(human.status).toBe(0);
+        const routes = JSON.parse(json.stdout).routes;
+        expect(
+          routes.map((r: { hostname: string; bindHost?: string }) => [r.hostname, r.bindHost])
+        ).toEqual([
+          ["a.localhost", "127.0.0.2"],
+          ["b.localhost", "127.0.0.3"],
+          ["c.localhost", "::1"],
+        ]);
+        expect(human.stdout).toContain("127.0.0.2:4100");
+        expect(human.stdout).toContain("127.0.0.3:4100");
+        expect(human.stdout).toContain("[::1]:4100");
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
     it("includes Tailscale service and NetBird URLs in JSON", () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-list-shares-"));
       try {
@@ -2406,6 +2456,54 @@ describe("CLI", { timeout: 15_000 }, () => {
       }
     });
 
+    it("finds a backend that listens only on the route's bind address", async (ctx) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-doctor-bind-"));
+      const backend = http.createServer((_req, res) => res.end("ok"));
+      const bound = await new Promise<boolean>((resolve) => {
+        backend.once("error", () => resolve(false));
+        backend.listen(0, "127.0.0.2", () => resolve(true));
+      });
+      // macOS runs without the 127.0.0.0/8 aliases configured until added.
+      if (!bound) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        ctx.skip();
+      }
+      const backendPort = (backend.address() as net.AddressInfo).port;
+      // Pin the proxy port. With HTTPS off the default is 80, and a Windows
+      // runner holds that port with System, so doctor reports a failure that
+      // has nothing to do with the route this test covers.
+      const proxyPort = await getFreePort();
+      try {
+        fs.writeFileSync(
+          path.join(tmpDir, "routes.json"),
+          JSON.stringify([
+            {
+              hostname: "api.localhost",
+              port: backendPort,
+              pid: process.pid,
+              bindHost: "127.0.0.2",
+            },
+          ])
+        );
+
+        const { status, stdout } = run(["doctor"], {
+          env: {
+            PORTLESS_STATE_DIR: tmpDir,
+            PORTLESS_PORT: proxyPort.toString(),
+            PORTLESS_HTTPS: "0",
+          },
+        });
+
+        expect(status).toBe(0);
+        expect(stdout).toContain("Routes: 1 active route");
+        expect(stdout).toContain("Summary: 0 failures");
+        expect(stdout).not.toContain("but nothing is listening there");
+      } finally {
+        await new Promise<void>((resolve) => backend.close(() => resolve()));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
     it("does not bypass doctor when PORTLESS=0 is set", () => {
       const { status, stderr } = run(["doctor", "typo"], {
         env: { PORTLESS: "0" },
@@ -3276,6 +3374,154 @@ describe("CLI", { timeout: 15_000 }, () => {
       expect(status).toBe(0);
       expect(stdout.trim()).toBe("ok");
     });
+  });
+
+  describe("--app-host flag", () => {
+    it("rejects a non-loopback address", () => {
+      const { status, stderr } = run(["run", "--app-host", "0.0.0.0", "echo", "ok"], {
+        env: { PORTLESS: "0" },
+      });
+      expect(status).toBe(2);
+      expect(stderr).toContain("Invalid app host");
+    });
+
+    it("rejects --app-host without a value", () => {
+      const { status, stderr } = run(["run", "--app-host"], { env: { PORTLESS: "0" } });
+      expect(status).toBe(2);
+      expect(stderr).toContain("--app-host requires");
+    });
+
+    it("refuses to share an app that binds another loopback address", () => {
+      const state = fs.mkdtempSync(path.join(os.tmpdir(), "portless-app-host-share-"));
+      try {
+        const { status, stderr } = run(
+          ["run", "--app-host", "127.0.0.2", "--tailscale", "echo", "ok"],
+          {
+            env: {
+              PORTLESS_STATE_DIR: state,
+              PORTLESS_HTTPS: "0",
+              PORTLESS_PORT: "1",
+            },
+          }
+        );
+        expect(status).toBe(1);
+        expect(stderr).toContain("--app-host cannot be combined with");
+        expect(stderr).not.toContain("Running:");
+      } finally {
+        fs.rmSync(state, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses a proxy started by an older portless and asks for a restart", async () => {
+      const state = fs.mkdtempSync(path.join(os.tmpdir(), "portless-app-host-old-proxy-"));
+      let proxyChild: ReturnType<typeof spawn> | undefined;
+      try {
+        const proxy = await startMockProxy(state);
+        proxyChild = proxy.child;
+        // Let the state directory own the mock proxy, as the real one would.
+        fs.writeFileSync(path.join(state, "proxy.port"), String(proxy.port));
+        const env = {
+          PORTLESS_STATE_DIR: state,
+          PORTLESS_HTTPS: "0",
+          PORTLESS_PORT: String(proxy.port),
+        };
+
+        const refused = run(["run", "--app-host", "127.0.0.2", "echo", "ok"], { env });
+        expect(refused.status).toBe(1);
+        expect(refused.stderr).toContain("predates routes on another loopback address");
+        expect(refused.stderr).toContain("portless proxy stop && portless proxy start");
+        expect(refused.stderr).not.toContain("Running:");
+
+        // The default address needs no capability, so it stays allowed.
+        const allowed = run(["run", "--app-host", "127.0.0.1", "echo", "ok"], { env });
+        expect(allowed.stderr).not.toContain("predates routes");
+      } finally {
+        if (proxyChild) await stopChild(proxyChild);
+        fs.rmSync(state, { recursive: true, force: true });
+      }
+    });
+
+    it("routes an app bound to 127.0.0.2 by setting HOST and dialing it (issue #376)", async (ctx) => {
+      const canBind = await new Promise<boolean>((resolve) => {
+        const probe = http.createServer();
+        probe.once("error", () => resolve(false));
+        probe.listen(0, "127.0.0.2", () => probe.close(() => resolve(true)));
+      });
+      // macOS runs without the 127.0.0.0/8 aliases configured until added.
+      if (!canBind) ctx.skip();
+
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "portless-app-host-root-"));
+      const state = fs.mkdtempSync(path.join(os.tmpdir(), "portless-app-host-state-"));
+      const proxyPort = await getFreePort();
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        PORTLESS_STATE_DIR: state,
+        PORTLESS_HTTPS: "0",
+        PORTLESS_PORT: String(proxyPort),
+        NO_COLOR: "1",
+      };
+      for (const key of Object.keys(env)) {
+        if (key.startsWith("npm_") || key.startsWith("PNPM_")) delete env[key];
+      }
+      fs.writeFileSync(
+        path.join(root, "server.cjs"),
+        'const http=require("node:http");const host=process.env.HOST;http.createServer((q,r)=>r.end("host="+host)).listen(Number(process.env.PORT),host);\n'
+      );
+      const child = spawn(
+        process.execPath,
+        [CLI_PATH, "extra", "--app-host", "127.0.0.2", "node", "server.cjs"],
+        { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] }
+      );
+      let output = "";
+      child.stdout?.on("data", (chunk) => (output += chunk.toString()));
+      child.stderr?.on("data", (chunk) => (output += chunk.toString()));
+      try {
+        let body = "";
+        for (let attempt = 0; attempt < 80; attempt++) {
+          const response = await new Promise<{ status: number; body: string } | null>((resolve) => {
+            const req = http.request(
+              {
+                hostname: "127.0.0.1",
+                port: proxyPort,
+                path: "/",
+                method: "GET",
+                timeout: 1_000,
+                headers: { host: "extra.localhost", accept: "text/plain" },
+              },
+              (res) => {
+                let text = "";
+                res.on("data", (chunk) => (text += chunk));
+                res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+              }
+            );
+            req.on("error", () => resolve(null));
+            req.on("timeout", () => {
+              req.destroy();
+              resolve(null);
+            });
+            req.end();
+          });
+          if (response?.status === 200) {
+            body = response.body;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        expect(body, output).toBe("host=127.0.0.2");
+        const saved = JSON.parse(fs.readFileSync(path.join(state, "routes.json"), "utf-8"));
+        expect(saved[0].bindHost).toBe("127.0.0.2");
+      } finally {
+        await stopChild(child);
+        run(["proxy", "stop", "--port", String(proxyPort)], { env });
+        for (const dir of [root, state]) {
+          try {
+            fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+          } catch {
+            // Windows can keep the directory busy briefly after the child exits.
+          }
+        }
+      }
+    }, 30_000);
   });
 
   describe("alias subcommand", () => {

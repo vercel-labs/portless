@@ -26,8 +26,13 @@ import {
   getRiskyTldReason,
   isHttpsEnvDisabled,
   isUnprivilegedEnvEnabled,
+  appHostUnavailableHint,
+  checkAppHostBindable,
+  findSelfDaemonizedListener,
   isPortListening,
   isProxyRunning,
+  probeBindAddress,
+  proxySupportsRouteBindHost,
   inspectProxy,
   toProxyStatus,
   reportHostsSync,
@@ -244,6 +249,28 @@ describe("isPortListening", () => {
     expect(await isPortListening(addr.port)).toBe(true);
   });
 
+  it("probes only the route's bind address when one is given", async (ctx) => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    const bound = await new Promise<boolean>((resolve) => {
+      server.once("error", () => resolve(false));
+      server.listen(0, "127.0.0.2", () => resolve(true));
+    });
+    // macOS runs without the 127.0.0.0/8 aliases configured until added.
+    if (!bound) return ctx.skip();
+    servers.push(server);
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("no addr");
+
+    expect(await isPortListening(addr.port, "127.0.0.2")).toBe(true);
+    expect(await isPortListening(addr.port, "127.0.0.1")).toBe(false);
+    expect(await findSelfDaemonizedListener(addr.port, undefined, 200, true, "127.0.0.1")).toBe(
+      null
+    );
+    expect(await findSelfDaemonizedListener(addr.port, undefined, 200, true, "127.0.0.2")).toBe(
+      process.pid
+    );
+  });
+
   it("cancels an unfinished probe after its short deadline", async () => {
     vi.useFakeTimers();
     const cancel = vi.fn();
@@ -265,6 +292,109 @@ describe("isPortListening", () => {
       connect.mockRestore();
       vi.useRealTimers();
     }
+  });
+});
+
+describe("proxySupportsRouteBindHost", () => {
+  const servers: http.Server[] = [];
+
+  afterEach(async () => {
+    for (const server of servers) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    servers.length = 0;
+  });
+
+  async function serve(handler: http.RequestListener): Promise<number> {
+    const server = http.createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return (server.address() as net.AddressInfo).port;
+  }
+
+  it("accepts a proxy that names route-bind-host", async () => {
+    const port = await serve((_req, res) => {
+      res.setHeader("X-Portless", "1");
+      res.setHeader("X-Portless-Capabilities", "route-bind-host");
+      res.end();
+    });
+    expect(await proxySupportsRouteBindHost(port)).toBe(true);
+  });
+
+  it("rejects a proxy that predates the capability", async () => {
+    const port = await serve((_req, res) => {
+      res.setHeader("X-Portless", "1");
+      res.end();
+    });
+    expect(await proxySupportsRouteBindHost(port)).toBe(false);
+  });
+
+  it("rejects a proxy that names other capabilities only", async () => {
+    const port = await serve((_req, res) => {
+      res.setHeader("X-Portless-Capabilities", "something-else");
+      res.end();
+    });
+    expect(await proxySupportsRouteBindHost(port)).toBe(false);
+  });
+
+  it("reports no support when nothing answers", async () => {
+    expect(await proxySupportsRouteBindHost(19877)).toBe(false);
+  });
+});
+
+describe("probeBindAddress", () => {
+  it("accepts an address this machine can bind", async () => {
+    expect(await probeBindAddress("127.0.0.1")).toEqual({ ok: true });
+  });
+
+  it("reports an address the machine does not own", async () => {
+    // 192.0.2.1 is TEST-NET-1: a bind fails with EADDRNOTAVAIL everywhere.
+    const result = await probeBindAddress("192.0.2.1");
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ code: expect.stringMatching(/EADDRNOTAVAIL|EAFNOSUPPORT/) });
+  });
+});
+
+describe("checkAppHostBindable", () => {
+  it("returns null for an address this machine can bind", async () => {
+    expect(await checkAppHostBindable("127.0.0.1")).toBeNull();
+  });
+
+  it("returns the macOS alias lines for an address the machine does not own", async () => {
+    // 192.0.2.1 is TEST-NET-1: a bind fails with EADDRNOTAVAIL everywhere.
+    const problem = await checkAppHostBindable("192.0.2.1", "darwin");
+    expect(problem).toMatchObject({
+      code: expect.stringMatching(/EADDRNOTAVAIL|EAFNOSUPPORT/),
+      lines: [
+        "Add 192.0.2.1 to the loopback interface, then run the command again:",
+        "  sudo ifconfig lo0 alias 192.0.2.1 up",
+      ],
+    });
+  });
+
+  it("returns the generic line on other platforms", async () => {
+    const problem = await checkAppHostBindable("192.0.2.1", "linux");
+    expect(problem).toMatchObject({
+      lines: ["Choose a loopback address this machine can bind, such as 127.0.0.1."],
+    });
+  });
+});
+
+describe("appHostUnavailableHint", () => {
+  it("names the loopback alias command on macOS", () => {
+    expect(appHostUnavailableHint("127.0.0.2", "darwin")).toEqual([
+      "Add 127.0.0.2 to the loopback interface, then run the command again:",
+      "  sudo ifconfig lo0 alias 127.0.0.2 up",
+    ]);
+  });
+
+  it("suggests 127.0.0.1 where no alias is needed", () => {
+    expect(appHostUnavailableHint("127.0.0.2", "linux")).toEqual([
+      "Choose a loopback address this machine can bind, such as 127.0.0.1.",
+    ]);
+    expect(appHostUnavailableHint("::1", "darwin")).toEqual([
+      "Choose a loopback address this machine can bind, such as 127.0.0.1.",
+    ]);
   });
 });
 

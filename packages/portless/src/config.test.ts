@@ -6,6 +6,7 @@ import {
   loadConfig,
   resolveAppConfig,
   resolveAppAllocation,
+  resolveAppHost,
   resolveScript,
   resolveScriptCommand,
   scriptRunCommand,
@@ -325,6 +326,24 @@ describe("loadConfig validation", () => {
   it("throws when appPort is a string", () => {
     fs.writeFileSync(path.join(tmpDir, "portless.json"), JSON.stringify({ appPort: "3000" }));
     expect(() => loadConfig(tmpDir)).toThrow(ConfigValidationError);
+  });
+
+  it("accepts a loopback appHost and rejects any other address", () => {
+    fs.writeFileSync(path.join(tmpDir, "portless.json"), JSON.stringify({ appHost: "127.0.0.2" }));
+    expect(loadConfig(tmpDir)?.config.appHost).toBe("127.0.0.2");
+
+    for (const appHost of ["0.0.0.0", "localhost", "192.168.1.4", "", "::2"]) {
+      fs.writeFileSync(path.join(tmpDir, "portless.json"), JSON.stringify({ appHost }));
+      expect(() => loadConfig(tmpDir), appHost).toThrow(ConfigValidationError);
+    }
+  });
+
+  it("rejects a non-loopback appHost in an apps entry", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "portless.json"),
+      JSON.stringify({ apps: { "packages/web": { appHost: "10.0.0.2" } } })
+    );
+    expect(() => loadConfig(tmpDir)).toThrow(/"apps\.packages\/web\.appHost"/);
   });
 
   it("throws when apps entry is not an object", () => {
@@ -765,6 +784,17 @@ describe("resolveAppConfig", () => {
     });
   });
 
+  it("passes appHost through in single-app mode and per apps entry", () => {
+    const single: PortlessConfig = { name: "myapp", appHost: "127.0.0.2" };
+    expect(resolveAppConfig(single, "/repo", "/repo").appHost).toBe("127.0.0.2");
+    expect(resolveAppConfig({ name: "myapp" }, "/repo", "/repo").appHost).toBeUndefined();
+
+    const monorepo: PortlessConfig = { apps: { "apps/api": { appHost: "127.0.0.5" } } };
+    expect(resolveAppConfig(monorepo, "/repo", "/repo/apps/api").appHost).toBe("127.0.0.5");
+    // A top-level appHost is single-app only, like name and appPort.
+    expect(resolveAppConfig(monorepo, "/repo", "/repo/apps/web").appHost).toBeUndefined();
+  });
+
   it("keeps strategy and range keys out when nothing sets them", () => {
     const config: PortlessConfig = { apps: { "apps/web": { name: "web" } } };
     expect(resolveAppConfig(config, "/repo", "/repo/apps/web")).toStrictEqual({ name: "web" });
@@ -845,6 +875,40 @@ describe("resolveAppAllocation", () => {
     for (const [env, message] of cases) {
       expect(() => resolveAppAllocation(undefined, env), JSON.stringify(env)).toThrow(message);
     }
+  });
+});
+
+describe("resolveAppHost", () => {
+  const noEnv: NodeJS.ProcessEnv = {};
+
+  it("returns undefined when nothing sets a bind address", () => {
+    expect(resolveAppHost(undefined, undefined, noEnv)).toBeUndefined();
+    expect(resolveAppHost(undefined, {}, noEnv)).toBeUndefined();
+    expect(resolveAppHost(undefined, undefined, { PORTLESS_APP_HOST: "   " })).toBeUndefined();
+  });
+
+  it("prefers the flag, then the environment, then config", () => {
+    const config = { appHost: "127.0.0.3" };
+    expect(resolveAppHost("127.0.0.2", config, { PORTLESS_APP_HOST: "127.0.0.4" })).toBe(
+      "127.0.0.2"
+    );
+    expect(resolveAppHost(undefined, config, { PORTLESS_APP_HOST: " 127.0.0.4 " })).toBe(
+      "127.0.0.4"
+    );
+    expect(resolveAppHost(undefined, config, noEnv)).toBe("127.0.0.3");
+    expect(resolveAppHost(undefined, undefined, { PORTLESS_APP_HOST: "::1" })).toBe("::1");
+  });
+
+  it("names the source of an invalid address", () => {
+    expect(() => resolveAppHost("0.0.0.0", undefined, noEnv)).toThrow(
+      /Invalid app host .*--app-host/
+    );
+    expect(() => resolveAppHost(undefined, undefined, { PORTLESS_APP_HOST: "localhost" })).toThrow(
+      /Invalid app host .*PORTLESS_APP_HOST/
+    );
+    expect(() => resolveAppHost(undefined, { appHost: "10.0.0.2" }, noEnv)).toThrow(
+      /Invalid app host .*appHost/
+    );
   });
 });
 

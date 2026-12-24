@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isReservedEnvVarName, isValidEnvVarName } from "./child-env.js";
+import { parseLoopbackAddress } from "./utils.js";
 import { findWorkspaceRoot } from "./workspace.js";
 
 export class ConfigValidationError extends Error {
@@ -36,6 +37,8 @@ export interface AppConfig {
   appPort?: number;
   appPortStrategy?: AppPortStrategy;
   appPortRange?: [number, number];
+  /** Loopback address the app binds to (default: 127.0.0.1), e.g. "127.0.0.2". */
+  appHost?: string;
   proxy?: boolean;
   portVar?: string;
   hostVar?: string;
@@ -204,6 +207,7 @@ export function resolveAppConfig(
     appPort: config.appPort,
     appPortStrategy: config.appPortStrategy,
     appPortRange: config.appPortRange,
+    appHost: config.appHost,
     proxy: config.proxy,
     portVar: config.portVar,
     hostVar: config.hostVar,
@@ -280,6 +284,31 @@ export function resolveAppAllocation(
   const port = envPort ?? config?.appPort;
   if (port !== undefined) allocation.port = port;
   return allocation;
+}
+
+/**
+ * Resolve the loopback address an app binds to, from a validated flag value,
+ * `PORTLESS_APP_HOST`, or config `appHost`, in that order. Returns undefined
+ * when none is set, which keeps the default 127.0.0.1 behavior.
+ */
+export function resolveAppHost(
+  override: string | undefined,
+  config?: Pick<AppConfig, "appHost"> | null,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const rawEnv = typeof env.PORTLESS_APP_HOST === "string" ? env.PORTLESS_APP_HOST.trim() : "";
+  const fromEnv = rawEnv === "" ? undefined : rawEnv;
+  const value = override ?? fromEnv ?? config?.appHost;
+  if (value === undefined) return undefined;
+  const source =
+    override !== undefined ? "--app-host" : fromEnv ? "PORTLESS_APP_HOST" : '"appHost"';
+  const address = parseLoopbackAddress(value);
+  if (address === null) {
+    throw new Error(
+      `Invalid app host from ${source}: "${value}". Use a loopback address, an IPv4 address in 127.0.0.0/8 such as 127.0.0.2, or ::1.`
+    );
+  }
+  return address;
 }
 
 /**
@@ -538,6 +567,7 @@ const APP_KEYS = [
   "appPort",
   "appPortStrategy",
   "appPortRange",
+  "appHost",
   "proxy",
   "portVar",
   "hostVar",
@@ -593,6 +623,7 @@ function validateConfig(config: unknown, configPath: string): asserts config is 
 
   validateEnvVarFields(obj, undefined, configPath);
   validateAppPortKeys(obj, "", configPath);
+  validateAppHostKey(obj, "", configPath);
 
   if (obj.worktree !== undefined) validateWorktreeConfig(obj.worktree, "worktree", configPath);
 
@@ -646,6 +677,7 @@ function validateAppConfig(obj: Record<string, unknown>, prefix: string, configP
 
   validateEnvVarFields(obj, prefix, configPath);
   validateAppPortKeys(obj, `${prefix}.`, configPath);
+  validateAppHostKey(obj, `${prefix}.`, configPath);
 
   if (obj.worktree !== undefined) {
     validateWorktreeConfig(obj.worktree, `${prefix}.worktree`, configPath);
@@ -696,6 +728,22 @@ function validateAppPortKeys(
         `"${label("appPortRange")}" in ${configPath} must have min <= max.`
       );
     }
+  }
+}
+
+/** Validate config `appHost`: a loopback bind address, in the form the router dials. */
+function validateAppHostKey(
+  obj: Record<string, unknown>,
+  prefix: string,
+  configPath: string
+): void {
+  if (obj.appHost === undefined) return;
+  const label = `${prefix}appHost`;
+  const value = obj.appHost;
+  if (typeof value !== "string" || parseLoopbackAddress(value) !== value) {
+    throw new ConfigValidationError(
+      `"${label}" in ${configPath} must be a loopback address, an IPv4 address in 127.0.0.0/8 such as "127.0.0.2", or "::1".`
+    );
   }
 }
 

@@ -74,6 +74,10 @@ portless docs.myapp next dev
       <td>Use a fixed port for the app instead of auto-assignment. Also configurable via `PORTLESS_APP_PORT` or `portless.json`. A monorepo run refuses `PORTLESS_APP_PORT` when several proxied apps would start; set a per-app `appPort` instead.</td>
     </tr>
     <tr>
+      <td>`--app-host <address>`</td>
+      <td>Bind the app to a loopback address other than `127.0.0.1`, such as `127.0.0.2` or `::1`. Portless sets `HOST`, injects the framework host flag, and the proxy dials that address. Also configurable via `PORTLESS_APP_HOST` or `appHost` in `portless.json`. macOS configures only `127.0.0.1` by default: add another address to the loopback interface first with `sudo ifconfig lo0 alias 127.0.0.2 up`, and portless stops with that command when the address is unavailable. Restart a proxy started by an older portless, because it dials `127.0.0.1` only. Sharing flags need `127.0.0.1`, so portless refuses them together with a non-default address.</td>
+    </tr>
+    <tr>
       <td>`--quiet`</td>
       <td>Hide the banner, proxy running status, name, hostname, prefix, assigned port, and `Running:` line. App URLs, warnings, errors, proxy startup output, and monorepo URL tables remain visible. Also configurable with `PORTLESS_QUIET=1`.</td>
     </tr>

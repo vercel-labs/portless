@@ -1561,16 +1561,27 @@ export function prepareCommandForPort(
 
 export type CommandRuntime = "bun-native" | "default";
 
+/** Address an app binds to when portless controls its host and the user names none. */
+export const DEFAULT_APP_HOST = "127.0.0.1";
+
 export interface BindHostInput {
   framework: string | null;
   runtime: CommandRuntime;
   lanMode: boolean;
+  /** Loopback address the app should bind to instead of the default 127.0.0.1. */
+  appHost?: string;
 }
 
-export function bindHostFor({ framework, runtime, lanMode }: BindHostInput): string | undefined {
+export function bindHostFor({
+  framework,
+  runtime,
+  lanMode,
+  appHost,
+}: BindHostInput): string | undefined {
+  if (appHost !== undefined) return appHost;
   if (runtime === "bun-native") return undefined;
   if (framework === "expo" && lanMode) return undefined;
-  return "127.0.0.1";
+  return DEFAULT_APP_HOST;
 }
 
 function usesBunNative(argv: readonly string[]): boolean {
@@ -1777,6 +1788,7 @@ const PORTLESS_VALUE_FLAGS = new Set([
   "--port-var",
   "--host-var",
   "--app-port",
+  "--app-host",
   "--tailscale-port",
   ...PROCESS_TUNNEL_VALUE_FLAGS,
 ]);
