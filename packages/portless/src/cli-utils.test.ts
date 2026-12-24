@@ -28,6 +28,7 @@ import {
   isUnprivilegedEnvEnabled,
   appHostUnavailableHint,
   checkAppHostBindable,
+  findSelfDaemonizedListener,
   isPortListening,
   isProxyRunning,
   probeBindAddress,
@@ -262,6 +263,12 @@ describe("isPortListening", () => {
 
     expect(await isPortListening(addr.port, "127.0.0.2")).toBe(true);
     expect(await isPortListening(addr.port, "127.0.0.1")).toBe(false);
+    expect(await findSelfDaemonizedListener(addr.port, undefined, 200, true, "127.0.0.1")).toBe(
+      null
+    );
+    expect(await findSelfDaemonizedListener(addr.port, undefined, 200, true, "127.0.0.2")).toBe(
+      process.pid
+    );
   });
 
   it("cancels an unfinished probe after its short deadline", async () => {

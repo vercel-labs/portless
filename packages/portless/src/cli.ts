@@ -869,13 +869,15 @@ async function transferRoutesToDaemon(
   port: number,
   processGroupId: number | undefined,
   preexistingPid: number | null,
-  exitedCleanly: boolean
+  exitedCleanly: boolean,
+  bindHost?: string
 ): Promise<void> {
   const listenerPid = await findSelfDaemonizedListener(
     port,
     processGroupId,
     EXIT_TIMEOUT_MS,
-    exitedCleanly
+    exitedCleanly,
+    bindHost
   );
   if (listenerPid === null || listenerPid === preexistingPid) return;
   let transferred = false;
@@ -895,8 +897,8 @@ async function transferRoutesToDaemon(
 }
 
 /** PID already listening on a port before a command is spawned, if any. */
-async function findPreexistingListener(port: number): Promise<number | null> {
-  return (await isPortListening(port)) ? findPidOnPort(port) : null;
+async function findPreexistingListener(port: number, host?: string): Promise<number | null> {
+  return (await isPortListening(port, host)) ? findPidOnPort(port) : null;
 }
 
 /** Warn on this terminal if a route it registered will not resolve. Issue #364. */
@@ -1681,6 +1683,7 @@ type RouteView = Pick<
   RouteMapping,
   | "hostname"
   | "port"
+  | "bindHost"
   | "pid"
   | "registeredAt"
   | "upstream"
@@ -1702,6 +1705,7 @@ function toRouteView(route: RouteMapping, proxyPort: number, tls: boolean): Rout
     hostname: route.hostname,
     url: formatUrl(route.hostname, proxyPort, tls),
     port: route.port,
+    ...(route.bindHost ? { bindHost: route.bindHost } : {}),
     pid: route.pid,
     registeredAt: route.registeredAt,
     ...(route.upstream ? { upstream: route.upstream } : {}),
@@ -1740,9 +1744,14 @@ function listRoutes(store: RouteStore, proxyPort: number, tls: boolean, json: bo
   for (const route of routes) {
     const url = formatUrl(route.hostname, proxyPort, tls);
     const upstream = route.upstream;
+    const displayHost = route.bindHost
+      ? route.bindHost.includes(":")
+        ? `[${route.bindHost}]`
+        : route.bindHost
+      : "localhost";
     const endpoint = upstream
-      ? `${upstream.tls ? "https" : "http"}://localhost:${route.port}`
-      : `localhost:${route.port}`;
+      ? `${upstream.tls ? "https" : "http"}://${displayHost}:${route.port}`
+      : `${displayHost}:${route.port}`;
     const label = route.pid === 0 ? "(alias)" : `(pid ${route.pid})`;
     const uptime = route.pid === 0 ? null : formatUptime(route.registeredAt, Date.now());
     console.log(
@@ -2495,7 +2504,7 @@ async function runApp(
   );
   reporter.status(chalk.gray(`Running: ${built.display} ${prepared.args.join(" ")}\n`));
 
-  const preexistingListener = await findPreexistingListener(port);
+  const preexistingListener = await findPreexistingListener(port, appHost);
 
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.once(signal, () => (stoppingTunnels = true));
@@ -2518,7 +2527,15 @@ async function runApp(
     noStdin,
     env: { ...childBaseEnv, ...built.env },
     onExit: (childPid, code) =>
-      transferRoutesToDaemon(store, hostnames, port, childPid, preexistingListener, code === 0),
+      transferRoutesToDaemon(
+        store,
+        hostnames,
+        port,
+        childPid,
+        preexistingListener,
+        code === 0,
+        appHost
+      ),
     onSpawn: (pid) => {
       const childStartTime = getProcessStartTime(pid) ?? undefined;
       for (const host of hostnames) {
@@ -6085,7 +6102,8 @@ async function spawnProxiedApp(
     env = { ...baseEnv, ...built.env };
   }
 
-  const preexistingListener = appPort === undefined ? null : await findPreexistingListener(appPort);
+  const preexistingListener =
+    appPort === undefined ? null : await findPreexistingListener(appPort, app.bindHost);
   const child = spawnChild(spawnArgs, {
     env,
     cwd: app.pkg.dir,
@@ -6138,7 +6156,8 @@ async function spawnProxiedApp(
           appPort,
           child.pid,
           preexistingListener,
-          code === 0
+          code === 0,
+          app.bindHost
         );
       });
     });

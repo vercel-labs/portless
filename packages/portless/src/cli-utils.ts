@@ -1497,11 +1497,12 @@ export async function findSelfDaemonizedListener(
   port: number,
   processGroupId: number | undefined,
   timeoutMs: number,
-  exitedCleanly = false
+  exitedCleanly = false,
+  host?: string
 ): Promise<number | null> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (await isPortListening(port)) {
+    if (await isPortListening(port, host)) {
       const pid = findPidOnPort(port);
       if (pid !== null) return pid;
     }

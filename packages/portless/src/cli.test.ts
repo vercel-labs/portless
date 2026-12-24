@@ -856,6 +856,56 @@ describe("CLI", { timeout: 15_000 }, () => {
       }
     });
 
+    it("includes bindHost in list text and JSON output when set", () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-list-bindhost-"));
+      try {
+        const options = { cwd: tmpDir, env: { PORTLESS_STATE_DIR: tmpDir, PORTLESS_HTTPS: "0" } };
+        fs.writeFileSync(
+          path.join(tmpDir, "routes.json"),
+          JSON.stringify([
+            {
+              hostname: "a.localhost",
+              port: 4100,
+              bindHost: "127.0.0.2",
+              pid: 0,
+              registeredAt: 123,
+            },
+            {
+              hostname: "b.localhost",
+              port: 4100,
+              bindHost: "127.0.0.3",
+              pid: 0,
+              registeredAt: 123,
+            },
+            {
+              hostname: "c.localhost",
+              port: 4100,
+              bindHost: "::1",
+              pid: 0,
+              registeredAt: 123,
+            },
+          ])
+        );
+        const json = run(["list", "--json"], options);
+        const human = run(["list"], options);
+        expect(json.status).toBe(0);
+        expect(human.status).toBe(0);
+        const routes = JSON.parse(json.stdout).routes;
+        expect(
+          routes.map((r: { hostname: string; bindHost?: string }) => [r.hostname, r.bindHost])
+        ).toEqual([
+          ["a.localhost", "127.0.0.2"],
+          ["b.localhost", "127.0.0.3"],
+          ["c.localhost", "::1"],
+        ]);
+        expect(human.stdout).toContain("127.0.0.2:4100");
+        expect(human.stdout).toContain("127.0.0.3:4100");
+        expect(human.stdout).toContain("[::1]:4100");
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
     it("includes Tailscale service and NetBird URLs in JSON", () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-list-shares-"));
       try {
