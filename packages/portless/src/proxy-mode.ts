@@ -393,6 +393,17 @@ export function isMdnsAnnouncedHostname(hostname: string, tlds: readonly string[
   return matchedTld(hostname, tlds) === "local";
 }
 
+/** The TLDs PORTLESS_TLD asks for, or undefined when it is unset or invalid. */
+export function requestedTldsFromEnv(): string[] | undefined {
+  const raw = process.env.PORTLESS_TLD?.trim();
+  if (!raw) return undefined;
+  try {
+    return parseTldList(raw, "PORTLESS_TLD");
+  } catch {
+    return undefined;
+  }
+}
+
 /** Lead with the requested TLDs that the proxy serves, then append the rest in proxy order. */
 export function selectAppTlds(
   proxyTlds: readonly string[],
