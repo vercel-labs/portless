@@ -62,7 +62,6 @@ import {
 } from "./lan.js";
 import {
   generateHostsSyncToken,
-  readHostsSyncToken,
   removeHostsSyncToken,
   writeHostsSyncToken,
 } from "./hosts-sync-auth.js";
@@ -211,13 +210,20 @@ import {
   needsManagedCaTrust,
   parseProxyEnvRequest,
   resolveProxyMode,
+  requestedTldsFromEnv,
   selectAppTlds,
   stickyDisableEnv,
   usesManagedCa,
   type ProxyStartRequest,
   type ResolvedProxyMode,
 } from "./proxy-mode.js";
-import { MAX_LEASES, createIdleExitTracker, holdProxyLease } from "./idle-exit.js";
+import {
+  MAX_LEASES,
+  acquireProxyLease,
+  createIdleExitTracker,
+  leaseTargetOf,
+  type ProxyLeaseTarget,
+} from "./idle-exit.js";
 import { openTrustedStateDir, type TrustedStateDir, withEnsuredStateDir } from "./state-dir.js";
 import {
   attemptCATrustRemovalForCleanup,
@@ -510,17 +516,6 @@ function formatProxyStartCommand(
     return `${envOverrides.map((entry) => `$env:${entry}`).join("; ")}; ${baseCommand}`;
   }
   return `${needsSudo ? "sudo env " : ""}${envOverrides.join(" ")} ${baseCommand}`;
-}
-
-/** The TLDs PORTLESS_TLD asks for, or undefined when it is unset or invalid. */
-function requestedTldsFromEnv(): string[] | undefined {
-  const raw = process.env.PORTLESS_TLD?.trim();
-  if (!raw) return undefined;
-  try {
-    return parseTldList(raw, "PORTLESS_TLD");
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -1814,23 +1809,10 @@ function failLeaseLimit(): never {
  * false when the caller should start a fresh proxy because the one answering
  * is shutting down and no longer usable.
  */
-async function acquireProxyLease(
-  inspection: Pick<ProxyInspection, "port" | "settings" | "stateDir">
-): Promise<boolean> {
-  if (inspection.stateDir === null || inspection.settings.idleExit === 0) return true;
-  for (let attempt = 0; attempt < 60; attempt++) {
-    if (attempt > 0) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      if (!(await isProxyRunning(inspection.port))) return false;
-    }
-    const token = readHostsSyncToken(inspection.stateDir);
-    if (!token) return true;
-    const lease = await holdProxyLease(inspection.port, inspection.settings.tls, token);
-    if (lease === "full") failLeaseLimit();
-    if (lease === "unreachable") return false;
-    if (lease !== "closing") return true;
-  }
-  return false;
+async function leaseRunningProxy(target: ProxyLeaseTarget): Promise<boolean> {
+  const lease = await acquireProxyLease(target, (port) => isProxyRunning(port));
+  if (lease.kind === "full") failLeaseLimit();
+  return lease.kind !== "restart";
 }
 
 /**
@@ -1840,7 +1822,7 @@ async function acquireProxyLease(
 async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsureProxyResult> {
   let inspection = await inspectProxy();
   if (inspection.running) {
-    if (await acquireProxyLease(inspection)) {
+    if (await leaseRunningProxy(leaseTargetOf(inspection))) {
       return { started: false };
     }
     inspection = await inspectProxy();
@@ -1855,7 +1837,7 @@ async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsurePro
       ? inspection
       : await inspectProxy({ port: startMode.port, request: desired.request });
   if (targetCheck.running) {
-    if (await acquireProxyLease(targetCheck)) {
+    if (await leaseRunningProxy(leaseTargetOf(targetCheck))) {
       return { started: true, state: await discoverState() };
     }
   } else if (targetCheck.occupantIsPortless !== null) {
@@ -1933,12 +1915,12 @@ async function ensureProxyRunning(desired: ProxyDesiredState): Promise<EnsurePro
     return { started: false };
   }
 
-  if (discovered.idleExit > 0) {
-    const token = readHostsSyncToken(discovered.dir);
-    if (token && (await holdProxyLease(discovered.port, discovered.tls, token)) === "full") {
-      failLeaseLimit();
-    }
-  }
+  await leaseRunningProxy({
+    port: discovered.port,
+    tls: discovered.tls,
+    idleExit: discovered.idleExit,
+    stateDir: discovered.dir,
+  });
   return { started: true, state: discovered };
 }
 
