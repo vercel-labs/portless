@@ -1110,22 +1110,22 @@ describe("RouteStore", () => {
     it("does not reuse a retained Tailscale port when the safe range is exhausted", async () => {
       store.ensureDir();
       const shared = { ...staleRoute, port: 4000 };
-      const aliases = Array.from({ length: 999 }, (_, i) => ({
-        hostname: `alias-${4001 + i}.localhost`,
-        port: 4001 + i,
-        pid: 0,
-      }));
-      writeRoutes([shared, ...aliases]);
+      const alias = { hostname: "alias.localhost", port: 4001, pid: 0 };
+      writeRoutes([shared, alias]);
       const random = vi.spyOn(Math, "random").mockReturnValue(0);
       try {
         await expect(
-          store.register({ hostnames: ["private.localhost"], pid: process.pid })
+          store.register({
+            hostnames: ["private.localhost"],
+            pid: process.pid,
+            range: [shared.port, alias.port],
+          })
         ).rejects.toThrow("No free port found");
-        expect(readRaw()).toEqual([shared, ...aliases]);
+        expect(readRaw()).toEqual([shared, alias]);
       } finally {
         random.mockRestore();
       }
-    }, 60_000);
+    });
 
     it.each([false, true])(
       "rejects a fixed retained Tailscale port with force=%s",
