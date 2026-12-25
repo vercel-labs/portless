@@ -1,6 +1,6 @@
 import * as http from "node:http";
 import * as https from "node:https";
-import { HOSTS_SYNC_AUTH_HEADER } from "./hosts-sync-auth.js";
+import { HOSTS_SYNC_AUTH_HEADER, readHostsSyncToken } from "./hosts-sync-auth.js";
 
 /** How long an idle exit proxy keeps running after boot before any app has leased it. */
 export const IDLE_EXIT_BOOT_GRACE_MS = 30_000;
@@ -18,6 +18,12 @@ export const LEASE_HEADER = "x-portless-lease";
 export const LEASE_ACK = "leased\n";
 
 const LEASE_TIMEOUT_MS = 2000;
+
+/** Lease requests made while a proxy answers that it is shutting down. */
+export const LEASE_ACQUIRE_ATTEMPTS = 60;
+
+/** Pause between lease requests to a shutting down proxy. */
+export const LEASE_RETRY_INTERVAL_MS = 50;
 
 /** A held response a client keeps open, closing it to release the lease. */
 export interface LeaseConnection {
@@ -190,21 +196,30 @@ export function createIdleExitTracker(options: IdleExitTrackerOptions): {
   };
 }
 
+/** A lease attempt and the handle that closes a held lease. */
+export interface ProxyLeaseHandle {
+  result: ProxyLease;
+  /** Close the held socket, so the proxy can idle exit again. Safe to repeat. */
+  release(): void;
+}
+
 /**
- * Hold a lease against a running proxy, resolving once the proxy acknowledges
- * it. A held lease keeps the socket open until the caller drops it.
+ * Ask a running proxy for a lease and keep the handle, so a caller that is not
+ * a process can give the lease back. A held lease keeps the socket open until
+ * the caller releases it.
  */
-export function holdProxyLease(
+export function openProxyLease(
   port: number,
   tls = false,
   token?: string | null
-): Promise<ProxyLease> {
+): Promise<ProxyLeaseHandle> {
   return new Promise((resolve) => {
     let settled = false;
+    let release = (): void => {};
     const settle = (result: ProxyLease): void => {
       if (settled) return;
       settled = true;
-      resolve(result);
+      resolve({ result, release });
     };
     const options: https.RequestOptions = {
       host: "127.0.0.1",
@@ -219,16 +234,17 @@ export function holdProxyLease(
       timeout: LEASE_TIMEOUT_MS,
       ...(tls ? { rejectUnauthorized: false } : {}),
     };
-    const req = tls ? https.request(options) : http.request(options);
-    req.on("timeout", () => {
-      req.destroy();
+    const request = tls ? https.request(options) : http.request(options);
+    release = () => request.destroy();
+    request.on("timeout", () => {
+      request.destroy();
       settle("unreachable");
     });
-    req.on("error", () => {
-      req.destroy();
+    request.on("error", () => {
+      request.destroy();
       settle("unreachable");
     });
-    req.on("response", (res) => {
+    request.on("response", (res) => {
       if (res.statusCode !== 200) {
         res.resume();
         if (res.statusCode === 503) settle("closing");
@@ -242,18 +258,100 @@ export function holdProxyLease(
         if (settled) return;
         received += chunk;
         if (received.startsWith(LEASE_ACK)) {
-          req.setTimeout(0);
-          req.socket?.setTimeout(0);
-          req.socket?.unref();
+          request.setTimeout(0);
+          request.socket?.setTimeout(0);
+          request.socket?.unref();
           settle("held");
         } else if (received.length >= LEASE_ACK.length) {
-          req.destroy();
+          request.destroy();
           settle("unsupported");
         }
       });
       res.on("end", () => settle("unsupported"));
       res.on("error", () => settle("unreachable"));
     });
-    req.end();
+    request.end();
   });
+}
+
+/**
+ * Hold a lease against a running proxy, resolving once the proxy acknowledges
+ * it. A held lease keeps the socket open until the caller drops it.
+ */
+export async function holdProxyLease(
+  port: number,
+  tls = false,
+  token?: string | null
+): Promise<ProxyLease> {
+  return (await openProxyLease(port, tls, token)).result;
+}
+
+/** The proxy a lease is requested from. */
+export interface ProxyLeaseTarget {
+  port: number;
+  tls: boolean;
+  /** Idle exit seconds the proxy runs with; zero means it never idle exits. */
+  idleExit: number;
+  /** State directory holding the proxy's hosts-sync token, or null when unknown. */
+  stateDir: string | null;
+}
+
+/** The lease target of an inspected proxy. */
+export function leaseTargetOf(inspection: {
+  port: number;
+  settings: { tls: boolean; idleExit: number };
+  stateDir: string | null;
+}): ProxyLeaseTarget {
+  return {
+    port: inspection.port,
+    tls: inspection.settings.tls,
+    idleExit: inspection.settings.idleExit,
+    stateDir: inspection.stateDir,
+  };
+}
+
+/**
+ * Outcome of {@link acquireProxyLease}: no lease is needed, a lease is held,
+ * the proxy refused another holder, or the proxy is going away and the caller
+ * should start a fresh one.
+ */
+export type ProxyLeaseOutcome =
+  | { kind: "none" }
+  | { kind: "held"; release: () => void }
+  | { kind: "full" }
+  | { kind: "restart" };
+
+/**
+ * Lease policy shared by the CLI and the SDK. A proxy without idle exit, with
+ * an unknown state directory, or without a hosts-sync token needs no lease.
+ * While the proxy answers that it is shutting down, the request is repeated
+ * until it accepts, stops running, or the attempts run out.
+ */
+export async function acquireProxyLease(
+  target: ProxyLeaseTarget,
+  isRunning: (port: number) => Promise<boolean>
+): Promise<ProxyLeaseOutcome> {
+  if (target.stateDir === null || target.idleExit <= 0) return { kind: "none" };
+  for (let attempt = 0; attempt < LEASE_ACQUIRE_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, LEASE_RETRY_INTERVAL_MS));
+      if (!(await isRunning(target.port))) return { kind: "restart" };
+    }
+    const token = readHostsSyncToken(target.stateDir);
+    if (!token) return { kind: "none" };
+    const lease = await openProxyLease(target.port, target.tls, token);
+    switch (lease.result) {
+      case "held":
+        return { kind: "held", release: lease.release };
+      case "full":
+        return { kind: "full" };
+      case "unreachable":
+        return { kind: "restart" };
+      case "unsupported":
+        return { kind: "none" };
+      case "closing":
+        break;
+    }
+  }
+  return { kind: "restart" };
 }

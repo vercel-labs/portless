@@ -28,6 +28,7 @@ import {
   explainUnsafeStateDir,
   isErrnoException,
   isProcessAlive as isPidAlive,
+  parseLoopbackAddress,
   requireStateDir,
 } from "./utils.js";
 
@@ -211,6 +212,11 @@ function isValidLazy(value: unknown): value is NonNullable<RouteInfo["lazy"]> {
   return typeof lazy.token === "string" && LAZY_TOKEN_PATTERN.test(lazy.token);
 }
 
+/** Runtime check for a stored loopback bind address: the exact form the proxy dials. */
+function isValidBindHost(value: unknown): value is string {
+  return typeof value === "string" && parseLoopbackAddress(value) === value;
+}
+
 /** Runtime check that a parsed JSON value is a valid RouteMapping. */
 function isValidRoute(value: unknown): value is RouteMapping {
   if (typeof value !== "object" || value === null) return false;
@@ -221,6 +227,7 @@ function isValidRoute(value: unknown): value is RouteMapping {
     typeof r.pid === "number" &&
     (!("upstream" in value) || isValidUpstream(r.upstream)) &&
     (!("lazy" in value) || isValidLazy(r.lazy)) &&
+    (!("bindHost" in value) || isValidBindHost(r.bindHost)) &&
     (!("cwd" in value) || (typeof r.cwd === "string" && r.cwd.length > 0)) &&
     (!("worktreeRoot" in value) ||
       (typeof r.worktreeRoot === "string" && r.worktreeRoot.length > 0)) &&
@@ -592,6 +599,7 @@ export class RouteStore {
     force?: boolean;
     upstream?: RouteInfo["upstream"];
     lazy?: RouteInfo["lazy"];
+    bindHost?: string;
     cwd?: string;
     worktreeRoot?: string;
     branch?: string;
@@ -608,6 +616,10 @@ export class RouteStore {
     }
     if (input.lazy !== undefined && !isValidLazy(input.lazy)) {
       throw new Error("Invalid lazy configuration");
+    }
+    const bindHost = input.bindHost;
+    if (bindHost !== undefined && !isValidBindHost(bindHost)) {
+      throw new Error("Invalid bind address");
     }
     const registerPort = (
       port: number,
@@ -706,6 +718,7 @@ export class RouteStore {
               ...origin,
               ...(upstream === undefined ? {} : { upstream }),
               ...(input.lazy === undefined ? {} : { lazy: input.lazy }),
+              ...(bindHost === undefined ? {} : { bindHost }),
             });
           }
           routes.length = 0;

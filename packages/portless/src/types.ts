@@ -28,6 +28,12 @@ export interface RouteInfo {
   registeredAt?: number;
   /** Owning process id. Static aliases use 0. */
   pid?: number;
+  /**
+   * Loopback address the backend listens on, when it is not the default
+   * (e.g. "127.0.0.2"). The proxy dials this address instead of racing
+   * 127.0.0.1 and ::1.
+   */
+  bindHost?: string;
   /** Real path of the directory the app started in. */
   cwd?: string;
   /** Real path of the git work tree root, when the app started inside a git work tree. */

@@ -47,17 +47,33 @@ With the default proxy settings, open `https://myapp.localhost`.
 
 To use the proxy whenever you run `npm run dev`, prefix the command in your `dev` script with `portless run`. To pin the version for your project, use `npm install -D portless` and commit the lockfile.
 
+## Use from a framework dev server
+
+A framework integration can register its own route through the `portless/sdk` entry, without wrapping the dev server in `portless run`:
+
+```ts
+import { registerRoute } from "portless/sdk";
+
+const route = await registerRoute({ port: 3000 });
+console.log(route.url); // https://myapp.localhost
+
+await route.close();
+```
+
+The SDK starts the proxy when it is not running, registers the port under the project name, and removes the route on `close()`. See the [SDK guide](https://portless.sh/sdk) for options and the route handle.
+
 ## Common workflows
 
-| Task                                   | How                                                                                                                                                                                                                                     |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Run two branches side by side          | Use `portless run` to give a linked [Git worktree](https://portless.sh/configuration#worktree-hostnames) its own URL, such as `https://fix-ui.myapp.localhost`.                                                                         |
-| Start apps in a monorepo               | Run `portless` from the workspace root. Use [`portless.json`](https://portless.sh/configuration#monorepo) to override app names or scripts.                                                                                             |
-| Start an optional service on first use | Run [`portless run --lazy`](https://portless.sh#lazy-start) to register the URL now and start the command on its first request.                                                                                                         |
-| Name a server that's already running   | With the proxy running, use [`portless alias api 8080`](https://portless.sh/commands#alias-static-routes) for a local HTTP server on port 8080. See [Docker Compose](https://portless.sh/commands#docker-compose) for Compose services. |
-| Look up app URLs                       | Use [`portless list`](https://portless.sh/commands#list-routes) to see active routes or [`portless get myapp`](https://portless.sh/commands#get-a-service-url) to print a URL by name.                                                  |
-| Open a dev server on another device    | Use [LAN mode](https://portless.sh/commands#lan-mode) on macOS or Linux, or share through [a tunnel](https://portless.sh/commands#run-an-app) such as [localtunnel](https://portless.sh/commands#share-with-localtunnel).               |
-| Stop the proxy when idle               | Start with [`portless proxy start --idle-exit`](https://portless.sh/commands#idle-exit) or `PORTLESS_IDLE_EXIT=1` to stop the proxy after the last app exits.                                                                           |
+| Task                                     | How                                                                                                                                                                                                                                     |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Run two branches side by side            | Use `portless run` to give a linked [Git worktree](https://portless.sh/configuration#worktree-hostnames) its own URL, such as `https://fix-ui.myapp.localhost`.                                                                         |
+| Start apps in a monorepo                 | Run `portless` from the workspace root. Use [`portless.json`](https://portless.sh/configuration#monorepo) to override app names or scripts.                                                                                             |
+| Start an optional service on first use   | Run [`portless run --lazy`](https://portless.sh#lazy-start) to register the URL now and start the command on its first request.                                                                                                         |
+| Name a server that's already running     | With the proxy running, use [`portless alias api 8080`](https://portless.sh/commands#alias-static-routes) for a local HTTP server on port 8080. See [Docker Compose](https://portless.sh/commands#docker-compose) for Compose services. |
+| Look up app URLs                         | Use [`portless list`](https://portless.sh/commands#list-routes) to see active routes or [`portless get myapp`](https://portless.sh/commands#get-a-service-url) to print a URL by name.                                                  |
+| Run a server on its own loopback address | Use [`portless run --app-host 127.0.0.2`](https://portless.sh/commands#run-an-app) when services each need their own address instead of sharing `127.0.0.1`.                                                                            |
+| Open a dev server on another device      | Use [LAN mode](https://portless.sh/commands#lan-mode) on macOS or Linux, or share through [a tunnel](https://portless.sh/commands#run-an-app) such as [localtunnel](https://portless.sh/commands#share-with-localtunnel).               |
+| Stop the proxy when idle                 | Start with [`portless proxy start --idle-exit`](https://portless.sh/commands#idle-exit) or `PORTLESS_IDLE_EXIT=1` to stop the proxy after the last app exits.                                                                           |
 
 Run [`portless doctor`](https://portless.sh/commands#doctor) if a URL doesn't load. If a route hostname will not resolve, the command that registered it warns and points to [`portless hosts sync`](https://portless.sh/commands#hosts).
 
@@ -81,6 +97,7 @@ Clients that support [Skills over MCP](https://modelcontextprotocol.io/extension
 
 - [Getting started](https://portless.sh) and [why use named URLs](https://portless.sh/why)
 - [Command reference](https://portless.sh/commands)
+- [SDK](https://portless.sh/sdk)
 - [Configuration](https://portless.sh/configuration)
 - [Changelog](CHANGELOG.md)
 

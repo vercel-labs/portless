@@ -227,7 +227,7 @@ export const TOOLS: ToolDef[] = [
   tool(
     "list",
     "List routes",
-    `List active routes with their URLs, ports, PIDs, uptime, and upstream settings. Sharing fields appear per route when set: ${formatEnglishList(LIST_SHARING_FIELDS)}. Route origin (cwd, worktreeRoot, branch) and a missing-directory state (state: "live-missing-dir" in JSON, a warning line in text) appear per route when set.`,
+    `List active routes with their URLs, ports, bindHost (when bound to a non-default loopback address), PIDs, uptime, and upstream settings. Sharing fields appear per route when set: ${formatEnglishList(LIST_SHARING_FIELDS)}. Route origin (cwd, worktreeRoot, branch) and a missing-directory state (state: "live-missing-dir" in JSON, a warning line in text) appear per route when set.`,
     {
       json: { type: "boolean", description: "Return routes as JSON, including upstream settings." },
     },

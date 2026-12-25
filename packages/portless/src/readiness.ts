@@ -10,8 +10,8 @@ import { composeHostname, resolveWorktreeNaming } from "./auto.js";
 import { discoverState, isPortListening, isProxyRunning } from "./cli-utils.js";
 import { loadEffectiveAppConfig } from "./config.js";
 import { PORTLESS_HEADER } from "./proxy.js";
-import { selectAppTlds } from "./proxy-mode.js";
-import { DEFAULT_TLD, normalizeTlds, parseTldList } from "./proxy-state.js";
+import { requestedTldsFromEnv, selectAppTlds } from "./proxy-mode.js";
+import { DEFAULT_TLD, normalizeTlds } from "./proxy-state.js";
 import { classifyRoute, lazyRouteState, RouteStore, type RouteState } from "./routes.js";
 import { openTrustedStateDir } from "./state-dir.js";
 import { formatUrl, parseHostnames, stripTld } from "./utils.js";
@@ -77,16 +77,6 @@ const DEFAULT_POLL_INTERVAL_MS = 250,
   HTTP_PROBE_TIMEOUT_MS = 2_000,
   MAX_ERROR_BODY_BYTES = 2048;
 
-function requestedTlds(): string[] | undefined {
-  const raw = process.env.PORTLESS_TLD?.trim();
-  if (!raw) return undefined;
-  try {
-    return parseTldList(raw, "PORTLESS_TLD");
-  } catch {
-    return undefined;
-  }
-}
-
 function abortError(): Error {
   const error = new Error("Readiness wait cancelled");
   error.name = "AbortError";
@@ -116,7 +106,7 @@ export async function resolveAppTarget(options: {
     override: options.noWorktree ? null : undefined,
   });
   const state = await discoverState();
-  const tlds = normalizeTlds(selectAppTlds(state.tlds, requestedTlds()));
+  const tlds = normalizeTlds(selectAppTlds(state.tlds, requestedTldsFromEnv()));
   const base = composeHostname(stripTld(options.name, [...tlds, DEFAULT_TLD]), worktree);
   const hostname = parseHostnames(base, tlds)[0]!;
   return {
@@ -266,7 +256,7 @@ export async function probeAppReadiness(
     ({ ...info, phase, detail, ...extra }) as ReadinessSnapshot;
 
   const validPort = Number.isInteger(route.port) && route.port >= 1 && route.port <= 65535;
-  if (!validPort || !(await isPortListening(route.port))) {
+  if (!validPort || !(await isPortListening(route.port, route.bindHost))) {
     const lazy = lazyRouteState(route);
     if (lazy === "idle" && validPort) {
       // A lazy route starts its command on the first request through the

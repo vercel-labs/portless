@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as fs from "node:fs";
 import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AddressInfo } from "node:net";
+import { writeHostsSyncToken } from "./hosts-sync-auth.js";
 import {
   IDLE_EXIT_BOOT_GRACE_MS,
   LEASE_ACK,
   LEASE_HEADER,
   LEASE_PATH,
   MAX_LEASES,
+  acquireProxyLease,
   createIdleExitTracker,
   holdProxyLease,
   type IdleExitTimers,
@@ -350,5 +355,110 @@ describe("holdProxyLease", () => {
     const port = (server.address() as AddressInfo).port;
     await new Promise<void>((resolve) => server.close(() => resolve()));
     expect(await holdProxyLease(port)).toBe("unreachable");
+  });
+});
+
+describe("acquireProxyLease", () => {
+  const servers: http.Server[] = [];
+  const dirs: string[] = [];
+  const token = "b".repeat(64);
+
+  afterEach(async () => {
+    for (const server of servers) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    servers.length = 0;
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+    dirs.length = 0;
+  });
+
+  function stateDirWithToken(withToken = true): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "portless-lease-policy-"));
+    dirs.push(dir);
+    if (withToken) writeHostsSyncToken(dir, token);
+    return dir;
+  }
+
+  async function startServer(
+    statuses: number[]
+  ): Promise<{ port: number; requests: () => number }> {
+    let requests = 0;
+    const server = http.createServer((_req, res) => {
+      const status = statuses[Math.min(requests, statuses.length - 1)]!;
+      requests += 1;
+      if (status === 200) {
+        res.writeHead(200);
+        res.write(LEASE_ACK);
+        return;
+      }
+      res.writeHead(status);
+      res.end();
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    return { port: (server.address() as AddressInfo).port, requests: () => requests };
+  }
+
+  const running = async () => true;
+
+  it("needs no lease without idle exit, a state directory, or a hosts-sync token", async () => {
+    const { port, requests } = await startServer([200]);
+    const stateDir = stateDirWithToken();
+
+    expect(await acquireProxyLease({ port, tls: false, idleExit: 0, stateDir }, running)).toEqual({
+      kind: "none",
+    });
+    expect(
+      await acquireProxyLease({ port, tls: false, idleExit: 5, stateDir: null }, running)
+    ).toEqual({ kind: "none" });
+    expect(
+      await acquireProxyLease(
+        { port, tls: false, idleExit: 5, stateDir: stateDirWithToken(false) },
+        running
+      )
+    ).toEqual({ kind: "none" });
+    expect(requests()).toBe(0);
+  });
+
+  it("asks again while a running proxy answers that it is shutting down", async () => {
+    const { port, requests } = await startServer([503, 503, 200]);
+
+    const lease = await acquireProxyLease(
+      { port, tls: false, idleExit: 5, stateDir: stateDirWithToken() },
+      running
+    );
+
+    expect(lease.kind).toBe("held");
+    expect(requests()).toBe(3);
+    if (lease.kind === "held") lease.release();
+  });
+
+  it("asks for a restart once a shutting down proxy stops running", async () => {
+    const { port, requests } = await startServer([503]);
+
+    const lease = await acquireProxyLease(
+      { port, tls: false, idleExit: 5, stateDir: stateDirWithToken() },
+      async () => false
+    );
+
+    expect(lease).toEqual({ kind: "restart" });
+    expect(requests()).toBe(1);
+  });
+
+  it("reports a full proxy and treats an unsupported answer as no lease", async () => {
+    const full = await startServer([429]);
+    const unsupported = await startServer([404]);
+    const stateDir = stateDirWithToken();
+
+    expect(
+      await acquireProxyLease({ port: full.port, tls: false, idleExit: 5, stateDir }, running)
+    ).toEqual({ kind: "full" });
+    expect(
+      await acquireProxyLease(
+        { port: unsupported.port, tls: false, idleExit: 5, stateDir },
+        running
+      )
+    ).toEqual({ kind: "none" });
   });
 });

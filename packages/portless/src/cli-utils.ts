@@ -8,7 +8,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { execFileSync, execSync, spawn, type StdioOptions } from "node:child_process";
-import { HOSTS_SYNC_PATH, PORTLESS_HEADER } from "./proxy.js";
+import {
+  HOSTS_SYNC_PATH,
+  PORTLESS_CAPABILITIES_HEADER,
+  PORTLESS_HEADER,
+  ROUTE_BIND_HOST_CAPABILITY,
+} from "./proxy.js";
 import { LAZY_CAPABILITY_HEADER, LAZY_CAPABILITY_PATH } from "./lazy.js";
 import {
   DEFAULT_HTTP_REDIRECT_PORT,
@@ -1076,6 +1081,102 @@ export function proxySupportsLazyRoutes(port: number, tls = false): Promise<bool
   return probeProxyHeader(port, tls, "POST", LAZY_CAPABILITY_PATH, LAZY_CAPABILITY_HEADER);
 }
 
+/**
+ * Whether this machine can bind `address` at all. A loopback address outside
+ * 127.0.0.1 needs an interface alias on macOS before an app can use it.
+ */
+export function probeBindAddress(
+  address: string
+): Promise<{ ok: true } | { ok: false; code?: string }> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    let settled = false;
+    const finish = (result: { ok: true } | { ok: false; code?: string }) => {
+      if (settled) return;
+      settled = true;
+      server.removeAllListeners();
+      try {
+        server.close();
+      } catch {
+        void 0;
+      }
+      resolve(result);
+    };
+    server.once("error", (err: NodeJS.ErrnoException) =>
+      finish({ ok: false, ...(err.code === undefined ? {} : { code: err.code }) })
+    );
+    server.listen(0, address, () => finish({ ok: true }));
+  });
+}
+
+/** Lines that tell a user how to make an app bind address usable on this platform. */
+export function appHostUnavailableHint(
+  address: string,
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  if (platform === "darwin" && !address.includes(":")) {
+    return [
+      `Add ${address} to the loopback interface, then run the command again:`,
+      `  sudo ifconfig lo0 alias ${address} up`,
+    ];
+  }
+  return ["Choose a loopback address this machine can bind, such as 127.0.0.1."];
+}
+
+/**
+ * Null when this machine can bind `address`; otherwise the error code and the
+ * lines that tell the user how to make the address usable.
+ */
+export async function checkAppHostBindable(
+  address: string,
+  platform: NodeJS.Platform = process.platform
+): Promise<null | { code?: string; lines: string[] }> {
+  const probe = await probeBindAddress(address);
+  if (probe.ok) return null;
+  return {
+    ...(probe.code === undefined ? {} : { code: probe.code }),
+    lines: appHostUnavailableHint(address, platform),
+  };
+}
+
+/**
+ * Whether the running proxy dials a route's `bindHost` instead of racing both
+ * loopback families. A proxy started by an older portless sends no capabilities
+ * header, so its routes on another loopback address would fail with 502.
+ */
+export function proxySupportsRouteBindHost(port: number, tls = false): Promise<boolean> {
+  return new Promise((resolve) => {
+    const requestFn = tls ? https.request : http.request;
+    const req = requestFn(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/",
+        method: "HEAD",
+        timeout: SOCKET_TIMEOUT_MS,
+        ...(tls ? { rejectUnauthorized: false } : {}),
+      },
+      (res) => {
+        res.resume();
+        const value = res.headers[PORTLESS_CAPABILITIES_HEADER.toLowerCase()];
+        const header = Array.isArray(value) ? value.join(",") : (value ?? "");
+        resolve(
+          header
+            .split(",")
+            .map((entry) => entry.trim())
+            .includes(ROUTE_BIND_HOST_CAPABILITY)
+        );
+      }
+    );
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.end();
+  });
+}
+
 /** Display name for the hosts file in user-facing text. */
 export const HOSTS_DISPLAY = process.platform === "win32" ? "hosts file" : "/etc/hosts";
 
@@ -1243,14 +1344,22 @@ export function syncHostsWithWarning(
   return true;
 }
 
-/** Check whether any process is listening on the given port on either loopback family. */
-export function isPortListening(port: number): Promise<boolean> {
+/**
+ * Check whether a process is listening on the given port. Without `host` both
+ * loopback families are probed; with one, only that address is, so a route
+ * whose app binds 127.0.0.2 is not reported as missing.
+ */
+export function isPortListening(port: number, host?: string): Promise<boolean> {
   return new Promise((resolve) => {
-    const cancel = createLoopbackConnection(port, (error, socket) => {
-      clearTimeout(timer);
-      socket?.destroy();
-      resolve(error === null);
-    });
+    const cancel = createLoopbackConnection(
+      port,
+      (error, socket) => {
+        clearTimeout(timer);
+        socket?.destroy();
+        resolve(error === null);
+      },
+      host
+    );
     const timer = setTimeout(cancel, SOCKET_TIMEOUT_MS);
   });
 }
@@ -1412,11 +1521,12 @@ export async function findSelfDaemonizedListener(
   port: number,
   processGroupId: number | undefined,
   timeoutMs: number,
-  exitedCleanly = false
+  exitedCleanly = false,
+  host?: string
 ): Promise<number | null> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (await isPortListening(port)) {
+    if (await isPortListening(port, host)) {
       const pid = findPidOnPort(port);
       if (pid !== null) return pid;
     }

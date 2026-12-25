@@ -52,7 +52,8 @@ type WaitingDispatch = {
   start: () => void;
 };
 type BackendAdmission = {
-  port: number;
+  /** Port and dial target, so two backends on one port keep separate budgets. */
+  key: string;
   activeRequests: number;
   peerActive: Map<string, number>;
   dialing: number;
@@ -96,7 +97,19 @@ const STREAMING_MEDIA_TYPES = new Set([
   "multipart/x-mixed-replace",
 ]);
 
-const admissions = new Map<number, BackendAdmission>();
+const admissions = new Map<string, BackendAdmission>();
+
+/** Key suffix for routes that dial both loopback families. */
+const DEFAULT_DIAL_KEY = "loopback";
+
+/** The address a route is dialed on, or the sentinel for the default race. */
+function dialTarget(route: Pick<RouteInfo, "bindHost">): string {
+  return route.bindHost ?? DEFAULT_DIAL_KEY;
+}
+
+function admissionKey(route: Pick<RouteInfo, "port" | "bindHost">): string {
+  return `${route.port}|${dialTarget(route)}`;
+}
 
 function errnoError(message: string, code: string): NodeJS.ErrnoException {
   return Object.assign(new Error(message), { code });
@@ -127,18 +140,19 @@ function createTimer() {
   };
 }
 
-function getAdmission(port: number): BackendAdmission {
-  let admission = admissions.get(port);
+function getAdmission(route: Pick<RouteInfo, "port" | "bindHost">): BackendAdmission {
+  const key = admissionKey(route);
+  let admission = admissions.get(key);
   if (!admission) {
     admission = {
-      port,
+      key,
       activeRequests: 0,
       peerActive: new Map(),
       dialing: 0,
       longLived: 0,
       waiting: [],
     };
-    admissions.set(port, admission);
+    admissions.set(key, admission);
   }
   return admission;
 }
@@ -160,9 +174,9 @@ function pruneAdmission(admission: BackendAdmission): void {
     admission.dialing === 0 &&
     admission.longLived === 0 &&
     admission.waiting.length === 0 &&
-    admissions.get(admission.port) === admission
+    admissions.get(admission.key) === admission
   ) {
-    admissions.delete(admission.port);
+    admissions.delete(admission.key);
   }
 }
 
@@ -225,22 +239,23 @@ export class UpstreamPool {
     const originalAgentName = this.keepAliveAgent.getName.bind(this.keepAliveAgent);
     this.keepAliveAgent.getName = (options) => {
       const route = (options as UpstreamOptions).upstreamRoute;
-      return `${originalAgentName(options)}:${JSON.stringify([!!route?.upstream?.tls, route?.upstream?.host ?? ""])}`;
+      return `${originalAgentName(options)}:${JSON.stringify([
+        !!route?.upstream?.tls,
+        route?.upstream?.host ?? "",
+        // Two routes can share a port number on different loopback addresses,
+        // so the dial target is part of the socket key. Routes without a bind
+        // address share the default dual-stack race.
+        route?.bindHost ?? DEFAULT_DIAL_KEY,
+      ])}`;
     };
     this.keepAliveAgent.createConnection = (options, callback) => {
       const { upstreamRoute: route, upstreamDial: dialRef } = options as UpstreamOptions;
-      dialRef.cancel = this.dial(
-        getAdmission(route.port),
-        route,
-        false,
-        callback!,
-        dialRef.onDialError
-      );
+      dialRef.cancel = this.dial(getAdmission(route), route, false, callback!, dialRef.onDialError);
       return undefined;
     };
     this.keepAliveAgent.on("free", (_socket, options) => {
       const route = (options as UpstreamOptions).upstreamRoute;
-      const admission = route ? admissions.get(route.port) : undefined;
+      const admission = route ? admissions.get(admissionKey(route)) : undefined;
       if (admission) UpstreamPool.drainAdmission(admission);
     });
   }
@@ -335,40 +350,44 @@ export class UpstreamPool {
     };
     const cancel = () => finish(errnoError("The operation was aborted", "ABORT_ERR"));
     this.pendingDials.add(cancel);
-    cancelDial = createLoopbackConnection(route.port, (error, socket) => {
-      if (settled) {
-        socket?.destroy();
-        return;
-      }
-      if (error || !socket) {
-        finish(error ?? errnoError("Upstream connection failed", "ECONNRESET"));
-        return;
-      }
-      if (!route.upstream?.tls) {
-        finish(null, socket);
-        return;
-      }
-      const authority = route.upstream.host;
-      const hostname = authority?.startsWith("[")
-        ? authority.slice(1, authority.indexOf("]"))
-        : authority?.split(":")[0];
-      try {
-        tlsSocket = nodeTls.connect({
-          socket,
-          ...(hostname && !net.isIP(hostname) ? { servername: hostname } : {}),
-          ALPNProtocols: ["http/1.1"],
-          rejectUnauthorized: false,
-        });
-        tlsSocket.once("secureConnect", () => finish(null, tlsSocket));
-        tlsSocket.once("error", (err) => finish(err));
-        tlsSocket.once("close", () =>
-          finish(errnoError("Upstream TLS handshake closed", "ECONNRESET"))
-        );
-      } catch (err) {
-        socket.destroy();
-        finish(err as NodeJS.ErrnoException);
-      }
-    });
+    cancelDial = createLoopbackConnection(
+      route.port,
+      (error, socket) => {
+        if (settled) {
+          socket?.destroy();
+          return;
+        }
+        if (error || !socket) {
+          finish(error ?? errnoError("Upstream connection failed", "ECONNRESET"));
+          return;
+        }
+        if (!route.upstream?.tls) {
+          finish(null, socket);
+          return;
+        }
+        const authority = route.upstream.host;
+        const hostname = authority?.startsWith("[")
+          ? authority.slice(1, authority.indexOf("]"))
+          : authority?.split(":")[0];
+        try {
+          tlsSocket = nodeTls.connect({
+            socket,
+            ...(hostname && !net.isIP(hostname) ? { servername: hostname } : {}),
+            ALPNProtocols: ["http/1.1"],
+            rejectUnauthorized: false,
+          });
+          tlsSocket.once("secureConnect", () => finish(null, tlsSocket));
+          tlsSocket.once("error", (err) => finish(err));
+          tlsSocket.once("close", () =>
+            finish(errnoError("Upstream TLS handshake closed", "ECONNRESET"))
+          );
+        } catch (err) {
+          socket.destroy();
+          finish(err as NodeJS.ErrnoException);
+        }
+      },
+      route.bindHost
+    );
     return cancel;
   }
 
@@ -668,7 +687,7 @@ export class UpstreamPool {
       abortResponse(res, errnoError("Upstream pool is closing", "ABORT_ERR"));
       return;
     }
-    const admission = getAdmission(route.port);
+    const admission = getAdmission(route);
     const socketKey = this.socketKey(route);
     const freshConnection = Boolean(options.freshConnection);
     const peerKey = remotePeerKey(res);

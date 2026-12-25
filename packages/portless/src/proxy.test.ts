@@ -390,6 +390,74 @@ describe("createProxyServer", () => {
       expect(parsed.routes[0]).not.toHaveProperty("ngrokPid");
     });
 
+    it("dials the route's loopback bind address and falls back to 502 without it", async (ctx) => {
+      const backend = trackServer(
+        http.createServer((_req, res) => res.end("backend on 127.0.0.2"))
+      );
+      const bound = await new Promise<boolean>((resolve) => {
+        backend.once("error", () => resolve(false));
+        backend.listen(0, "127.0.0.2", () => resolve(true));
+      });
+      // macOS runs without the 127.0.0.0/8 aliases configured until added.
+      if (!bound) ctx.skip();
+      const addr = backend.address();
+      if (!addr || typeof addr === "string") throw new Error("no addr");
+
+      const routes: RouteInfo[] = [
+        { hostname: "extra.localhost", port: addr.port, bindHost: "127.0.0.2" },
+      ];
+      const server = trackServer(
+        createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT })
+      );
+      await listen(server);
+
+      const res = await request(server, { host: "extra.localhost" });
+      expect(res.status).toBe(200);
+      expect(res.body).toBe("backend on 127.0.0.2");
+
+      // Without the address a fresh proxy dials 127.0.0.1, where nothing answers.
+      const fallbackRoutes: RouteInfo[] = [{ hostname: "extra.localhost", port: addr.port }];
+      const fallback = trackServer(
+        createProxyServer({ getRoutes: () => fallbackRoutes, proxyPort: TEST_PROXY_PORT })
+      );
+      await listen(fallback);
+      const failed = await request(fallback, { host: "extra.localhost" });
+      expect(failed.status).toBe(502);
+    });
+
+    it("keeps two backends that share a port on different loopback addresses apart", async (ctx) => {
+      const first = trackServer(http.createServer((_req, res) => res.end("first")));
+      await listen(first);
+      const addr = first.address();
+      if (!addr || typeof addr === "string") throw new Error("no addr");
+
+      // The same port number on another loopback address is a separate backend.
+      const second = trackServer(http.createServer((_req, res) => res.end("second")));
+      const bound = await new Promise<boolean>((resolve) => {
+        second.once("error", () => resolve(false));
+        second.listen(addr.port, "127.0.0.2", () => resolve(true));
+      });
+      if (!bound) ctx.skip();
+
+      const routes: RouteInfo[] = [
+        { hostname: "first.localhost", port: addr.port, bindHost: "127.0.0.1" },
+        { hostname: "second.localhost", port: addr.port, bindHost: "127.0.0.2" },
+      ];
+      const server = trackServer(
+        createProxyServer({ getRoutes: () => routes, proxyPort: TEST_PROXY_PORT })
+      );
+      await listen(server);
+
+      // Sequential requests would reuse the first backend's idle keep-alive
+      // socket for the second route without a per-address socket key.
+      for (const expected of ["first", "second", "first", "second"]) {
+        const host = expected === "first" ? "first.localhost" : "second.localhost";
+        const res = await request(server, { host });
+        expect(res.status, host).toBe(200);
+        expect(res.body, host).toBe(expected);
+      }
+    });
+
     it("prefers an explicit portless.localhost route over the dashboard", async () => {
       const backend = trackServer(http.createServer((_req, res) => res.end("backend")));
       await listen(backend);

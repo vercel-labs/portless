@@ -904,6 +904,25 @@ describe("RouteStore", () => {
       ).resolves.toMatchObject({ port: 4102 });
     });
 
+    it("persists a loopback bind address and rejects any other one", async () => {
+      await store.register({
+        hostnames: ["extra.localhost"],
+        pid: 0,
+        port: 4001,
+        bindHost: "127.0.0.2",
+      });
+      const saved = JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8"));
+      expect(saved[0].bindHost).toBe("127.0.0.2");
+      expect(new RouteStore(tmpDir).loadRoutes()[0].bindHost).toBe("127.0.0.2");
+
+      for (const bindHost of ["0.0.0.0", "localhost", "10.0.0.2", "[::1]"]) {
+        await expect(
+          store.register({ hostnames: ["other.localhost"], pid: 0, port: 4003, bindHost }),
+          bindHost
+        ).rejects.toThrow("Invalid bind address");
+      }
+    });
+
     it("adds a route to empty store", async () => {
       const before = Date.now();
       const { port } = await store.register({

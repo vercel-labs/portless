@@ -69,6 +69,16 @@ The name is inferred from `package.json` if not set in config. The script defaul
       <td>Inclusive port range for automatic assignment.</td>
     </tr>
     <tr>
+      <td>`appHost`</td>
+      <td>string</td>
+      <td>`127.0.0.1`</td>
+      <td>
+        Loopback address the app binds to, such as `127.0.0.2` or `::1`. Also `--app-host` or
+        `PORTLESS_APP_HOST`. On macOS, add the address to `lo0` first with `sudo ifconfig lo0 alias
+        127.0.0.2 up`.
+      </td>
+    </tr>
+    <tr>
       <td>`portVar`</td>
       <td>string</td>
       <td>`PORT`</td>
@@ -117,7 +127,7 @@ The name is inferred from `package.json` if not set in config. The script defaul
   </tbody>
 </table>
 
-Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `portVar`, `hostVar`, `proxy`, `worktree`). When `apps` is present, top-level fields apply only in single-app mode, except `worktree`, `appPortStrategy`, and `appPortRange`, which set defaults for `apps` entries as described above.
+Each `apps` entry has the same shape (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `appHost`, `portVar`, `hostVar`, `proxy`, `worktree`). When `apps` is present, top-level fields apply only in single-app mode, except `worktree`, `appPortStrategy`, and `appPortRange`, which set defaults for `apps` entries as described above.
 
 ### Worktree hostnames
 
@@ -149,7 +159,7 @@ Instead of a separate `portless.json`, you can add a `"portless"` key to your `p
 }
 ```
 
-An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `portVar`, `hostVar`, `proxy`, `worktree`):
+An object supports all per-app fields (`name`, `script`, `appPort`, `appPortStrategy`, `appPortRange`, `appHost`, `portVar`, `hostVar`, `proxy`, `worktree`):
 
 ```json
 {
@@ -217,7 +227,7 @@ For `name`: CLI `--name` flag > package config > root `portless.json` `apps` ent
 
 For `script`: CLI `--script` flag > package config > root `portless.json` `apps` entry > default `"dev"`.
 
-For `appPort`: CLI `--app-port` flag > `PORTLESS_APP_PORT` env var > package config > root `portless.json` `apps` entry > auto-assigned.
+For `appPort`: CLI `--app-port` flag > `PORTLESS_APP_PORT` env var > package config > root `portless.json` `apps` entry > auto-assigned. For `appHost`: CLI `--app-host` flag > `PORTLESS_APP_HOST` env var > package config > root `portless.json` `apps` entry > `127.0.0.1`.
 
 For `appPortStrategy` and `appPortRange`: `PORTLESS_APP_PORT_STRATEGY` and `PORTLESS_APP_PORT_RANGE` env vars > package config > root `portless.json` `apps` entry > `"random"` and `[4000, 4999]`. A fixed port from `--app-port`, `PORTLESS_APP_PORT`, or `appPort` wins over the strategy. Setting `appPort` and `appPortStrategy` in the same config object is a validation error.
 
@@ -274,6 +284,13 @@ If two apps differ only in punctuation, such as `web.api` and `web-api`, the fir
       <td>`PORTLESS_APP_PORT`</td>
       <td>Use a fixed port for the app (skip auto-assignment)</td>
       <td>random 4000 to 4999</td>
+    </tr>
+    <tr>
+      <td>`PORTLESS_APP_HOST`</td>
+      <td>
+        Bind the app to a loopback address other than `127.0.0.1`, such as `127.0.0.2` or `::1`
+      </td>
+      <td>`127.0.0.1`</td>
     </tr>
     <tr>
       <td>`PORTLESS_APP_PORT_STRATEGY`</td>

@@ -231,6 +231,51 @@ describe("waitForAppReadiness", () => {
     expect(openSockets.size).toBe(0);
   });
 
+  it("finds a listener on the route's bind address, not just 127.0.0.1", async (ctx) => {
+    const backend = net.createServer();
+    const bound = await new Promise<boolean>((resolve) => {
+      backend.once("error", () => resolve(false));
+      backend.listen(0, "127.0.0.2", () => resolve(true));
+    });
+    // macOS runs without the 127.0.0.0/8 aliases configured until added.
+    if (!bound) ctx.skip();
+    servers.push(backend);
+    const port = (backend.address() as net.AddressInfo).port;
+    process.env.PORTLESS_PORT = String(await freePort());
+    await new RouteStore(stateDir).register({
+      hostnames: ["app.localhost"],
+      pid: process.pid,
+      port,
+      bindHost: "127.0.0.2",
+    });
+
+    const target = await resolveAppTarget({ name: "app", noWorktree: true });
+    const snapshot = await probeAppReadiness(target);
+    expect(snapshot).toMatchObject({ phase: "listening", ready: true, port });
+  });
+
+  it("still waits when nothing listens on the route's bind address", async (ctx) => {
+    const backend = net.createServer();
+    const bound = await new Promise<boolean>((resolve) => {
+      backend.once("error", () => resolve(false));
+      backend.listen(0, "127.0.0.2", () => resolve(true));
+    });
+    if (!bound) ctx.skip();
+    servers.push(backend);
+    const port = (backend.address() as net.AddressInfo).port;
+    process.env.PORTLESS_PORT = String(await freePort());
+    await new RouteStore(stateDir).register({
+      hostnames: ["app.localhost"],
+      pid: process.pid,
+      port,
+      bindHost: "127.0.0.3",
+    });
+
+    const target = await resolveAppTarget({ name: "app", noWorktree: true });
+    const snapshot = await probeAppReadiness(target);
+    expect(snapshot).toMatchObject({ phase: "waiting_for_listener", ready: false });
+  });
+
   it("aborts without stopping the app server", async () => {
     const port = await listen(http.createServer((_request, response) => response.end("ok")));
     const controller = new AbortController();
