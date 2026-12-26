@@ -1772,7 +1772,7 @@ describe("ownedProcessIds", () => {
       [11, 10, 950],
       [12, 10, 1_600],
     ] as const;
-    expect(ownedProcessIds(rows, 10, started)).toEqual([11]);
+    expect(ownedProcessIds(rows, 10, started, 800)).toEqual([11]);
   });
 
   it("still finds orphaned children once the root exited", () => {
@@ -1780,7 +1780,59 @@ describe("ownedProcessIds", () => {
       [11, 10, 950],
       [12, 11, 1_100],
     ] as const;
-    expect(ownedProcessIds(rows, 10, started).sort()).toEqual([11, 12]);
+    expect(ownedProcessIds(rows, 10, started, 800).sort()).toEqual([11, 12]);
+  });
+
+  it("rejects an older orphan whose stale parent pid now belongs to the root", () => {
+    const rows = [
+      [10, 1, 900],
+      [11, 10, 950],
+      [30, 10, 500],
+      [31, 30, 600],
+    ] as const;
+    expect(ownedProcessIds(rows, 10, started).sort()).toEqual([10, 11]);
+  });
+
+  it("rejects an older orphan whose stale parent pid matches a descendant", () => {
+    const rows = [
+      [10, 1, 900],
+      [11, 10, 950],
+      [30, 11, 920],
+    ] as const;
+    expect(ownedProcessIds(rows, 10, started).sort()).toEqual([10, 11]);
+  });
+
+  it("rejects children created before the lower bound once the root is gone", () => {
+    const rows = [
+      [11, 10, 950],
+      [30, 10, 500],
+    ] as const;
+    expect(ownedProcessIds(rows, 10, started, 800)).toEqual([11]);
+  });
+
+  it("owns nothing when the root creation time is unknown", () => {
+    expect(ownedProcessIds([[11, 10, 950]], 10, started)).toEqual([]);
+    expect(ownedProcessIds([[11, 10, 950]], 10, started, Number.NaN)).toEqual([]);
+    expect(
+      ownedProcessIds(
+        [
+          [10, 1, Number.NaN],
+          [11, 10, 950],
+        ],
+        10,
+        started
+      )
+    ).toEqual([]);
+  });
+
+  it("skips rows with a missing creation time", () => {
+    const rows = [
+      [10, 1, 900],
+      [11, 10, Number.NaN],
+      [12, 10, 0],
+      [13, 10, 950],
+    ] as const;
+    expect(ownedProcessIds(rows, 10, started).sort()).toEqual([10, 13]);
   });
 
   it("works when evaluated standalone, as the watcher script embeds it", () => {
@@ -1790,8 +1842,11 @@ describe("ownedProcessIds", () => {
     const rows = [
       [10, 1, 900],
       [11, 10, 950],
+      [30, 10, 500],
     ] as const;
     expect(standalone(rows, 10, started).sort()).toEqual([10, 11]);
+    expect(standalone([[11, 10, 950]], 10, started, 800)).toEqual([11]);
+    expect(standalone([[11, 10, 950]], 10, started)).toEqual([]);
   });
 });
 

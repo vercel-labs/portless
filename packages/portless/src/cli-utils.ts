@@ -309,24 +309,38 @@ export function killWindowsTree(pid: number): void {
  * at `root`. A pid is only ours if its creation time fits the lineage: the root
  * was created before the watcher started, and every descendant after its
  * parent. A process holding the root pid that was created later is a reuse; it
- * and anything created after it are left alone. Runs inside the watcher script,
- * so it must stay self-contained.
+ * and anything created after it are left alone. A child of the root must also
+ * be created at or after the root itself (or `rootNotBefore` when the root row
+ * is gone or reused), since Windows keeps a stale parent pid on orphans whose
+ * parent exited, and that pid can later belong to the root. Without a known
+ * root creation time nothing is owned. Runs inside the watcher script, so it
+ * must stay self-contained.
  */
 export function ownedProcessIds(
   rows: ReadonlyArray<readonly [number, number, number]>,
   root: number,
-  watcherStartedAt: number
+  watcherStartedAt: number,
+  rootNotBefore?: number
 ): number[] {
-  const rootRow = rows.find(([pid]) => pid === root);
+  const valid = rows.filter(
+    ([pid, ppid, at]) =>
+      Number.isInteger(pid) && Number.isInteger(ppid) && Number.isFinite(at) && at > 0
+  );
+  const rootRow = valid.find(([pid]) => pid === root);
   const impostorAt = rootRow && rootRow[2] > watcherStartedAt ? rootRow[2] : Infinity;
   const created = new Map<number, number>();
   if (rootRow && impostorAt === Infinity) created.set(root, rootRow[2]);
+  const childFloor = created.get(root) ?? rootNotBefore;
+  if (childFloor === undefined || !Number.isFinite(childFloor)) return [];
   for (let grew = true; grew; ) {
     grew = false;
-    for (const [pid, ppid, at] of rows) {
+    for (const [pid, ppid, at] of valid) {
       if (created.has(pid) || pid === root) continue;
       const parentAt = created.get(ppid);
-      const ok = ppid === root ? at < impostorAt : parentAt !== undefined && at >= parentAt;
+      const ok =
+        ppid === root
+          ? at >= childFloor && at < impostorAt
+          : parentAt !== undefined && at >= parentAt;
       if (ok) {
         created.set(pid, at);
         grew = true;
@@ -350,7 +364,7 @@ function watchParentOnWindows(
       const ps = "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }";
       const out = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, timeout: ${PID_LOOKUP_TIMEOUT_MS} }).stdout || "";
       const rows = out.trim().split(/\\r?\\n/).map((l) => l.trim().split(" ").map(Number)).filter((r) => r.length === 3 && r[2] >= since);
-      return ownedProcessIds(rows, root, watcherStartedAt);
+      return ownedProcessIds(rows, root, watcherStartedAt, since);
     };
     const timer = setInterval(() => {
       if (alive(parent)) {
