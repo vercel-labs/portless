@@ -271,11 +271,49 @@ describe("holdLazyPort", () => {
     return port;
   }
 
-  function tryListen(port: number): Promise<net.Server | NodeJS.ErrnoException> {
+  function tryListen(
+    port: number,
+    host = "127.0.0.1"
+  ): Promise<net.Server | NodeJS.ErrnoException> {
     return new Promise((resolve) => {
       const server = net.createServer();
       server.once("error", (err: NodeJS.ErrnoException) => resolve(err));
-      server.listen(port, "127.0.0.1", () => resolve(server));
+      server.listen(port, host, () => resolve(server));
+    });
+  }
+
+  /** A port the OS assigns free on `host`. */
+  async function freePortOn(host: string): Promise<number> {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, host, resolve));
+    const port = (probe.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    return port;
+  }
+
+  /** A port free on every host given. */
+  async function freePortOnAll(hosts: string[]): Promise<number> {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const port = await freePortOn(hosts[0]);
+      let free = true;
+      for (const host of hosts) {
+        const probe = await tryListen(port, host);
+        if (!(probe instanceof net.Server)) {
+          free = false;
+          break;
+        }
+        await new Promise<void>((resolve) => probe.close(() => resolve()));
+      }
+      if (free) return port;
+    }
+    throw new Error(`No port free on ${hosts.join(", ")}`);
+  }
+
+  function canBindHost(host: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      const probe = net.createServer();
+      probe.once("error", () => resolve(false));
+      probe.listen(0, host, () => probe.close(() => resolve(true)));
     });
   }
 
@@ -310,5 +348,43 @@ describe("holdLazyPort", () => {
     setTimeout(() => other.close(), 150);
     const hold = await holdLazyPort(port, { waitMs: 3_000, intervalMs: 25 });
     await hold.release();
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "holds the requested app host rather than the default loopback",
+    async (ctx) => {
+      // macOS runs without the 127.0.0.0/8 aliases until they are added.
+      if (!(await canBindHost("127.0.0.2"))) ctx.skip();
+
+      const port = await freePortOn("127.0.0.2");
+      const hold = await holdLazyPort(port, { host: "127.0.0.2" });
+      try {
+        // The proxy dials the app here, so another program must not take it.
+        const taken = await tryListen(port, "127.0.0.2");
+        expect(taken).toMatchObject({ code: "EADDRINUSE" });
+      } finally {
+        await hold.release();
+      }
+      const app = await tryListen(port, "127.0.0.2");
+      expect(app).toBeInstanceOf(net.Server);
+      await new Promise<void>((resolve) => (app as net.Server).close(() => resolve()));
+    }
+  );
+
+  it("holds only the requested app host when it is not the default loopback", async (ctx) => {
+    if (!(await canBindHost("127.0.0.2"))) ctx.skip();
+
+    const port = await freePortOnAll(["127.0.0.2", "127.0.0.1"]);
+    const hold = await holdLazyPort(port, { host: "127.0.0.2" });
+    try {
+      // The hold covers the app's endpoint, not an unrelated loopback address.
+      const free = await tryListen(port, "127.0.0.1");
+      expect(free).toBeInstanceOf(net.Server);
+      if (free instanceof net.Server) {
+        await new Promise<void>((resolve) => free.close(() => resolve()));
+      }
+    } finally {
+      await hold.release();
+    }
   });
 });

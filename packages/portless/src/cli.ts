@@ -2378,9 +2378,14 @@ async function runApp(
 
   if (lazyStarter) {
     // Hold the reserved port until the command starts, so no other program
-    // can bind it while the route waits for its first request.
+    // can bind it while the route waits for its first request. A run on
+    // another loopback address holds that address, which is where the proxy
+    // dials; the default loopback is held for both IP families.
     try {
-      portHold = await holdLazyPort(port, { waitMs: killedPids.length > 0 ? 5_000 : 0 });
+      portHold = await holdLazyPort(port, {
+        waitMs: killedPids.length > 0 ? 5_000 : 0,
+        ...(appHost === undefined || appHost === DEFAULT_APP_HOST ? {} : { host: appHost }),
+      });
     } catch (err: unknown) {
       lazyStarter.close();
       try {

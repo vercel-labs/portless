@@ -234,13 +234,15 @@ function closeServer(server: net.Server): Promise<void> {
 /**
  * Bind the reserved app port on loopback for the run itself, so no other
  * program can take it while the command has not started. Connections are
- * closed at once; the proxy never forwards to an idle lazy route. IPv6
- * loopback is held when the host has it. A port still held by a process
- * being replaced is retried for `waitMs`.
+ * closed at once; the proxy never forwards to an idle lazy route. `host` is
+ * the address the app binds, so the hold covers the endpoint the proxy dials;
+ * without it the port is held on the default loopback and, when the host has
+ * it, on IPv6 loopback too. A port still held by a process being replaced is
+ * retried for `waitMs`.
  */
 export async function holdLazyPort(
   port: number,
-  options: { waitMs?: number; intervalMs?: number } = {}
+  options: { waitMs?: number; intervalMs?: number; host?: string } = {}
 ): Promise<LazyPortHold> {
   const deadline = Date.now() + (options.waitMs ?? 0);
   const servers: net.Server[] = [];
@@ -252,19 +254,31 @@ export async function holdLazyPort(
   const releaseAll = async (): Promise<void> => {
     await Promise.all(servers.splice(0).map(closeServer));
   };
-
-  for (;;) {
-    try {
-      await listenOn(create(), port, "127.0.0.1");
-      break;
-    } catch (err) {
-      await releaseAll();
-      if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE" || Date.now() >= deadline) {
-        throw err;
+  const hold = async (host: string): Promise<void> => {
+    for (;;) {
+      try {
+        await listenOn(create(), port, host);
+        return;
+      } catch (err) {
+        await releaseAll();
+        if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE" || Date.now() >= deadline) {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 100));
       }
-      await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 100));
     }
+  };
+
+  const appHost = options.host;
+  if (appHost !== undefined) {
+    // The app binds this address, so hold that one. Holding another loopback
+    // address instead would leave the app's own endpoint free for another
+    // program to take before the command starts.
+    await hold(appHost);
+    return { release: releaseAll };
   }
+
+  await hold("127.0.0.1");
   try {
     await listenOn(create(), port, "::1");
   } catch (err) {

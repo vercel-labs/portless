@@ -468,6 +468,7 @@ async function startMockProxy(
     sigtermDelayMs?: number;
     pidFileOnSigterm?: string;
     portlessHeader?: boolean;
+    capabilities?: string;
     lazy?: boolean;
   } = {}
 ): Promise<{ port: number; child: ReturnType<typeof spawn> }> {
@@ -485,6 +486,9 @@ async function startMockProxy(
       token ? 'const crypto = require("node:crypto");' : "",
       "const server = http.createServer((req, res) => {",
       options.portlessHeader === false ? "" : '  res.setHeader("X-Portless", "1");',
+      options.capabilities === undefined
+        ? ""
+        : `  res.setHeader("X-Portless-Capabilities", ${JSON.stringify(options.capabilities)});`,
       token
         ? `  const challenge = req.headers[${JSON.stringify(HOSTS_SYNC_AUTH_CHALLENGE_HEADER)}];
   if (typeof challenge === "string") {
@@ -6236,6 +6240,73 @@ describe("CLI", { timeout: 15_000 }, () => {
           const bindError = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
             otherListener.once("error", (err: NodeJS.ErrnoException) => resolve(err));
             otherListener.listen(route.port, "127.0.0.1", () => resolve(null));
+          });
+          if (bindError === null) {
+            await new Promise<void>((resolve) => otherListener.close(() => resolve()));
+          }
+          expect(bindError?.code).toBe("EADDRINUSE");
+
+          await postLazyStart(route.lazy);
+          await waitForFile(marker);
+          expect(fs.readFileSync(marker, "utf8")).toBe("bound");
+        } finally {
+          await stopChild(child);
+        }
+      }
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "holds the reserved app port on the --app-host address",
+      async (ctx) => {
+        const canBind = await new Promise<boolean>((resolve) => {
+          const probe = net.createServer();
+          probe.once("error", () => resolve(false));
+          probe.listen(0, "127.0.0.2", () => probe.close(() => resolve(true)));
+        });
+        // macOS runs without the 127.0.0.0/8 aliases until they are added.
+        if (!canBind) ctx.skip();
+
+        // A proxy started by this version advertises that it dials a route's
+        // bind address, which an --app-host run requires.
+        await stopChild(proxy.child);
+        proxy = await startMockProxy(tmpDir, { lazy: true, capabilities: "route-bind-host" });
+        fs.writeFileSync(path.join(tmpDir, "proxy.port"), String(proxy.port));
+
+        const marker = path.join(tmpDir, "bound-app-host.txt");
+        const scriptPath = path.join(tmpDir, "bind-app-host.cjs");
+        fs.writeFileSync(
+          scriptPath,
+          [
+            'const net = require("node:net");',
+            "const server = net.createServer();",
+            `server.on("error", (err) => { require("node:fs").writeFileSync(${JSON.stringify(marker)}, err.code); process.exit(1); });`,
+            `server.listen(Number(process.env.PORT), "127.0.0.2", () => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "bound"));`,
+          ].join("\n")
+        );
+        const child = spawnLazyCli(tmpDir, [
+          "run",
+          "--lazy",
+          "--app-host",
+          "127.0.0.2",
+          "--name",
+          "apphost",
+          process.execPath,
+          scriptPath,
+        ]);
+        const stderr: string[] = [];
+        child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
+        try {
+          const route = await waitForLazyRoute(tmpDir, "apphost.localhost").catch((err: Error) => {
+            throw new Error(`${err.message}\nCLI stderr:\n${stderr.join("")}`);
+          });
+          await waitForText(stderr, "Lazy: the command starts");
+
+          // The hold goes on the app's own address, so the endpoint the proxy
+          // dials cannot be taken before the command starts.
+          const otherListener = net.createServer();
+          const bindError = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+            otherListener.once("error", (err: NodeJS.ErrnoException) => resolve(err));
+            otherListener.listen(route.port, "127.0.0.2", () => resolve(null));
           });
           if (bindError === null) {
             await new Promise<void>((resolve) => otherListener.close(() => resolve()));
