@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "node:http";
 import * as net from "node:net";
 import {
@@ -172,49 +172,93 @@ describe("notifyLazyStart", () => {
 });
 
 describe("watchLazyBoot", () => {
-  it("clears the marker once the app listens", async () => {
-    let checks = 0;
-    let cleared = 0;
-    const listening = await watchLazyBoot({
-      isListening: async () => ++checks >= 3,
-      clear: () => cleared++,
-      attempts: 10,
+  /** Each check advances a fake monotonic clock by 10ms. */
+  function watch(
+    results: Array<"started" | "other" | "unknown" | Error>,
+    options: { timeoutMs?: number; cancelAfter?: number } = {}
+  ) {
+    const calls = { checks: 0, cleared: 0, failed: [] as string[] };
+    let clock = 0;
+    const done = watchLazyBoot({
+      check: async () => {
+        clock += 10;
+        const next = results[Math.min(calls.checks++, results.length - 1)]!;
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      clear: () => calls.cleared++,
+      fail: (reason) => calls.failed.push(reason),
+      timeoutMs: options.timeoutMs ?? 1_000,
       intervalMs: 1,
+      now: () => clock,
+      cancelled: () => options.cancelAfter !== undefined && calls.checks >= options.cancelAfter,
     });
-    expect(listening).toBe(true);
-    expect(checks).toBe(3);
-    expect(cleared).toBe(1);
+    return { calls, done };
+  }
+
+  it("clears the marker once the started command holds the port", async () => {
+    const { calls, done } = watch(["unknown", "unknown", "started"]);
+    expect(await done).toBe("started");
+    expect(calls.checks).toBe(3);
+    expect(calls.cleared).toBe(1);
+    expect(calls.failed).toEqual([]);
   });
 
-  it("clears the marker when the boot budget runs out", async () => {
-    let checks = 0;
-    let cleared = 0;
-    const listening = await watchLazyBoot({
-      isListening: async () => {
-        checks++;
-        return false;
-      },
-      clear: () => cleared++,
-      attempts: 4,
-      intervalMs: 1,
-    });
-    expect(listening).toBe(false);
-    expect(checks).toBe(4);
-    expect(cleared).toBe(1);
+  it("keeps the marker and fails when another process holds the port", async () => {
+    const { calls, done } = watch(["unknown", "other", "started"]);
+    expect(await done).toBe("other");
+    expect(calls.checks).toBe(2);
+    expect(calls.cleared).toBe(0);
+    expect(calls.failed).toEqual(["other"]);
   });
 
-  it("clears the marker when a probe fails", async () => {
-    let cleared = 0;
-    const listening = await watchLazyBoot({
-      isListening: async () => {
-        throw new Error("probe failed");
-      },
-      clear: () => cleared++,
-      attempts: 4,
-      intervalMs: 1,
-    });
-    expect(listening).toBe(false);
-    expect(cleared).toBe(1);
+  it("keeps the marker and fails once the deadline passes", async () => {
+    const { calls, done } = watch(["unknown"], { timeoutMs: 30 });
+    expect(await done).toBe("timeout");
+    expect(calls.checks).toBe(3);
+    expect(calls.cleared).toBe(0);
+    expect(calls.failed).toEqual(["timeout"]);
+  });
+
+  it("does not clear the marker for a check that finishes after the deadline", async () => {
+    // The second check starts at 10ms and reports started at 20ms, past 15ms.
+    const { calls, done } = watch(["unknown", "started"], { timeoutMs: 15 });
+    expect(await done).toBe("timeout");
+    expect(calls.checks).toBe(2);
+    expect(calls.cleared).toBe(0);
+    expect(calls.failed).toEqual(["timeout"]);
+  });
+
+  it("treats a failed check as unknown and keeps checking", async () => {
+    const { calls, done } = watch([new Error("probe failed"), "started"]);
+    expect(await done).toBe("started");
+    expect(calls.checks).toBe(2);
+    expect(calls.cleared).toBe(1);
+  });
+
+  it("leaves the route alone once the run stops, even after a passing check", async () => {
+    const { calls, done } = watch(["unknown", "started"], { cancelAfter: 2 });
+    expect(await done).toBe("cancelled");
+    expect(calls.cleared).toBe(0);
+    expect(calls.failed).toEqual([]);
+  });
+
+  it("measures the deadline on a monotonic clock, not the wall clock", async () => {
+    const realNow = Date.now.bind(Date);
+    let checks = 0;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 3_600_000 * checks);
+    try {
+      const result = await watchLazyBoot({
+        check: async () => (++checks >= 3 ? "started" : "unknown"),
+        clear: () => {},
+        fail: () => {},
+        timeoutMs: 5_000,
+        intervalMs: 1,
+      });
+      expect(result).toBe("started");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

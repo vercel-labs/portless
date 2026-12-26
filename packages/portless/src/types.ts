@@ -3,8 +3,9 @@ import type { LeaseConnection, LeaseResult } from "./idle-exit.js";
 /**
  * Lazy start state recorded on a route. While the command has not started,
  * `controlPort` is set and the proxy wakes the command through it. Once the
- * command starts, the marker stays without a port until the app accepts a
- * connection, so a refused connection gets a waiting response meanwhile.
+ * command starts, the marker stays without a port until the run confirms the
+ * command listens on the app port. The proxy never forwards while the marker
+ * is present and answers that the app is starting instead.
  */
 export interface LazyRouteInfo {
   /** Loopback port of the owning run process's control server, while it listens. */

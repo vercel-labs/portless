@@ -788,6 +788,46 @@ describe("UpstreamPool", () => {
     await Promise.all([...active.map(({ done }) => done), ...queued.map(({ done }) => done)]);
   }, 30_000);
 
+  it("checks a queued request against the current registration before it dials", async () => {
+    const held: http.ServerResponse[] = [];
+    const paths: string[] = [];
+    const backend = http.createServer((req, res) => {
+      paths.push(req.url ?? "");
+      held.push(res);
+    });
+    const backendPort = await listen(backend);
+    let current = true;
+    const pool = new UpstreamPool({ isCurrent: () => current });
+    pools.push(pool);
+    const route: RouteInfo = {
+      hostname: "app.localhost",
+      port: backendPort,
+      pid: 1,
+      registeredAt: 1,
+    };
+    const active = Array.from({ length: 48 }, (_, index) => {
+      const downstream = new FakeServerResponse("127.0.0.1");
+      return { downstream, done: dispatchAndPipe(pool, route, downstream, `/active/${index}`) };
+    });
+    await waitFor(() => held.length === 48);
+    const queued = new FakeServerResponse("127.0.0.1");
+    const queuedDone = dispatchAndPipe(pool, route, queued, "/queued");
+    expect(queued.statusCode).toBe(0);
+
+    // The route is registered again (or gated) while the request waits.
+    current = false;
+    held.shift()!.end("done");
+    await waitFor(() => queued.statusCode !== 0);
+    expect(queued.statusCode).toBe(503);
+    await queuedDone;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(paths).not.toContain("/queued");
+
+    pool.destroy();
+    for (const { downstream } of active) downstream.destroy();
+    await Promise.all(active.map(({ done }) => done));
+  }, 30_000);
+
   it("admits WebSocket upgrades while all 48 HTTP request slots are occupied", async () => {
     const held: http.ServerResponse[] = [];
     const backend = http.createServer((_req, res) => held.push(res));

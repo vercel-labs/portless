@@ -495,7 +495,7 @@ async function startMockProxy(
         ? '  if (req.method === "POST" && req.url === "/.portless/hosts-sync") { res.writeHead(204); res.end(); return; }'
         : "",
       options.lazy === true
-        ? `  if (req.method === "POST" && req.url === ${JSON.stringify(LAZY_CAPABILITY_PATH)}) { res.writeHead(204, { ${JSON.stringify(LAZY_CAPABILITY_HEADER)}: "1" }); res.end(); return; }`
+        ? `  if (req.method === "POST" && req.url === ${JSON.stringify(LAZY_CAPABILITY_PATH)}) { res.writeHead(204, { ${JSON.stringify(LAZY_CAPABILITY_HEADER)}: "2" }); res.end(); return; }`
         : "",
       '  res.end("ok");',
       "});",
@@ -565,6 +565,7 @@ async function stopChild(child: ReturnType<typeof spawn>): Promise<void> {
 type LazyRouteRecord = {
   hostname: string;
   port: number;
+  pid?: number;
   lazy?: { controlPort?: number; token?: string };
 };
 
@@ -6321,6 +6322,122 @@ describe("CLI", { timeout: 15_000 }, () => {
           );
         } finally {
           await stopChild(child);
+        }
+      }
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "stops instead of forwarding when a process outside the command holds the port",
+      async () => {
+        const pidFile = path.join(tmpDir, "outside.pid");
+        const commandPidFile = path.join(tmpDir, "command.pid");
+        const scriptPath = path.join(tmpDir, "outside.cjs");
+        // The command leaves its process group to bind the port, so the
+        // listener is not the started command's.
+        fs.writeFileSync(
+          scriptPath,
+          [
+            'const { spawn } = require("node:child_process");',
+            'const outside = spawn(process.execPath, ["-e", `require("node:net").createServer().listen(${process.env.PORT}, "127.0.0.1")`], { detached: true, stdio: "ignore" });',
+            `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(outside.pid));`,
+            `require("node:fs").writeFileSync(${JSON.stringify(commandPidFile)}, String(process.pid));`,
+            "outside.unref();",
+            "setInterval(() => {}, 1000);",
+          ].join("\n")
+        );
+        const child = spawnLazyCli(tmpDir, [
+          "run",
+          "--lazy",
+          "--name",
+          "outside",
+          process.execPath,
+          scriptPath,
+        ]);
+        const stderr: string[] = [];
+        child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
+        try {
+          const route = await waitForLazyRoute(tmpDir, "outside.localhost");
+          await postLazyStart(route.lazy);
+          await waitForText(stderr, `Port ${route.port} is held by another process`);
+          const exited = await new Promise<number | null>((resolve) => {
+            if (child.exitCode !== null) return resolve(child.exitCode);
+            child.once("exit", (code) => resolve(code));
+          });
+          expect(exited).toBe(143);
+          // The marker was never cleared, so the proxy never forwarded, and
+          // the route is gone.
+          expect(
+            readRouteRecords(tmpDir).some((entry) => entry.hostname === "outside.localhost")
+          ).toBe(false);
+          // The run stopped the command itself through its normal shutdown.
+          const commandPid = Number(fs.readFileSync(commandPidFile, "utf8"));
+          expect(() => process.kill(commandPid, 0)).toThrow();
+        } finally {
+          await stopChild(child);
+          if (fs.existsSync(pidFile)) {
+            try {
+              process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL");
+            } catch {
+              // Already gone.
+            }
+          }
+        }
+      }
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "never hands a booting route to a listener left behind when the command exits",
+      async () => {
+        const pidFile = path.join(tmpDir, "left.pid");
+        const scriptPath = path.join(tmpDir, "left.cjs");
+        // The command starts a listener outside its process group and exits
+        // at once, before the run confirms anything on the port.
+        fs.writeFileSync(
+          scriptPath,
+          [
+            'const { spawn } = require("node:child_process");',
+            'const outside = spawn(process.execPath, ["-e", `require("node:net").createServer().listen(${process.env.PORT}, "127.0.0.1")`], { detached: true, stdio: "ignore" });',
+            `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(outside.pid));`,
+            "outside.unref();",
+          ].join("\n")
+        );
+        const child = spawnLazyCli(tmpDir, [
+          "run",
+          "--lazy",
+          "--name",
+          "left",
+          process.execPath,
+          scriptPath,
+        ]);
+        let handedOff = false;
+        const watcher = setInterval(() => {
+          const entry = readRouteRecords(tmpDir).find(
+            (route) => route.hostname === "left.localhost"
+          );
+          if (entry && (entry.lazy === undefined || entry.pid !== child.pid)) handedOff = true;
+        }, 10);
+        try {
+          const route = await waitForLazyRoute(tmpDir, "left.localhost");
+          await postLazyStart(route.lazy);
+          await new Promise<number | null>((resolve) => {
+            if (child.exitCode !== null) return resolve(child.exitCode);
+            child.once("exit", (code) => resolve(code));
+          });
+          clearInterval(watcher);
+          expect(handedOff).toBe(false);
+          expect(
+            readRouteRecords(tmpDir).some((entry) => entry.hostname === "left.localhost")
+          ).toBe(false);
+        } finally {
+          clearInterval(watcher);
+          await stopChild(child);
+          if (fs.existsSync(pidFile)) {
+            try {
+              process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL");
+            } catch {
+              // Already gone.
+            }
+          }
         }
       }
     );

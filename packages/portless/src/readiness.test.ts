@@ -93,24 +93,32 @@ describe("waitForAppReadiness", () => {
     const proxyPort = await freePort();
     const starter = await createLazyStarter();
     let starts = 0;
+    let registeredAt = 0;
     starter.arm(() => {
       starts++;
       void listen(
         http.createServer((_request, response) => response.end("ok")),
         appPort
-      );
+      ).then(() => {
+        // The run clears the marker once it confirms the started command.
+        new RouteStore(stateDir).setLazyMarker(
+          ["lazy.localhost"],
+          { pid: process.pid, registeredAt },
+          null
+        );
+      });
     });
     try {
       const lazy = { controlPort: starter.controlPort, token: starter.token };
       const getRoutes = () => [{ hostname: "lazy.localhost", port: appPort, lazy }];
       await listen(createProxyServer({ getRoutes, proxyPort }) as http.Server, proxyPort);
       process.env.PORTLESS_PORT = String(proxyPort);
-      await new RouteStore(stateDir).register({
+      ({ registeredAt } = await new RouteStore(stateDir).register({
         hostnames: ["lazy.localhost"],
         pid: process.pid,
         port: appPort,
         lazy,
-      });
+      }));
 
       const result = await waitForAppReadiness({
         name: "lazy",
@@ -120,6 +128,56 @@ describe("waitForAppReadiness", () => {
       });
       expect(result).toMatchObject({ phase: "listening", ready: true, timedOut: false });
       expect(starts).toBe(1);
+    } finally {
+      starter.close();
+    }
+  });
+
+  it("never reports a lazy route ready while its marker is set, even if its port accepts", async () => {
+    const appPort = await freePort();
+    const proxyPort = await freePort();
+    const starter = await createLazyStarter();
+    let starts = 0;
+    starter.arm(() => starts++);
+    try {
+      const lazy = { controlPort: starter.controlPort, token: starter.token };
+      const getRoutes = () => [{ hostname: "held.localhost", port: appPort, lazy }];
+      await listen(createProxyServer({ getRoutes, proxyPort }) as http.Server, proxyPort);
+      process.env.PORTLESS_PORT = String(proxyPort);
+      const store = new RouteStore(stateDir);
+      const { registeredAt } = await store.register({
+        hostnames: ["held.localhost"],
+        pid: process.pid,
+        port: appPort,
+        lazy,
+      });
+      // The run's placeholder listener, or an unconfirmed command, holds the port.
+      await listen(
+        net.createServer((socket) => socket.destroy()),
+        appPort
+      );
+
+      const idle = await waitForAppReadiness({
+        name: "held",
+        noWorktree: true,
+        timeoutMs: 300,
+        pollIntervalMs: 25,
+      });
+      expect(idle).toMatchObject({ phase: "waiting_for_listener", ready: false, timedOut: true });
+      expect(starts).toBe(1);
+
+      store.setLazyMarker(["held.localhost"], { pid: process.pid, registeredAt }, {});
+      const booting = await waitForAppReadiness({
+        name: "held",
+        noWorktree: true,
+        timeoutMs: 300,
+        pollIntervalMs: 25,
+      });
+      expect(booting).toMatchObject({
+        phase: "waiting_for_listener",
+        ready: false,
+        timedOut: true,
+      });
     } finally {
       starter.close();
     }

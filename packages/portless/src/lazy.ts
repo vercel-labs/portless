@@ -12,6 +12,13 @@ export const LAZY_CAPABILITY_PATH = "/.portless/lazy-capability";
 /** Response header that marks a proxy with lazy route support. */
 export const LAZY_CAPABILITY_HEADER = "X-Portless-Lazy";
 
+/**
+ * Value of LAZY_CAPABILITY_HEADER for a proxy that never forwards a route
+ * while its lazy marker is set, idle or booting. Proxies that answered `1`
+ * forwarded a booting route, so a run asks for this version.
+ */
+export const LAZY_CAPABILITY_VERSION = "2";
+
 /** Request header carrying the route's start token to the control server. */
 export const LAZY_TOKEN_HEADER = "X-Portless-Lazy-Token";
 
@@ -138,36 +145,66 @@ export function notifyLazyStart(route: LazyRouteInfo): void {
 }
 
 /**
- * Watch a started lazy command until its port accepts a connection, checking
- * up to `attempts` times. The route's lazy marker is cleared either way: once
- * the app listens, or once the budget runs out, so a command that never binds
- * (or binds late) stops getting a waiting response for refused connections.
- * Resolves to whether the app was seen listening.
+ * Result of one boot check: the started command holds every listener on the
+ * app port, something else holds one, or nothing is known yet.
+ */
+export type LazyBootCheck = "started" | "other" | "unknown";
+
+/**
+ * Watch a started lazy command until it alone listens on its port, for up to
+ * `timeoutMs` measured on a monotonic clock, so a wall clock change neither
+ * cuts the boot short nor extends it. The route's lazy marker, which keeps
+ * the proxy from forwarding, is cleared only once the listener is confirmed
+ * to be the command's. A listener that belongs to anything else, or a
+ * deadline that passes first, calls `fail` instead and leaves the marker in
+ * place, so the proxy only forwards to the started app. A check that throws
+ * counts as unknown. Once `cancelled` returns true (the run is stopping or
+ * the command exited), the watch ends without touching the route.
  */
 export async function watchLazyBoot(options: {
-  isListening: () => Promise<boolean>;
+  check: () => Promise<LazyBootCheck>;
   clear: () => void;
-  attempts: number;
+  fail: (reason: "other" | "timeout") => void;
+  timeoutMs: number;
   intervalMs: number;
-}): Promise<boolean> {
-  let listening = false;
-  try {
-    for (let attempt = 0; attempt < options.attempts; attempt++) {
-      if (await options.isListening()) {
-        listening = true;
-        break;
-      }
-      if (attempt + 1 < options.attempts) {
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, options.intervalMs).unref();
-        });
-      }
+  cancelled?: () => boolean;
+  now?: () => number;
+}): Promise<"started" | "other" | "timeout" | "cancelled"> {
+  const now = options.now ?? (() => performance.now());
+  const cancelled = options.cancelled ?? (() => false);
+  const deadline = now() + options.timeoutMs;
+  for (;;) {
+    if (cancelled()) return "cancelled";
+    if (now() >= deadline) {
+      options.fail("timeout");
+      return "timeout";
     }
-  } catch {
-    // A failed probe ends the watch; the marker is still cleared below.
+    let result: LazyBootCheck;
+    try {
+      result = await options.check();
+    } catch {
+      result = "unknown";
+    }
+    // The check can take a while; the run may have stopped meanwhile.
+    if (cancelled()) return "cancelled";
+    if (result === "other") {
+      options.fail("other");
+      return "other";
+    }
+    // A check that finished after the deadline does not count, even when it
+    // saw the command listening.
+    if (now() >= deadline) {
+      options.fail("timeout");
+      return "timeout";
+    }
+    if (result === "started") {
+      options.clear();
+      return "started";
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, Math.min(options.intervalMs, Math.max(0, deadline - now()))).unref();
+    });
   }
-  options.clear();
-  return listening;
 }
 
 /** A lazy run's own listener on its reserved app port, held until the command starts. */

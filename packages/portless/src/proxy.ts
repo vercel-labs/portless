@@ -4,7 +4,12 @@ import * as http2 from "node:http2";
 import * as net from "node:net";
 import type { ProxyPageContext, ProxyServerOptions, RouteInfo } from "./types.js";
 import { UpstreamPool } from "./upstream-pool.js";
-import { notifyLazyStart, LAZY_CAPABILITY_HEADER, LAZY_CAPABILITY_PATH } from "./lazy.js";
+import {
+  notifyLazyStart,
+  LAZY_CAPABILITY_HEADER,
+  LAZY_CAPABILITY_PATH,
+  LAZY_CAPABILITY_VERSION,
+} from "./lazy.js";
 import { isLoopbackPeer, parsePort } from "./utils.js";
 import { renderPage } from "./pages.js";
 import { LEASE_ACK, LEASE_HEADER, LEASE_PATH } from "./idle-exit.js";
@@ -186,14 +191,15 @@ const LAZY_STARTING_UPGRADE_RESPONSE =
   LAZY_STARTING_TEXT;
 
 /**
- * Whether a lazy route's command has not started yet. Its app port belongs to
- * no app of this route until the run hands it over, so the proxy must not
- * forward there.
+ * Whether a lazy route is idle or still booting. Until the run confirms that
+ * the started command itself listens on the app port, it keeps the marker,
+ * so the proxy only forwards to the started app and never to whatever else
+ * holds the port meanwhile.
  */
-function isIdleLazyRoute(
+function isLazyRoute(
   route: RouteInfo
 ): route is RouteInfo & { lazy: NonNullable<RouteInfo["lazy"]> } {
-  return route.lazy?.controlPort !== undefined;
+  return route.lazy !== undefined;
 }
 
 /**
@@ -208,7 +214,7 @@ function handleLazyCapabilityRequest(req: http.IncomingMessage, res: http.Server
   }
   req.resume();
   res.writeHead(204, {
-    [LAZY_CAPABILITY_HEADER]: "1",
+    [LAZY_CAPABILITY_HEADER]: LAZY_CAPABILITY_VERSION,
     "Cache-Control": "no-store",
   });
   res.end();
@@ -541,7 +547,21 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     return renderPage(context);
   };
 
-  const pool = new UpstreamPool();
+  const pool = new UpstreamPool({
+    // A queued request only dials if its route is still the same registration
+    // and not gated behind a lazy start.
+    isCurrent: (route) => {
+      const current = getRoutes().find((entry) => entry.hostname === route.hostname);
+      return (
+        current !== undefined &&
+        current.lazy === undefined &&
+        current.port === route.port &&
+        current.pid === route.pid &&
+        current.registeredAt === route.registeredAt &&
+        current.bindHost === route.bindHost
+      );
+    },
+  });
 
   const refusesPeer = (address: string | undefined) => loopbackOnly && !isLoopbackPeer(address);
 
@@ -678,11 +698,11 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       return;
     }
 
-    // An idle lazy route's command has not started, so nothing it owns listens
-    // on the app port yet. Never forward there: wake the command and answer
-    // that it is starting. The run retires the wake endpoint once it hands the
-    // port to the command, and only then does traffic reach the backend.
-    if (isIdleLazyRoute(route)) {
+    // A lazy route's app is not confirmed on the app port yet. Never forward
+    // there: wake the command if it is idle and answer that it is starting.
+    // The run drops the marker once the started command listens, and only
+    // then does traffic reach the backend.
+    if (isLazyRoute(route)) {
       notifyLazyStart(route.lazy);
       req.resume();
       res.setHeader("Retry-After", "1");
@@ -732,7 +752,9 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           const detail =
             reason === "queue_full"
               ? "Too many requests are queued for the target app. Try again shortly."
-              : "The request waited too long in the proxy queue for the target app.";
+              : reason === "route_changed"
+                ? "The target app's route changed while the request waited. Try again."
+                : "The request waited too long in the proxy queue for the target app.";
           sendError("service_unavailable", requestHost, {
             status: 503,
             message: detail,
@@ -808,25 +830,10 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
             handleRequest(req, res, true);
             return;
           }
-          // A lazy route whose command is still booting refuses connections
-          // until it binds. Starting it here covers the first request without
-          // waking the owner on every later one, and the refusal is a start in
-          // progress rather than a crash.
-          const starting = route.lazy !== undefined && errWithCode.code === "ECONNREFUSED";
-          if (starting && route.lazy) notifyLazyStart(route.lazy);
-          if (errWithCode.code !== "ABORT_ERR" && !starting) {
+          if (errWithCode.code !== "ABORT_ERR") {
             onError(`Proxy error for ${getRequestHost(req)}: ${formatProxyError(err)}`);
           }
           if (!res.headersSent) {
-            if (starting) {
-              res.setHeader("Retry-After", "1");
-              sendError("starting", getRequestHost(req), {
-                status: 503,
-                message: LAZY_STARTING_MESSAGE,
-                code: errWithCode.code,
-              });
-              return;
-            }
             const detail = isTlsError(errWithCode)
               ? "Could not connect to the target app over HTTPS. Check that it supports TLS on the configured port."
               : errWithCode.code === "ECONNREFUSED"
@@ -886,7 +893,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       return;
     }
 
-    if (isIdleLazyRoute(route)) {
+    if (isLazyRoute(route)) {
       notifyLazyStart(route.lazy);
       if (socket.writable) socket.end(LAZY_STARTING_UPGRADE_RESPONSE);
       else socket.destroy();
@@ -951,17 +958,8 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
 
     proxyReq.on("error", (err) => {
       if (socket.destroyed) return;
-      const code = (err as NodeJS.ErrnoException).code;
-      // A lazy app that is not listening yet is starting, not crashed: wake
-      // it and tell the client to retry, as the HTTP path does.
-      const starting = route.lazy !== undefined && code === "ECONNREFUSED";
-      if (starting && route.lazy) notifyLazyStart(route.lazy);
-      if (code !== "ABORT_ERR" && !starting) {
+      if ((err as NodeJS.ErrnoException).code !== "ABORT_ERR") {
         onError(`WebSocket proxy error for ${getRequestHost(req)}: ${formatProxyError(err)}`);
-      }
-      if (starting && !handshakeRelayed && socket.writable) {
-        socket.end(LAZY_STARTING_UPGRADE_RESPONSE);
-        return;
       }
       // A dead backend (ECONNREFUSED) or a malformed rejection (e.g. Next.js
       // dev writes a bare "Unauthorized" with no status line when an Origin
@@ -1060,7 +1058,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       return;
     }
 
-    if (isIdleLazyRoute(route)) {
+    if (isLazyRoute(route)) {
       notifyLazyStart(route.lazy);
       res.writeHead(503, { "content-type": "text/plain", "retry-after": "1" });
       res.end(LAZY_STARTING_TEXT);
@@ -1151,18 +1149,8 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
 
     proxyReq.on("error", (err) => {
       if (res.destroyed || req.stream.destroyed || req.stream.closed) return;
-      const code = (err as NodeJS.ErrnoException).code;
-      // A lazy app that is not listening yet is starting, not crashed: wake
-      // it and tell the client to retry, as the HTTP path does.
-      const starting = route.lazy !== undefined && code === "ECONNREFUSED";
-      if (starting && route.lazy) notifyLazyStart(route.lazy);
-      if (code !== "ABORT_ERR" && !starting) {
+      if ((err as NodeJS.ErrnoException).code !== "ABORT_ERR") {
         onError(`WebSocket proxy error for ${getRequestHost(compatReq)}: ${formatProxyError(err)}`);
-      }
-      if (starting && !res.headersSent) {
-        res.writeHead(503, { "content-type": "text/plain", "retry-after": "1" });
-        res.end(LAZY_STARTING_TEXT);
-        return;
       }
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "text/plain" });

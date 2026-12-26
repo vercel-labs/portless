@@ -106,6 +106,47 @@ describe("upstream dialing", () => {
     expect(connections).toBeLessThan(100);
   });
 
+  it("opens a new upstream connection when the route is registered again", async () => {
+    const connections: string[] = [];
+    const backend = http.createServer((_req, res) => res.end("ok"));
+    backend.on("connection", (socket) => connections.push(`${socket.remotePort}`));
+    const backendPort = await listen(backend);
+
+    let route: RouteInfo = {
+      hostname: "myapp.localhost",
+      port: backendPort,
+      pid: 1000,
+      registeredAt: 1,
+    };
+    const proxyPort = await listen(
+      createProxyServer({ getRoutes: () => [route], proxyPort: 1355 }) as http.Server
+    );
+    const get = () =>
+      new Promise<number>((resolve, reject) => {
+        const req = http.get(
+          { port: proxyPort, headers: { host: "myapp.localhost" }, agent: false },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          }
+        );
+        req.on("error", reject);
+      });
+
+    expect(await get()).toBe(200);
+    expect(await get()).toBe(200);
+    // The same registration reuses its keep-alive socket.
+    expect(connections).toHaveLength(1);
+
+    // A new registration on the same port never reuses that socket.
+    route = { ...route, registeredAt: 2 };
+    expect(await get()).toBe(200);
+    expect(connections).toHaveLength(2);
+    route = { ...route, pid: 1001 };
+    expect(await get()).toBe(200);
+    expect(connections).toHaveLength(3);
+  });
+
   it("releases failed dial slots so queued requests receive an answer", async () => {
     const backend = http.createServer();
     const backendPort = await listen(backend);
