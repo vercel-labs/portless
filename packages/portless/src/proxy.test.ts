@@ -25,6 +25,7 @@ import {
 import type { ProxyServer } from "./proxy.js";
 import type { RouteInfo } from "./types.js";
 import { ensureCerts } from "./certs.js";
+import { createLazyStarter, LAZY_CAPABILITY_HEADER, LAZY_CAPABILITY_PATH } from "./lazy.js";
 
 const TEST_PROXY_PORT = 1355;
 
@@ -1515,6 +1516,358 @@ describe("createProxyServer", () => {
 
       expect(response).toContain("400");
       expect(response).toContain("Missing Host header");
+    });
+  });
+
+  describe("lazy routes", () => {
+    /** A loopback port nothing listens on now, which a lazy app can bind later. */
+    async function reservedPort(): Promise<number> {
+      const probe = net.createServer();
+      await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", () => resolve()));
+      const addr = probe.address() as net.AddressInfo;
+      await new Promise<void>((resolve) => probe.close(() => resolve()));
+      return addr.port;
+    }
+
+    async function waitFor(check: () => boolean): Promise<void> {
+      const deadline = Date.now() + 2_000;
+      while (!check()) {
+        if (Date.now() > deadline) throw new Error("Timed out waiting for the lazy start");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+
+    it("returns a waiting 503 and starts the app on its first request", async () => {
+      const port = await reservedPort();
+      const starter = await createLazyStarter();
+      let starts = 0;
+      starter.arm(() => {
+        starts++;
+      });
+      try {
+        const errors: string[] = [];
+        const routes: RouteInfo[] = [
+          {
+            hostname: "lazy.localhost",
+            port,
+            lazy: { controlPort: starter.controlPort, token: starter.token },
+          },
+        ];
+        const server = trackServer(
+          createProxyServer({
+            getRoutes: () => routes,
+            proxyPort: TEST_PROXY_PORT,
+            onError: (msg) => errors.push(msg),
+          })
+        );
+        await listen(server);
+
+        const waitingJson = await request(server, {
+          host: "lazy.localhost",
+          accept: "application/json",
+        });
+        expect(waitingJson.status).toBe(503);
+        expect(waitingJson.headers["retry-after"]).toBe("1");
+        expect(JSON.parse(waitingJson.body)).toMatchObject({
+          error: "starting",
+          upstream: "lazy.localhost",
+          message: "The app is starting on its first request. Retry in a moment.",
+        });
+        await waitFor(() => starts === 1);
+
+        const waitingHtml = await request(server, { host: "lazy.localhost" });
+        expect(waitingHtml.status).toBe(503);
+        expect(waitingHtml.headers["retry-after"]).toBe("1");
+        expect(waitingHtml.body).toContain("503 - Service Unavailable");
+        expect(waitingHtml.body).toContain("The app is starting on its first request.");
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(starts).toBe(1);
+        expect(errors).toEqual([]);
+
+        // The run retires the wake endpoint when it hands the port to the
+        // command, and drops the marker once the command is confirmed on the
+        // port; only then does the proxy forward.
+        routes[0] = { ...routes[0]!, lazy: {} };
+        const app = trackServer(http.createServer((_req, res) => res.end("app")));
+        await new Promise<void>((resolve) => app.listen(port, "127.0.0.1", resolve));
+        const booting = await request(server, { host: "lazy.localhost" });
+        expect(booting.status).toBe(503);
+        routes[0] = { hostname: "lazy.localhost", port };
+        const proxied = await request(server, { host: "lazy.localhost" });
+        expect(proxied.status).toBe(200);
+        expect(proxied.body).toBe("app");
+        expect(starts).toBe(1);
+      } finally {
+        starter.close();
+      }
+    });
+
+    it("never forwards an idle lazy route to another listener on its port", async () => {
+      const port = await reservedPort();
+      let otherHits = 0;
+      const otherListener = trackServer(
+        http.createServer((_req, res) => {
+          otherHits++;
+          res.end("other app");
+        })
+      );
+      otherListener.on("upgrade", (_req, socket) => {
+        otherHits++;
+        socket.destroy();
+      });
+      await new Promise<void>((resolve) => otherListener.listen(port, "127.0.0.1", resolve));
+
+      const starter = await createLazyStarter();
+      let starts = 0;
+      starter.arm(() => {
+        starts++;
+      });
+      try {
+        const server = trackServer(
+          createProxyServer({
+            getRoutes: () => [
+              {
+                hostname: "idle.lazy.localhost",
+                port,
+                lazy: { controlPort: starter.controlPort, token: starter.token },
+              },
+            ],
+            proxyPort: TEST_PROXY_PORT,
+            onError: () => {},
+          })
+        );
+        await listen(server);
+
+        const res = await request(server, {
+          host: "idle.lazy.localhost",
+          method: "POST",
+          accept: "application/json",
+        });
+        expect(res.status).toBe(503);
+        expect(res.headers["retry-after"]).toBe("1");
+        expect(JSON.parse(res.body)).toMatchObject({ error: "starting" });
+        expect(res.body).not.toContain("other app");
+
+        const addr = server.address() as net.AddressInfo;
+        const upgrade = await new Promise<string>((resolve) => {
+          let data = "";
+          const socket = net.connect(addr.port, "127.0.0.1", () => {
+            socket.write(
+              "GET / HTTP/1.1\r\nHost: idle.lazy.localhost\r\nConnection: Upgrade\r\n" +
+                "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+          });
+          socket.on("data", (chunk: Buffer) => {
+            data += chunk.toString("utf8");
+          });
+          socket.on("error", () => resolve(data));
+          socket.on("close", () => resolve(data));
+        });
+        expect(upgrade.startsWith("HTTP/1.1 503 Service Unavailable\r\n")).toBe(true);
+
+        await waitFor(() => starts === 1);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(otherHits).toBe(0);
+      } finally {
+        starter.close();
+      }
+    });
+
+    it("only forwards a booting route once the run confirms the started app", async () => {
+      const port = await reservedPort();
+      // A listener the run has not confirmed as the started command holds the
+      // port while the route boots.
+      let otherHits = 0;
+      const otherListener = trackServer(
+        http.createServer((_req, res) => {
+          otherHits++;
+          res.end("other app");
+        })
+      );
+      otherListener.on("upgrade", (_req, socket) => {
+        otherHits++;
+        socket.destroy();
+      });
+      await new Promise<void>((resolve) => otherListener.listen(port, "127.0.0.1", resolve));
+      const server = trackServer(
+        createProxyServer({
+          getRoutes: () => [{ hostname: "boot.localhost", port, lazy: {} }],
+          proxyPort: TEST_PROXY_PORT,
+          onError: () => {},
+        })
+      );
+      await listen(server);
+
+      const waiting = await request(server, { host: "boot.localhost" });
+      expect(waiting.status).toBe(503);
+      expect(waiting.headers["retry-after"]).toBe("1");
+      expect(waiting.body).toContain("The app is starting on its first request.");
+      expect(waiting.body).not.toContain("other app");
+
+      const addr = server.address() as net.AddressInfo;
+      const upgrade = await new Promise<string>((resolve) => {
+        let data = "";
+        const socket = net.connect(addr.port, "127.0.0.1", () => {
+          socket.write(
+            "GET / HTTP/1.1\r\nHost: boot.localhost\r\nConnection: Upgrade\r\n" +
+              "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+          );
+        });
+        socket.on("data", (chunk: Buffer) => {
+          data += chunk.toString("utf8");
+        });
+        socket.on("error", () => resolve(data));
+        socket.on("close", () => resolve(data));
+      });
+      expect(upgrade.startsWith("HTTP/1.1 503 Service Unavailable\r\n")).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(otherHits).toBe(0);
+    });
+
+    it("starts a lazy app for a WebSocket upgrade and answers a waiting 503", async () => {
+      const port = await reservedPort();
+      const starter = await createLazyStarter();
+      let starts = 0;
+      starter.arm(() => {
+        starts++;
+      });
+      try {
+        const errors: string[] = [];
+        const server = trackServer(
+          createProxyServer({
+            getRoutes: () => [
+              {
+                hostname: "ws.lazy.localhost",
+                port,
+                lazy: { controlPort: starter.controlPort, token: starter.token },
+              },
+            ],
+            proxyPort: TEST_PROXY_PORT,
+            onError: (msg) => errors.push(msg),
+          })
+        );
+        await listen(server);
+        const addr = server.address() as net.AddressInfo;
+        const response = await new Promise<string>((resolve) => {
+          let data = "";
+          const socket = net.connect(addr.port, "127.0.0.1", () => {
+            socket.write(
+              "GET / HTTP/1.1\r\nHost: ws.lazy.localhost\r\nConnection: Upgrade\r\n" +
+                "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+          });
+          socket.on("data", (chunk: Buffer) => {
+            data += chunk.toString("utf8");
+          });
+          socket.on("error", () => resolve(data));
+          socket.on("close", () => resolve(data));
+        });
+        expect(response.startsWith("HTTP/1.1 503 Service Unavailable\r\n")).toBe(true);
+        expect(response).toMatch(/\r\nRetry-After: 1\r\n/i);
+        expect(response).toContain("The app is starting on its first request.");
+        await waitFor(() => starts === 1);
+        expect(errors).toEqual([]);
+      } finally {
+        starter.close();
+      }
+    });
+
+    it("keeps the 502 and error log for a non-lazy WebSocket upgrade to a closed port", async () => {
+      const port = await reservedPort();
+      const errors: string[] = [];
+      const server = trackServer(
+        createProxyServer({
+          getRoutes: () => [{ hostname: "ws.plain.localhost", port }],
+          proxyPort: TEST_PROXY_PORT,
+          onError: (msg) => errors.push(msg),
+        })
+      );
+      await listen(server);
+      const addr = server.address() as net.AddressInfo;
+      const response = await new Promise<string>((resolve) => {
+        let data = "";
+        const socket = net.connect(addr.port, "127.0.0.1", () => {
+          socket.write(
+            "GET / HTTP/1.1\r\nHost: ws.plain.localhost\r\nConnection: Upgrade\r\n" +
+              "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+          );
+        });
+        socket.on("data", (chunk: Buffer) => {
+          data += chunk.toString("utf8");
+        });
+        socket.on("error", () => resolve(data));
+        socket.on("close", () => resolve(data));
+      });
+      expect(response.startsWith("HTTP/1.1 502 Bad Gateway\r\n")).toBe(true);
+      expect(response).not.toMatch(/Retry-After/i);
+      expect(errors.some((msg) => msg.includes("WebSocket proxy error"))).toBe(true);
+    });
+    it("answers the lazy capability probe on loopback only", async () => {
+      const server = trackServer(
+        createProxyServer({ getRoutes: () => [], proxyPort: TEST_PROXY_PORT })
+      );
+      await listen(server);
+      const addr = server.address() as net.AddressInfo;
+
+      const probe = await request(server, {
+        host: `127.0.0.1:${addr.port}`,
+        path: LAZY_CAPABILITY_PATH,
+        method: "POST",
+        accept: "application/json",
+      });
+      expect(probe.status).toBe(204);
+      expect(probe.headers[LAZY_CAPABILITY_HEADER.toLowerCase()]).toBe("2");
+      expect(probe.headers["cache-control"]).toBe("no-store");
+    });
+
+    it("refuses the lazy capability probe from a non-loopback peer", async (ctx) => {
+      const lanIp = Object.values(os.networkInterfaces())
+        .flat()
+        .find((entry) => entry && entry.family === "IPv4" && !entry.internal)?.address;
+      if (!lanIp) return ctx.skip();
+
+      const server = trackServer(
+        createProxyServer({ getRoutes: () => [], proxyPort: TEST_PROXY_PORT })
+      );
+      await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", () => resolve()));
+      const addr = server.address() as net.AddressInfo;
+
+      // A loopback Host reaches the capability handler, so the peer check is
+      // what turns this request away.
+      const remote = await new Promise<{ status: number; lazy: unknown; body: string }>(
+        (resolve, reject) => {
+          const req = http.request(
+            {
+              hostname: lanIp,
+              port: addr.port,
+              path: LAZY_CAPABILITY_PATH,
+              method: "POST",
+              headers: { host: `127.0.0.1:${addr.port}` },
+            },
+            (res) => {
+              let body = "";
+              res.setEncoding("utf8");
+              res.on("data", (chunk: string) => (body += chunk));
+              res.on("end", () =>
+                resolve({
+                  status: res.statusCode ?? 0,
+                  lazy: res.headers[LAZY_CAPABILITY_HEADER.toLowerCase()],
+                  body,
+                })
+              );
+            }
+          );
+          req.on("error", reject);
+          req.end();
+        }
+      );
+      expect(remote.status).toBe(403);
+      expect(remote.body).toBe("Forbidden");
+      expect(remote.lazy).toBeUndefined();
     });
   });
 
@@ -4403,6 +4756,71 @@ describe("createProxyServer with TLS (HTTP/2)", () => {
       expect(result.location).toBe("/login");
     } finally {
       client.close();
+    }
+  });
+
+  it("wakes a lazy route on an HTTP/2 WebSocket extended CONNECT and answers a waiting 503", async () => {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const appPort = (probe.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const starter = await createLazyStarter();
+    let starts = 0;
+    starter.arm(() => {
+      starts++;
+    });
+    try {
+      const errors: string[] = [];
+      const routes: RouteInfo[] = [
+        {
+          hostname: "lazyws.localhost",
+          port: appPort,
+          lazy: { controlPort: starter.controlPort, token: starter.token },
+        },
+      ];
+      const server = trackServer(
+        createProxyServer({
+          getRoutes: () => routes,
+          proxyPort: TEST_PROXY_PORT,
+          onError: (msg) => errors.push(msg),
+          tls: { cert: tlsCert, key: tlsKey },
+        })
+      );
+      await listen(server);
+
+      const { client } = await h2Session(server);
+      try {
+        const headers = await new Promise<http2.IncomingHttpHeaders>((resolve, reject) => {
+          const req = client.request({
+            ":method": "CONNECT",
+            ":protocol": "websocket",
+            ":path": "/",
+            ":authority": "lazyws.localhost",
+            ":scheme": "https",
+          });
+          req.on("error", reject);
+          req.on("response", (responseHeaders) => {
+            resolve(responseHeaders);
+            req.close();
+          });
+          req.end();
+        });
+        expect(headers[":status"]).toBe(503);
+        expect(headers["retry-after"]).toBe("1");
+      } finally {
+        client.close();
+      }
+
+      const deadline = Date.now() + 2_000;
+      while (starts === 0) {
+        if (Date.now() > deadline) throw new Error("Timed out waiting for the lazy start");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(starts).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      starter.close();
     }
   });
 

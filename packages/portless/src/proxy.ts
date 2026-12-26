@@ -4,6 +4,12 @@ import * as http2 from "node:http2";
 import * as net from "node:net";
 import type { ProxyPageContext, ProxyServerOptions, RouteInfo } from "./types.js";
 import { UpstreamPool } from "./upstream-pool.js";
+import {
+  notifyLazyStart,
+  LAZY_CAPABILITY_HEADER,
+  LAZY_CAPABILITY_PATH,
+  LAZY_CAPABILITY_VERSION,
+} from "./lazy.js";
 import { isLoopbackPeer, parsePort } from "./utils.js";
 import { renderPage } from "./pages.js";
 import { LEASE_ACK, LEASE_HEADER, LEASE_PATH } from "./idle-exit.js";
@@ -167,6 +173,51 @@ function isAuthorizedDaemonRequest(
     isValidHostsSyncToken(hostsSyncToken) &&
     crypto.timingSafeEqual(Buffer.from(suppliedToken), Buffer.from(hostsSyncToken))
   );
+}
+
+/** Message for a request that reached a lazy route before its app listens. */
+const LAZY_STARTING_MESSAGE = "The app is starting on its first request. Retry in a moment.";
+
+/** Plain-text body for a WebSocket handshake that reached a starting lazy app. */
+const LAZY_STARTING_TEXT = `Service Unavailable: ${LAZY_STARTING_MESSAGE}\n`;
+
+/** Raw HTTP/1.1 answer to a WebSocket upgrade that reached a starting lazy app. */
+const LAZY_STARTING_UPGRADE_RESPONSE =
+  "HTTP/1.1 503 Service Unavailable\r\n" +
+  "Content-Type: text/plain\r\n" +
+  "Retry-After: 1\r\n" +
+  "Connection: close\r\n" +
+  "\r\n" +
+  LAZY_STARTING_TEXT;
+
+/**
+ * Whether a lazy route is idle or still booting. Until the run confirms that
+ * the started command itself listens on the app port, it keeps the marker,
+ * so the proxy only forwards to the started app and never to whatever else
+ * holds the port meanwhile.
+ */
+function isLazyRoute(
+  route: RouteInfo
+): route is RouteInfo & { lazy: NonNullable<RouteInfo["lazy"]> } {
+  return route.lazy !== undefined;
+}
+
+/**
+ * Answer whether this proxy can wake lazy routes. It carries no state, so any
+ * loopback client may ask, and it stays outside the route table.
+ */
+function handleLazyCapabilityRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+  if (!isLoopbackPeer(req.socket.remoteAddress)) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("Forbidden");
+    return;
+  }
+  req.resume();
+  res.writeHead(204, {
+    [LAZY_CAPABILITY_HEADER]: LAZY_CAPABILITY_VERSION,
+    "Cache-Control": "no-store",
+  });
+  res.end();
 }
 
 function handleHostsSyncRequest(
@@ -496,7 +547,21 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     return renderPage(context);
   };
 
-  const pool = new UpstreamPool();
+  const pool = new UpstreamPool({
+    // A queued request only dials if its route is still the same registration
+    // and not gated behind a lazy start.
+    isCurrent: (route) => {
+      const current = getRoutes().find((entry) => entry.hostname === route.hostname);
+      return (
+        current !== undefined &&
+        current.lazy === undefined &&
+        current.port === route.port &&
+        current.pid === route.pid &&
+        current.registeredAt === route.registeredAt &&
+        current.bindHost === route.bindHost
+      );
+    },
+  });
 
   const refusesPeer = (address: string | undefined) => loopbackOnly && !isLoopbackPeer(address);
 
@@ -530,6 +595,10 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     }
 
     if (req.method === "POST" && isLoopbackAuthority(rawHost.toLowerCase())) {
+      if (req.url === LAZY_CAPABILITY_PATH) {
+        handleLazyCapabilityRequest(req, res);
+        return;
+      }
       if (req.url === HOSTS_SYNC_PATH) {
         handleHostsSyncRequest(req, res, onHostsSyncRequest, hostsSyncToken);
         return;
@@ -629,6 +698,21 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
       return;
     }
 
+    // A lazy route's app is not confirmed on the app port yet. Never forward
+    // there: wake the command if it is idle and answer that it is starting.
+    // The run drops the marker once the started command listens, and only
+    // then does traffic reach the backend.
+    if (isLazyRoute(route)) {
+      notifyLazyStart(route.lazy);
+      req.resume();
+      res.setHeader("Retry-After", "1");
+      sendError("starting", getRequestHost(req), {
+        status: 503,
+        message: LAZY_STARTING_MESSAGE,
+      });
+      return;
+    }
+
     const proxyReqHeaders = buildUpstreamHeaders(req, route, hops, true);
     // HTTP/2 frames the body itself, so a stream can carry DATA with no
     // content-length. Node only adds chunked framing by default for methods
@@ -668,7 +752,9 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
           const detail =
             reason === "queue_full"
               ? "Too many requests are queued for the target app. Try again shortly."
-              : "The request waited too long in the proxy queue for the target app.";
+              : reason === "route_changed"
+                ? "The target app's route changed while the request waited. Try again."
+                : "The request waited too long in the proxy queue for the target app.";
           sendError("service_unavailable", requestHost, {
             status: 503,
             message: detail,
@@ -804,6 +890,13 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
 
     if (!route) {
       socket.destroy();
+      return;
+    }
+
+    if (isLazyRoute(route)) {
+      notifyLazyStart(route.lazy);
+      if (socket.writable) socket.end(LAZY_STARTING_UPGRADE_RESPONSE);
+      else socket.destroy();
       return;
     }
 
@@ -962,6 +1055,13 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
     if (!route) {
       res.writeHead(404, { "content-type": "text/plain" });
       res.end(`No app registered for ${getRequestHost(compatReq)}\n`);
+      return;
+    }
+
+    if (isLazyRoute(route)) {
+      notifyLazyStart(route.lazy);
+      res.writeHead(503, { "content-type": "text/plain", "retry-after": "1" });
+      res.end(LAZY_STARTING_TEXT);
       return;
     }
 

@@ -40,6 +40,7 @@ portless run next dev                    # infer name from project
 portless run --name myapp next dev       # override inferred name
 portless run --name brand-a --name brand-b vite dev
 portless run --no-stdin mix phx.server
+portless run --lazy --name pdf-service pnpm dev  # start on the first request
 portless myapp next dev                  # explicit name
 portless api pnpm start
 portless docs.myapp next dev
@@ -72,6 +73,10 @@ portless docs.myapp next dev
     <tr>
       <td>`--app-port <number>`</td>
       <td>Use a fixed port for the app instead of auto-assignment. Also configurable via `PORTLESS_APP_PORT` or `portless.json`. A monorepo run refuses `PORTLESS_APP_PORT` when several proxied apps would start; set a per-app `appPort` instead.</td>
+    </tr>
+    <tr>
+      <td>`--lazy`</td>
+      <td>Register the route and reserve its port now, and start the command on the first request to the URL. While the app boots, the proxy answers `503` with `Retry-After: 1`. Not accepted with a Tailscale share or a tunnel.</td>
     </tr>
     <tr>
       <td>`--app-host <address>`</td>
@@ -151,6 +156,8 @@ When you press Ctrl+C, portless forwards the interrupt and waits for the command
 If a wrapped command self-daemonizes, exiting while its server keeps listening on the assigned port, portless keeps the route pointed at that server and prints its PID. The route goes away when the server stops.
 
 A conflict with an existing route names the owning process, its recorded directory, and its branch when available, and calls out a directory that no longer exists, which usually means a removed worktree. Use `--force` to take the route over, or stop the other process.
+
+With `--lazy`, portless registers the route, reserves the app port, and prints the URL without starting the command. The first request to the URL starts it. Until the started command listens on the app port, the proxy answers `503` with `Retry-After: 1`, WebSocket handshakes included, and only then forwards requests to it. If another process holds the app port instead, or the command does not listen within 60 seconds of starting, the run removes the route and stops. Lazy mode cannot be combined with a Tailscale share or a tunnel, because those bypass the proxy and cannot wake the app. A fixed `--app-port` must be free and not used by another route, unless `--force` takes over the route that holds it, and a proxy started by an older portless must be restarted with `portless proxy stop` before it can wake a lazy route. `portless list --json` and `portless get --json` report `lazy` as `idle` before the first request and `starting` while the command boots.
 
 In non-interactive environments (no TTY, or `CI=1`), portless exits with a descriptive error instead of prompting, so task runners such as Turborepo and CI scripts fail early with a clear message.
 
@@ -733,7 +740,7 @@ Starts a stdio MCP server using line-delimited JSON-RPC. It supports MCP `2026-0
 
 `proxy_start` accepts `bindAll` for the same bind-all mode as `--bind-all`, `noHttpRedirect` or `redirectPort` for the HTTP-to-HTTPS redirect listener, and `idleExit` with an optional `idleExitAfter` in seconds for idle exit. `proxy_status` returns the same report as `portless proxy status`, and `json: true` prints it as one line of JSON.
 
-`wait_ready` waits for a named app to register a route and start listening. Pass `path` to probe an HTTP path through the proxy, and `expectedStatus` with it to require a specific status code; otherwise any 2xx or 3xx response is accepted. `noWorktree` skips config loading and worktree naming, and `timeoutMs` defaults to 30000. The result reports `ready`, `state` (`waiting_for_route`, `waiting_for_listener`, `waiting_for_proxy`, `waiting_for_http`, `listening`, or `ready`), `url`, `elapsedMs`, and `timedOut`. A timeout returns `isError: true` with the last observed state. The tool never stops or modifies the app.
+`wait_ready` waits for a named app to register a route and start listening. Pass `path` to probe an HTTP path through the proxy, and `expectedStatus` with it to require a specific status code; otherwise any 2xx or 3xx response is accepted. `noWorktree` skips config loading and worktree naming, and `timeoutMs` defaults to 30000. The result reports `ready`, `state` (`waiting_for_route`, `waiting_for_listener`, `waiting_for_proxy`, `waiting_for_http`, `listening`, or `ready`), `url`, `elapsedMs`, and `timedOut`. A timeout returns `isError: true` with the last observed state. The tool never stops or modifies the app. For a `--lazy` route that has not started, it sends one request through the proxy so the command starts.
 
 Elicitation confirms gated tool calls when the client supports form elicitation. `--elicit <categories>` takes a comma-separated list of `destructive`, `network`, `all`, or `none` and defaults to `destructive`; `PORTLESS_MCP_ELICIT` sets the default when the flag is absent. `destructive` covers `proxy_stop`, `alias_remove`, `prune`, and `alias_add` with `force: true`. `network` covers `proxy_start` with `lan` or `bindAll`. `all` enables both categories, and `none` disables confirmation. `none` cannot be combined with other categories.
 

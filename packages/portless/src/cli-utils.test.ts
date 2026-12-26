@@ -32,6 +32,7 @@ import {
   isPortListening,
   isProxyRunning,
   probeBindAddress,
+  proxySupportsLazyRoutes,
   proxySupportsRouteBindHost,
   inspectProxy,
   toProxyStatus,
@@ -43,6 +44,11 @@ import {
   matchWindowsCommandLine,
   resolveWindowsSpawn,
   parsePidFromNetstat,
+  parseListenerPidsFromNetstat,
+  parseBsdNetstatListeners,
+  parseLsofListeners,
+  judgeBsdListeners,
+  portListenerOwner,
   resolveStateDir,
   ownedProcessIds,
   getProcessStartTime,
@@ -448,6 +454,210 @@ describe("constants", () => {
 
   it("USER_STATE_DIR is in home directory", () => {
     expect(USER_STATE_DIR).toBe(path.join(os.homedir(), ".portless"));
+  });
+});
+
+describe("parseListenerPidsFromNetstat", () => {
+  it("lists every IPv4 and IPv6 listener on the port and nothing else", () => {
+    const output = [
+      "  Proto  Local Address          Foreign Address        State           PID",
+      "  TCP    127.0.0.1:1355         0.0.0.0:0              LISTENING       9876",
+      "  TCP    [::1]:1355             [::]:0                 LISTENING       4444",
+      "  TCP    [::1]:1355             [::]:0                 LISTENING       4444",
+      "  TCP    127.0.0.1:1355         127.0.0.1:52000        ESTABLISHED     5500",
+      "  TCP    0.0.0.0:13550          0.0.0.0:0              LISTENING       3200",
+      "  UDP    127.0.0.1:1355         *:*                                    7777",
+    ].join("\r\n");
+    expect(parseListenerPidsFromNetstat(output, 1355)).toEqual([9876, 4444]);
+    expect(parseListenerPidsFromNetstat(output, 9999)).toEqual([]);
+  });
+
+  it("finds listeners whatever language the state column is in", () => {
+    const german = [
+      "Aktive Verbindungen",
+      "",
+      "  Proto  Lokale Adresse         Remoteadresse          Status           PID",
+      "  TCP    127.0.0.1:1355         0.0.0.0:0              ABHÖREN          9876",
+      "  TCP    [::1]:1355             [::]:0                 ABHÖREN          4444",
+      "  TCP    127.0.0.1:1355         127.0.0.1:52000        HERGESTELLT      5500",
+      "  TCP    127.0.0.1:52000        127.0.0.1:1355         HERGESTELLT      5501",
+    ].join("\r\n");
+    const french = [
+      "Connexions actives",
+      "",
+      "  Proto  Adresse locale         Adresse distante       État             PID",
+      "  TCP    127.0.0.1:1355         0.0.0.0:0              À l'écoute       9876",
+      "  TCP    [::]:1355              [::]:0                 À l'écoute       4444",
+      "  TCP    127.0.0.1:1355         127.0.0.1:52000        ÉTABLIE          5500",
+      "  TCP    127.0.0.1:1355         127.0.0.1:52001        TIME_WAIT        0",
+    ].join("\r\n");
+    expect(parseListenerPidsFromNetstat(german, 1355)).toEqual([9876, 4444]);
+    expect(parseListenerPidsFromNetstat(french, 1355)).toEqual([9876, 4444]);
+    expect(parseListenerPidsFromNetstat(german, 52000)).toEqual([]);
+  });
+});
+
+describe("macOS listener inventory", () => {
+  const NETSTAT = [
+    "Active Internet connections (including servers)",
+    "Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)",
+    "tcp4       0      0  127.0.0.1.3000         *.*                    LISTEN",
+    "tcp6       0      0  ::1.3000               *.*                    LISTEN",
+    "tcp46      0      0  *.3000                 *.*                    LISTEN",
+    "tcp4       0      0  *.30000                *.*                    LISTEN",
+    "tcp4       0      0  127.0.0.1.3000         127.0.0.1.52000        ESTABLISHED",
+    "udp4       0      0  127.0.0.1.3000         *.*",
+  ].join("\n");
+  const LSOF = [
+    "p100",
+    "f20",
+    "tIPv4",
+    "n127.0.0.1:3000",
+    "f21",
+    "tIPv6",
+    "n[::1]:3000",
+    "p101",
+    "f9",
+    "tIPv6",
+    "n*:3000",
+  ].join("\n");
+
+  it("lists every IPv4, IPv6 and wildcard listener on the port", () => {
+    expect(parseBsdNetstatListeners(NETSTAT, 3000)).toEqual(["4 127.0.0.1", "6 ::1", "6 *"]);
+    expect(parseBsdNetstatListeners(NETSTAT, 3001)).toEqual([]);
+  });
+
+  it("reads lsof listeners with their pids", () => {
+    expect(parseLsofListeners(LSOF, 3000)).toEqual([
+      { pid: 100, key: "4 127.0.0.1" },
+      { pid: 100, key: "6 ::1" },
+      { pid: 101, key: "6 *" },
+    ]);
+  });
+
+  it("reports started only when every listed socket is the command's", () => {
+    const netstat = parseBsdNetstatListeners(NETSTAT, 3000);
+    expect(judgeBsdListeners(netstat, parseLsofListeners(LSOF, 3000), [100, 101])).toBe("started");
+  });
+
+  it("reports other when lsof attributes a listener outside the command", () => {
+    const netstat = parseBsdNetstatListeners(NETSTAT, 3000);
+    expect(judgeBsdListeners(netstat, parseLsofListeners(LSOF, 3000), [100])).toBe("other");
+  });
+
+  it("reports unknown when a listed socket has no visible owner", () => {
+    // Another user's socket on ::1 shows in netstat but not in lsof.
+    const visible = [
+      { pid: 100, key: "4 127.0.0.1" },
+      { pid: 100, key: "6 *" },
+    ];
+    expect(judgeBsdListeners(["4 127.0.0.1", "6 ::1", "6 *"], visible, [100])).toBe("unknown");
+    expect(judgeBsdListeners(["4 *"], [{ pid: 100, key: "4 127.0.0.1" }], [100])).toBe("unknown");
+    expect(judgeBsdListeners([], [], [100])).toBe("unknown");
+  });
+
+  it("treats a netstat table that changed while it was read as incomplete", () => {
+    for (const notice of [
+      "Some tcp sockets may have been created or deleted.",
+      "Some tcp sockets may have been created/deleted.",
+      "some TCP sockets may have been deleted",
+    ]) {
+      for (const output of [`${NETSTAT}\n${notice}\n`, `${notice}\n${NETSTAT}`]) {
+        const keys = parseBsdNetstatListeners(output, 3000);
+        expect(keys).toBeNull();
+        expect(judgeBsdListeners(keys, parseLsofListeners(LSOF, 3000), [100, 101])).toBe("unknown");
+      }
+    }
+  });
+
+  it("reports unknown when two sockets share an address", () => {
+    expect(
+      judgeBsdListeners(["4 127.0.0.1", "4 127.0.0.1"], [{ pid: 100, key: "4 127.0.0.1" }], [100])
+    ).toBe("unknown");
+  });
+});
+
+describe.skipIf(process.platform === "win32")("portListenerOwner", () => {
+  const children: ChildProcess[] = [];
+  const servers: net.Server[] = [];
+
+  afterEach(async () => {
+    for (const child of children.splice(0)) {
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+    await Promise.all(
+      servers
+        .splice(0)
+        .map((server) => new Promise<void>((resolve) => server.close(() => resolve())))
+    );
+  });
+
+  async function freePort(): Promise<number> {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const port = (probe.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    return port;
+  }
+
+  /** Start a command in its own process group that listens on 127.0.0.1:port. */
+  async function startCommand(port: number): Promise<number> {
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `require("node:net").createServer().listen(${port}, "127.0.0.1", () => console.log("up"))`,
+      ],
+      { detached: true, stdio: ["ignore", "pipe", "ignore"] }
+    );
+    children.push(child);
+    await new Promise<void>((resolve, reject) => {
+      child.stdout!.once("data", () => resolve());
+      child.once("exit", () => reject(new Error("command exited before listening")));
+    });
+    return child.pid!;
+  }
+
+  it("reports unknown when nothing listens", async () => {
+    const port = await freePort();
+    expect(portListenerOwner(port, process.pid)).toBe("unknown");
+  });
+
+  it("reports started when only the command's group listens", async () => {
+    const port = await freePort();
+    const groupId = await startCommand(port);
+    expect(portListenerOwner(port, groupId)).toBe("started");
+    expect(portListenerOwner(port, undefined)).toBe("unknown");
+  });
+
+  it("reports other when a listener outside the command's group holds the port", async () => {
+    const port = await freePort();
+    const other = net.createServer();
+    servers.push(other);
+    await new Promise<void>((resolve) => other.listen(port, "127.0.0.1", resolve));
+    const idle = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    children.push(idle);
+    expect(portListenerOwner(port, idle.pid!)).toBe("other");
+  });
+
+  it("reports other when another listener shares the port on IPv6 loopback", async (ctx) => {
+    const port = await freePort();
+    const other = net.createServer();
+    const bound = await new Promise<boolean>((resolve) => {
+      other.once("error", () => resolve(false));
+      other.listen({ port, host: "::1", ipv6Only: true }, () => resolve(true));
+    });
+    if (!bound) ctx.skip();
+    servers.push(other);
+    const groupId = await startCommand(port);
+    expect(portListenerOwner(port, groupId)).toBe("other");
   });
 });
 
@@ -1562,7 +1772,7 @@ describe("ownedProcessIds", () => {
       [11, 10, 950],
       [12, 10, 1_600],
     ] as const;
-    expect(ownedProcessIds(rows, 10, started)).toEqual([11]);
+    expect(ownedProcessIds(rows, 10, started, 800)).toEqual([11]);
   });
 
   it("still finds orphaned children once the root exited", () => {
@@ -1570,7 +1780,59 @@ describe("ownedProcessIds", () => {
       [11, 10, 950],
       [12, 11, 1_100],
     ] as const;
-    expect(ownedProcessIds(rows, 10, started).sort()).toEqual([11, 12]);
+    expect(ownedProcessIds(rows, 10, started, 800).sort()).toEqual([11, 12]);
+  });
+
+  it("rejects an older orphan whose stale parent pid now belongs to the root", () => {
+    const rows = [
+      [10, 1, 900],
+      [11, 10, 950],
+      [30, 10, 500],
+      [31, 30, 600],
+    ] as const;
+    expect(ownedProcessIds(rows, 10, started).sort()).toEqual([10, 11]);
+  });
+
+  it("rejects an older orphan whose stale parent pid matches a descendant", () => {
+    const rows = [
+      [10, 1, 900],
+      [11, 10, 950],
+      [30, 11, 920],
+    ] as const;
+    expect(ownedProcessIds(rows, 10, started).sort()).toEqual([10, 11]);
+  });
+
+  it("rejects children created before the lower bound once the root is gone", () => {
+    const rows = [
+      [11, 10, 950],
+      [30, 10, 500],
+    ] as const;
+    expect(ownedProcessIds(rows, 10, started, 800)).toEqual([11]);
+  });
+
+  it("owns nothing when the root creation time is unknown", () => {
+    expect(ownedProcessIds([[11, 10, 950]], 10, started)).toEqual([]);
+    expect(ownedProcessIds([[11, 10, 950]], 10, started, Number.NaN)).toEqual([]);
+    expect(
+      ownedProcessIds(
+        [
+          [10, 1, Number.NaN],
+          [11, 10, 950],
+        ],
+        10,
+        started
+      )
+    ).toEqual([]);
+  });
+
+  it("skips rows with a missing creation time", () => {
+    const rows = [
+      [10, 1, 900],
+      [11, 10, Number.NaN],
+      [12, 10, 0],
+      [13, 10, 950],
+    ] as const;
+    expect(ownedProcessIds(rows, 10, started).sort()).toEqual([10, 13]);
   });
 
   it("works when evaluated standalone, as the watcher script embeds it", () => {
@@ -1580,8 +1842,11 @@ describe("ownedProcessIds", () => {
     const rows = [
       [10, 1, 900],
       [11, 10, 950],
+      [30, 10, 500],
     ] as const;
     expect(standalone(rows, 10, started).sort()).toEqual([10, 11]);
+    expect(standalone([[11, 10, 950]], 10, started, 800)).toEqual([11]);
+    expect(standalone([[11, 10, 950]], 10, started)).toEqual([]);
   });
 });
 
@@ -1603,10 +1868,20 @@ describe.skipIf(process.platform === "win32")("stopProcessGroup", () => {
     return Number(execFileSync(process.execPath, ["-e", script], { encoding: "utf-8" }));
   }
 
+  /**
+   * Whether the process is still running. A killed orphan can linger as an
+   * unreaped zombie for a moment, which `kill(pid, 0)` still reports, so the
+   * process state is read as well.
+   */
   function isAlive(pid: number): boolean {
     try {
       process.kill(pid, 0);
-      return true;
+    } catch {
+      return false;
+    }
+    try {
+      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf-8" });
+      return stat.trim() !== "" && !stat.trim().startsWith("Z");
     } catch {
       return false;
     }
@@ -2040,5 +2315,63 @@ describe("spawnCommand", () => {
       exitSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+});
+
+describe("proxySupportsLazyRoutes", () => {
+  const servers: net.Server[] = [];
+
+  afterEach(async () => {
+    await Promise.all(
+      servers.splice(0).map(
+        (server) =>
+          new Promise<void>((resolve) => {
+            (server as http.Server).closeAllConnections?.();
+            server.close(() => resolve());
+          })
+      )
+    );
+  });
+
+  async function listen(
+    handler: (req: http.IncomingMessage, res: http.ServerResponse) => void
+  ): Promise<number> {
+    const server = http.createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return (server.address() as net.AddressInfo).port;
+  }
+
+  it("returns true when the proxy answers the current capability version", async () => {
+    const port = await listen((_req, res) => {
+      res.writeHead(204, { "X-Portless-Lazy": "2" });
+      res.end();
+    });
+    await expect(proxySupportsLazyRoutes(port)).resolves.toBe(true);
+  });
+
+  it("returns false for a proxy that answers an earlier capability version", async () => {
+    // Version 1 proxies forwarded a lazy route while its command booted.
+    const port = await listen((_req, res) => {
+      res.writeHead(204, { "X-Portless-Lazy": "1" });
+      res.end();
+    });
+    await expect(proxySupportsLazyRoutes(port)).resolves.toBe(false);
+  });
+
+  it("returns false for a proxy without lazy support", async () => {
+    const port = await listen((_req, res) => {
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await expect(proxySupportsLazyRoutes(port)).resolves.toBe(false);
+  });
+
+  it("returns false when nothing listens", async () => {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const port = (probe.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    await expect(proxySupportsLazyRoutes(port)).resolves.toBe(false);
   });
 });

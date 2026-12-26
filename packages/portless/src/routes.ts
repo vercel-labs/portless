@@ -9,6 +9,7 @@ import {
   type TailscaleShareRecord,
 } from "./tailscale.js";
 import type { RouteInfo } from "./types.js";
+import { LAZY_TOKEN_PATTERN } from "./lazy.js";
 import {
   openTrustedStateDir,
   StateDirLockError,
@@ -135,6 +136,7 @@ export type RouteMetadataPatch = {
   tailscaleFunnel?: boolean | null;
   tunnels?: Partial<Record<ProcessTunnelId, RouteTunnelRecord | null>> | null;
   tunnelPending?: true | null;
+  lazy?: RouteInfo["lazy"] | null;
 };
 
 /** A live route that holds a port in the range a forced registration wants. */
@@ -184,6 +186,32 @@ export function isValidUpstream(value: unknown): value is NonNullable<RouteInfo[
   return hostname.split(".").every((label) => /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i.test(label));
 }
 
+/**
+ * Public lazy start state of a route: `idle` before the first request starts
+ * its command, `starting` once the command runs but is not confirmed
+ * listening yet. Undefined for a route that is not lazy or already serving.
+ * The control port stays internal.
+ */
+export type LazyRouteState = "idle" | "starting";
+
+export function lazyRouteState(route: Pick<RouteInfo, "lazy">): LazyRouteState | undefined {
+  if (route.lazy === undefined) return undefined;
+  return route.lazy.controlPort !== undefined ? "idle" : "starting";
+}
+
+/** Runtime check that a parsed JSON value is a valid lazy route marker. */
+function isValidLazy(value: unknown): value is NonNullable<RouteInfo["lazy"]> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const lazy = value as Record<string, unknown>;
+  if (Object.keys(lazy).some((key) => key !== "controlPort" && key !== "token")) return false;
+  // The wake endpoint and its token are recorded and retired together.
+  if ("controlPort" in lazy !== "token" in lazy) return false;
+  if (!("controlPort" in lazy)) return true;
+  const port = lazy.controlPort;
+  if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) return false;
+  return typeof lazy.token === "string" && LAZY_TOKEN_PATTERN.test(lazy.token);
+}
+
 /** Runtime check for a stored loopback bind address: the exact form the proxy dials. */
 function isValidBindHost(value: unknown): value is string {
   return typeof value === "string" && parseLoopbackAddress(value) === value;
@@ -198,6 +226,7 @@ function isValidRoute(value: unknown): value is RouteMapping {
     typeof r.port === "number" &&
     typeof r.pid === "number" &&
     (!("upstream" in value) || isValidUpstream(r.upstream)) &&
+    (!("lazy" in value) || isValidLazy(r.lazy)) &&
     (!("bindHost" in value) || isValidBindHost(r.bindHost)) &&
     (!("cwd" in value) || (typeof r.cwd === "string" && r.cwd.length > 0)) &&
     (!("worktreeRoot" in value) ||
@@ -569,11 +598,12 @@ export class RouteStore {
     range?: readonly [number, number];
     force?: boolean;
     upstream?: RouteInfo["upstream"];
+    lazy?: RouteInfo["lazy"];
     bindHost?: string;
     cwd?: string;
     worktreeRoot?: string;
     branch?: string;
-  }): Promise<{ port: number; killedPids: number[] }> {
+  }): Promise<{ port: number; killedPids: number[]; registeredAt: number }> {
     const { pid, force, upstream } = input;
     const hostnames = [...new Set(input.hostnames)];
     const origin = {
@@ -584,6 +614,9 @@ export class RouteStore {
     if (upstream !== undefined && !isValidUpstream(upstream)) {
       throw new Error("Invalid upstream configuration");
     }
+    if (input.lazy !== undefined && !isValidLazy(input.lazy)) {
+      throw new Error("Invalid lazy configuration");
+    }
     const bindHost = input.bindHost;
     if (bindHost !== undefined && !isValidBindHost(bindHost)) {
       throw new Error("Invalid bind address");
@@ -591,7 +624,7 @@ export class RouteStore {
     const registerPort = (
       port: number,
       options: { preKilledPids?: readonly number[] } = {}
-    ): { port: number; killedPids: number[] } | undefined => {
+    ): { port: number; killedPids: number[]; registeredAt: number } | undefined => {
       const preKilledPids = options.preKilledPids ?? [];
       return this.mutateRoutes(
         (routes, skipped) => {
@@ -639,6 +672,24 @@ export class RouteStore {
           if (reservedByTunnel) {
             return { value: undefined, changed: false };
           }
+          // A lazy route wakes only when its port refuses a connection, so a
+          // second route on the same fixed port would be served by the other
+          // app and never start its own command.
+          if (input.port !== undefined) {
+            const sharing = routes.find(
+              (route) =>
+                route.port === port &&
+                !hostnames.includes(route.hostname) &&
+                route.pid !== pid &&
+                !isOwnerStale(route) &&
+                (input.lazy !== undefined || route.lazy !== undefined)
+            );
+            if (sharing) {
+              throw new Error(
+                `Port ${port} is already reserved by ${sharing.hostname}. A lazy route needs its own app port. Stop that app, or choose another app port.`
+              );
+            }
+          }
           const killedPids: number[] = [];
           for (const target of targets) {
             if (preKilledPids.includes(target)) continue;
@@ -658,21 +709,27 @@ export class RouteStore {
             }
             return [];
           });
+          const registeredAt = Date.now();
           for (const hostname of hostnames) {
             kept.push({
               hostname,
               port,
               pid,
-              registeredAt: Date.now(),
+              registeredAt,
               ...origin,
               ...(upstream === undefined ? {} : { upstream }),
+              ...(input.lazy === undefined ? {} : { lazy: input.lazy }),
               ...(bindHost === undefined ? {} : { bindHost }),
             });
           }
           routes.length = 0;
           routes.push(...kept);
           return {
-            value: { port, killedPids: [...new Set([...killedPids, ...preKilledPids])] },
+            value: {
+              port,
+              killedPids: [...new Set([...killedPids, ...preKilledPids])],
+              registeredAt,
+            },
             changed: true,
           };
         },
@@ -680,7 +737,24 @@ export class RouteStore {
       );
     };
 
-    if (input.port !== undefined) return registerPort(input.port)!;
+    if (input.port !== undefined) {
+      // A lazy command cannot start until its port is free, so an occupied
+      // fixed port would leave the route pointing at another program. With
+      // --force, a live route for these hostnames on that port is the one
+      // being taken over, so its listener is about to be stopped.
+      const takenOver =
+        force === true &&
+        hostnames.some((hostname) => {
+          const existing = this.findActiveRoute(hostname);
+          return existing !== undefined && existing.port === input.port && existing.pid !== pid;
+        });
+      if (input.lazy !== undefined && !takenOver && !(await isPortFree(input.port))) {
+        throw new Error(
+          `Port ${input.port} is already in use. A lazy route needs a free port for its app. Stop the process using it, or choose another app port.`
+        );
+      }
+      return registerPort(input.port)!;
+    }
     const strategy = input.strategy ?? "random";
     const range = input.range ?? DEFAULT_APP_PORT_RANGE;
     const key = hostnames[0] ?? "";
@@ -1009,12 +1083,25 @@ export class RouteStore {
   /**
    * Update metadata on an existing route entry. Only provided fields are
    * merged. The live entry for the hostname is updated, so a stale record with
-   * the same hostname keeps the metadata it needs for recovery.
+   * the same hostname keeps the metadata it needs for recovery. With `owner`,
+   * the entry must still belong to that registration (same pid and
+   * registration time, checked under the route lock), so a run never writes
+   * onto a route another run took over or registered again since.
    */
-  updateRoute(hostname: string, fields: RouteMetadataPatch): void {
+  updateRoute(
+    hostname: string,
+    fields: RouteMetadataPatch,
+    owner?: { pid: number; registeredAt: number }
+  ): void {
     this.mutateRoutes((routes) => {
       const route = findActiveRouteEntry(routes, hostname);
       if (!route) return { value: undefined, changed: false };
+      if (
+        owner !== undefined &&
+        (route.pid !== owner.pid || route.registeredAt !== owner.registeredAt)
+      ) {
+        return { value: undefined, changed: false };
+      }
       if ("childPgid" in fields) {
         if (fields.childPgid === null) delete route.childPgid;
         else if (fields.childPgid !== undefined) route.childPgid = fields.childPgid;
@@ -1074,6 +1161,10 @@ export class RouteStore {
         if (fields.tunnelPending === null) delete route.tunnelPending;
         else if (fields.tunnelPending !== undefined) route.tunnelPending = fields.tunnelPending;
       }
+      if ("lazy" in fields) {
+        if (fields.lazy === null) delete route.lazy;
+        else if (fields.lazy !== undefined) route.lazy = fields.lazy;
+      }
       return { value: undefined, changed: true };
     });
   }
@@ -1087,7 +1178,9 @@ export class RouteStore {
       const route = routes.find(
         (entry) => entry.hostname === hostname && entry.pid === fromPid && !isOwnerStale(entry)
       );
-      if (!route) return { value: false, changed: false };
+      // A lazy route still carrying its marker has not confirmed that the
+      // started command listens on its port, so no other process takes it.
+      if (!route || route.lazy !== undefined) return { value: false, changed: false };
       route.pid = toPid;
       // Tunnels and Serve config stop with the previous owner.
       delete route.tunnels;
@@ -1098,6 +1191,39 @@ export class RouteStore {
       delete route.tailscaleHttpsPort;
       delete route.tailscaleFunnel;
       return { value: true, changed: true };
+    });
+  }
+
+  /**
+   * Set or clear the lazy marker on the routes one registration made. A route
+   * matches only while it still has its marker and the same owner pid and
+   * registration time, checked under the route lock, so a run never changes a
+   * route that was taken over or registered again since. Returns whether any
+   * route changed.
+   */
+  setLazyMarker(
+    hostnames: readonly string[],
+    owner: { pid: number; registeredAt: number },
+    lazy: RouteInfo["lazy"] | null
+  ): boolean {
+    if (lazy !== null && !isValidLazy(lazy)) throw new Error("Invalid lazy configuration");
+    return this.mutateRoutes((routes) => {
+      let changed = false;
+      for (const route of routes) {
+        if (
+          !hostnames.includes(route.hostname) ||
+          route.lazy === undefined ||
+          route.pid !== owner.pid ||
+          route.registeredAt !== owner.registeredAt ||
+          isOwnerStale(route)
+        ) {
+          continue;
+        }
+        if (lazy === null) delete route.lazy;
+        else route.lazy = lazy;
+        changed = true;
+      }
+      return { value: changed, changed };
     });
   }
 

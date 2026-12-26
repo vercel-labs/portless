@@ -21,7 +21,8 @@ export type UpstreamRejectReason =
   | "queue_timeout"
   | "queue_full"
   | "gateway_timeout"
-  | "request_timeout";
+  | "request_timeout"
+  | "route_changed";
 
 /** Options for dispatching an HTTP request through an upstream pool. */
 export interface UpstreamDispatchOptions {
@@ -87,6 +88,11 @@ const REJECT_INFO: Record<UpstreamRejectReason, { status: number; code: string; 
       status: 408,
       code: "ETIMEDOUT",
       message: "Request Timeout: request body timed out",
+    },
+    route_changed: {
+      status: 503,
+      code: "ECONNABORTED",
+      message: "Service Unavailable: the app's route changed while the request waited",
     },
   };
 
@@ -234,8 +240,16 @@ export class UpstreamPool {
   private readonly pendingDials = new Set<() => void>();
   private closing = false;
   private shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly isCurrent: ((route: RouteInfo) => boolean) | undefined;
 
-  constructor() {
+  /**
+   * `isCurrent` tells whether a route a request was dispatched for is still
+   * the current registration and may be forwarded to. A request that waited
+   * in the queue is checked again before it dials, so it never reaches a port
+   * whose route was registered again or gated meanwhile.
+   */
+  constructor(options: { isCurrent?: (route: RouteInfo) => boolean } = {}) {
+    this.isCurrent = options.isCurrent;
     const originalAgentName = this.keepAliveAgent.getName.bind(this.keepAliveAgent);
     this.keepAliveAgent.getName = (options) => {
       const route = (options as UpstreamOptions).upstreamRoute;
@@ -246,6 +260,12 @@ export class UpstreamPool {
         // so the dial target is part of the socket key. Routes without a bind
         // address share the default dual-stack race.
         route?.bindHost ?? DEFAULT_DIAL_KEY,
+        // A keep-alive socket belongs to the registration that opened it. A
+        // route registered again on the same port, or a lazy route whose run
+        // just confirmed its app, never reuses a socket opened for an earlier
+        // registration, which may reach a different listener.
+        route?.pid ?? 0,
+        route?.registeredAt ?? 0,
       ])}`;
     };
     this.keepAliveAgent.createConnection = (options, callback) => {
@@ -715,7 +735,13 @@ export class UpstreamPool {
       peerKey,
       res,
       cancelWait,
-      start,
+      start: () => {
+        if (this.isCurrent !== undefined && !this.isCurrent(route)) {
+          rejectResponse(res, "route_changed", options.onReject);
+          return;
+        }
+        start();
+      },
       waitTimer: setTimeout(() => {
         removeWaiter(admission, waiting);
         pruneAdmission(admission);

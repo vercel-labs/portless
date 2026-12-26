@@ -129,6 +129,42 @@ describe("createEventManager", () => {
     });
     expect([...changesOf(updated), ...changesOf(removed)]).toEqual(["updated", "removed"]);
   });
+  it("reports a lazy route's start state and its transitions", async () => {
+    const events = manager(),
+      store = new RouteStore(stateDir);
+    const baseline = await events.pollEvents({ name: "route_changed", cursor: null });
+    await store.register({
+      hostnames: ["lazy.localhost"],
+      pid: process.pid,
+      port: await freePort(),
+      lazy: { controlPort: 43210, token: "b".repeat(64) },
+    });
+    const added = await events.pollEvents({
+      name: "route_changed",
+      cursor: baseline.cursor as string,
+    });
+    const addedData = (added.events as EventOccurrence[])[0]!.data;
+    expect(addedData).toMatchObject({ change: "added", hostname: "lazy.localhost", lazy: "idle" });
+    expect(JSON.stringify(addedData)).not.toContain("43210");
+
+    store.updateRoute("lazy.localhost", { lazy: {} });
+    const starting = await events.pollEvents({
+      name: "route_changed",
+      cursor: added.cursor as string,
+    });
+    expect((starting.events as EventOccurrence[]).map((event) => event.data)).toEqual([
+      expect.objectContaining({ change: "updated", lazy: "starting" }),
+    ]);
+
+    store.updateRoute("lazy.localhost", { lazy: null });
+    const serving = await events.pollEvents({
+      name: "route_changed",
+      cursor: starting.cursor as string,
+    });
+    const servingData = (serving.events as EventOccurrence[]).map((event) => event.data);
+    expect(servingData).toEqual([expect.objectContaining({ change: "updated" })]);
+    expect(servingData[0]).not.toHaveProperty("lazy");
+  });
   it("captures a transient add and remove between polls", async () => {
     const events = manager(),
       store = new RouteStore(stateDir);

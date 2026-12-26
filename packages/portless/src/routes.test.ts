@@ -15,6 +15,9 @@ import {
   type RouteMapping,
 } from "./routes.js";
 import { DEFAULT_APP_PORT_RANGE } from "./config.js";
+
+/** A well-formed lazy start token for route fixtures. */
+const LAZY_TOKEN = "a".repeat(64);
 import { ensureStateDir } from "./utils.js";
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -707,6 +710,301 @@ describe("RouteStore", () => {
 
       await store.register({ hostnames: ["api.localhost"], pid: 0, port: 4002, force: true });
       expect(new RouteStore(tmpDir).loadRoutes()[0].upstream).toBeUndefined();
+    });
+
+    it("persists and reloads the lazy start marker and clears it on replacement", async () => {
+      const lazy = { controlPort: 43210, token: LAZY_TOKEN };
+      await store.register({ hostnames: ["pdf.localhost"], pid: process.pid, port: 4001, lazy });
+      expect(JSON.parse(fs.readFileSync(store.getRoutesPath(), "utf-8"))[0].lazy).toEqual(lazy);
+      expect(new RouteStore(tmpDir).loadRoutes()[0].lazy).toEqual(lazy);
+
+      await store.register({
+        hostnames: ["pdf.localhost"],
+        pid: process.pid,
+        port: 4002,
+        force: true,
+      });
+      expect(new RouteStore(tmpDir).loadRoutes()[0].lazy).toBeUndefined();
+    });
+
+    it("refuses an invalid lazy start marker", async () => {
+      await expect(
+        store.register({
+          hostnames: ["pdf.localhost"],
+          pid: process.pid,
+          port: 4001,
+          lazy: { controlPort: 0, token: LAZY_TOKEN },
+        })
+      ).rejects.toThrow("Invalid lazy configuration");
+    });
+
+    it("treats a stored route with an invalid lazy marker as unsupported", () => {
+      fs.writeFileSync(
+        store.getRoutesPath(),
+        JSON.stringify([
+          {
+            hostname: "bad.localhost",
+            port: 4001,
+            pid: 0,
+            lazy: { controlPort: "4200", token: LAZY_TOKEN },
+          },
+          {
+            hostname: "extra.localhost",
+            port: 4002,
+            pid: 0,
+            lazy: { controlPort: 4200, token: LAZY_TOKEN, x: 1 },
+          },
+          { hostname: "tokenless.localhost", port: 4005, pid: 0, lazy: { controlPort: 4200 } },
+          {
+            hostname: "short.localhost",
+            port: 4006,
+            pid: 0,
+            lazy: { controlPort: 4200, token: "abc" },
+          },
+          { hostname: "portless.localhost", port: 4007, pid: 0, lazy: { token: LAZY_TOKEN } },
+          { hostname: "flag.localhost", port: 4004, pid: 0, lazy: { booting: true } },
+          {
+            hostname: "good.localhost",
+            port: 4003,
+            pid: 0,
+            lazy: { controlPort: 4200, token: LAZY_TOKEN },
+          },
+        ])
+      );
+      expect(store.loadRoutes().map((route) => route.hostname)).toEqual(["good.localhost"]);
+    });
+
+    it("retires the wake endpoint while keeping the marker, and clears it", async () => {
+      await store.register({
+        hostnames: ["pdf.localhost"],
+        pid: process.pid,
+        port: 4001,
+        lazy: { controlPort: 43210, token: LAZY_TOKEN },
+      });
+
+      store.updateRoute("pdf.localhost", { lazy: {} });
+      const booting = new RouteStore(tmpDir).loadRoutes()[0];
+      expect(booting.lazy).toEqual({});
+
+      store.updateRoute("pdf.localhost", { lazy: null });
+      expect(new RouteStore(tmpDir).loadRoutes()[0].lazy).toBeUndefined();
+    });
+
+    it("keeps a lazy route that has not confirmed its app from a listener handoff", async () => {
+      const { registeredAt } = await store.register({
+        hostnames: ["pdf.localhost"],
+        pid: process.pid,
+        port: 4001,
+        lazy: { controlPort: 43210, token: LAZY_TOKEN },
+      });
+      expect(store.transferRoute("pdf.localhost", process.pid, process.ppid)).toBe(false);
+      expect(store.setLazyMarker(["pdf.localhost"], { pid: process.pid, registeredAt }, {})).toBe(
+        true
+      );
+      expect(store.transferRoute("pdf.localhost", process.pid, process.ppid)).toBe(false);
+      expect(new RouteStore(tmpDir).loadRoutes()[0]).toMatchObject({ pid: process.pid, lazy: {} });
+
+      // Once the run confirms the started command, the route can be handed off.
+      store.setLazyMarker(["pdf.localhost"], { pid: process.pid, registeredAt }, null);
+      expect(store.transferRoute("pdf.localhost", process.pid, process.ppid)).toBe(true);
+      expect(new RouteStore(tmpDir).loadRoutes()[0].pid).toBe(process.ppid);
+    });
+
+    it("writes run metadata only onto the registration that owns the route", async () => {
+      const first = await store.register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 4001,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      // A forced takeover registers the hostname again.
+      const second = await store.register({
+        hostnames: ["app.localhost"],
+        pid: process.pid,
+        port: 4002,
+        force: true,
+      });
+
+      // The run that was taken over writes nothing onto the new registration.
+      const stale = { pid: process.pid, registeredAt: first.registeredAt };
+      store.updateRoute("app.localhost", { tunnelPending: true }, stale);
+      store.updateRoute("app.localhost", { childPgid: 4242, childStartTime: "x" }, stale);
+      store.updateRoute(
+        "app.localhost",
+        { tunnelPending: true },
+        { pid: process.ppid, registeredAt: second.registeredAt }
+      );
+      let route = new RouteStore(tmpDir).loadRoutes()[0];
+      expect(route.port).toBe(4002);
+      expect(route.tunnelPending).toBeUndefined();
+      expect(route.childPgid).toBeUndefined();
+
+      const current = { pid: process.pid, registeredAt: second.registeredAt };
+      store.updateRoute("app.localhost", { tunnelPending: true }, current);
+      store.updateRoute("app.localhost", { childPgid: 4242 }, current);
+      route = new RouteStore(tmpDir).loadRoutes()[0];
+      expect(route.tunnelPending).toBe(true);
+      expect(route.childPgid).toBe(4242);
+      store.updateRoute("app.localhost", { tunnelPending: null }, stale);
+      expect(new RouteStore(tmpDir).loadRoutes()[0].tunnelPending).toBe(true);
+    });
+
+    it("changes the lazy marker only on the registration that set it", async () => {
+      const first = await store.register({
+        hostnames: ["pdf.localhost"],
+        pid: process.pid,
+        port: 4001,
+        lazy: { controlPort: 43210, token: LAZY_TOKEN },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const second = await store.register({
+        hostnames: ["pdf.localhost"],
+        pid: process.pid,
+        port: 4002,
+        force: true,
+        lazy: { controlPort: 43211, token: LAZY_TOKEN },
+      });
+      expect(second.registeredAt).not.toBe(first.registeredAt);
+
+      // A watcher from the earlier registration, or from another owner, finds nothing.
+      expect(
+        store.setLazyMarker(
+          ["pdf.localhost"],
+          { pid: process.pid, registeredAt: first.registeredAt },
+          null
+        )
+      ).toBe(false);
+      expect(
+        store.setLazyMarker(
+          ["pdf.localhost"],
+          { pid: process.ppid, registeredAt: second.registeredAt },
+          null
+        )
+      ).toBe(false);
+      expect(new RouteStore(tmpDir).loadRoutes()[0].lazy).toEqual({
+        controlPort: 43211,
+        token: LAZY_TOKEN,
+      });
+
+      expect(
+        store.setLazyMarker(
+          ["pdf.localhost"],
+          { pid: process.pid, registeredAt: second.registeredAt },
+          null
+        )
+      ).toBe(true);
+      expect(new RouteStore(tmpDir).loadRoutes()[0].lazy).toBeUndefined();
+      // A route without a marker is never given one again.
+      expect(
+        store.setLazyMarker(
+          ["pdf.localhost"],
+          { pid: process.pid, registeredAt: second.registeredAt },
+          {}
+        )
+      ).toBe(false);
+    });
+
+    it("refuses an occupied fixed port for a lazy route", async () => {
+      const server = net.createServer();
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = (server.address() as net.AddressInfo).port;
+      try {
+        await expect(
+          store.register({
+            hostnames: ["pdf.localhost"],
+            pid: process.pid,
+            port,
+            lazy: { controlPort: 43210, token: LAZY_TOKEN },
+          })
+        ).rejects.toThrow(`Port ${port} is already in use`);
+
+        // A normal route keeps its existing behaviour: the app reports the bind error.
+        await expect(
+          store.register({ hostnames: ["plain.localhost"], pid: process.pid, port })
+        ).resolves.toMatchObject({ port });
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it("lets --force take over a fixed port held by the replaced route's app", async () => {
+      const owner = spawn(
+        process.execPath,
+        [
+          "-e",
+          "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>console.log(s.address().port));",
+        ],
+        { stdio: ["ignore", "pipe", "ignore"] }
+      );
+      try {
+        const port = await new Promise<number>((resolve, reject) => {
+          owner.stdout!.once("data", (chunk: Buffer) => resolve(Number(chunk.toString().trim())));
+          owner.once("error", reject);
+        });
+        await store.register({ hostnames: ["pdf.localhost"], pid: owner.pid!, port });
+
+        await expect(
+          store.register({
+            hostnames: ["pdf.localhost"],
+            pid: process.pid,
+            port,
+            lazy: { controlPort: 43210, token: LAZY_TOKEN },
+          })
+        ).rejects.toThrow(`Port ${port} is already in use`);
+
+        const result = await store.register({
+          hostnames: ["pdf.localhost"],
+          pid: process.pid,
+          port,
+          force: true,
+          lazy: { controlPort: 43210, token: LAZY_TOKEN },
+        });
+        expect(result).toMatchObject({ port, killedPids: [owner.pid] });
+        expect(new RouteStore(tmpDir).findActiveRoute("pdf.localhost")).toMatchObject({
+          port,
+          pid: process.pid,
+          lazy: { controlPort: 43210, token: LAZY_TOKEN },
+        });
+      } finally {
+        owner.kill("SIGKILL");
+      }
+    });
+
+    it("refuses a fixed port another live route already reserves for a lazy route", async () => {
+      await store.register({
+        hostnames: ["first.localhost"],
+        pid: process.ppid,
+        port: 4101,
+        lazy: { controlPort: 43210, token: LAZY_TOKEN },
+      });
+
+      await expect(
+        store.register({
+          hostnames: ["second.localhost"],
+          pid: process.pid,
+          port: 4101,
+          lazy: { controlPort: 43211, token: LAZY_TOKEN },
+        })
+      ).rejects.toThrow("Port 4101 is already reserved by first.localhost");
+      await expect(
+        store.register({ hostnames: ["plain.localhost"], pid: process.pid, port: 4101 })
+      ).rejects.toThrow("Port 4101 is already reserved by first.localhost");
+      expect(store.loadRoutes().map((route) => route.hostname)).toEqual(["first.localhost"]);
+
+      await store.register({ hostnames: ["other.localhost"], pid: process.ppid, port: 4102 });
+      await expect(
+        store.register({
+          hostnames: ["lazy.localhost"],
+          pid: process.pid,
+          port: 4102,
+          lazy: { controlPort: 43212, token: LAZY_TOKEN },
+        })
+      ).rejects.toThrow("Port 4102 is already reserved by other.localhost");
+
+      // Two eager routes on one fixed port keep their existing behaviour.
+      await expect(
+        store.register({ hostnames: ["eager.localhost"], pid: process.pid, port: 4102 })
+      ).resolves.toMatchObject({ port: 4102 });
     });
 
     it("persists a loopback bind address and rejects any other one", async () => {
@@ -1548,7 +1846,7 @@ describe("RouteStore", () => {
       });
       try {
         if (retries) {
-          await expect(register).resolves.toEqual({ port: 4001, killedPids: [] });
+          await expect(register).resolves.toMatchObject({ port: 4001, killedPids: [] });
           expect(store.loadRoutes()).toEqual([
             expect.objectContaining({ hostname: "retry.localhost", port: 4001 }),
           ]);

@@ -7,13 +7,14 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { execFileSync, execSync, spawn, type StdioOptions } from "node:child_process";
+import { execFileSync, execSync, spawn, spawnSync, type StdioOptions } from "node:child_process";
 import {
   HOSTS_SYNC_PATH,
   PORTLESS_CAPABILITIES_HEADER,
   PORTLESS_HEADER,
   ROUTE_BIND_HOST_CAPABILITY,
 } from "./proxy.js";
+import { LAZY_CAPABILITY_HEADER, LAZY_CAPABILITY_PATH, LAZY_CAPABILITY_VERSION } from "./lazy.js";
 import {
   DEFAULT_HTTP_REDIRECT_PORT,
   DEFAULT_TLD,
@@ -308,24 +309,38 @@ export function killWindowsTree(pid: number): void {
  * at `root`. A pid is only ours if its creation time fits the lineage: the root
  * was created before the watcher started, and every descendant after its
  * parent. A process holding the root pid that was created later is a reuse; it
- * and anything created after it are left alone. Runs inside the watcher script,
- * so it must stay self-contained.
+ * and anything created after it are left alone. A child of the root must also
+ * be created at or after the root itself (or `rootNotBefore` when the root row
+ * is gone or reused), since Windows keeps a stale parent pid on orphans whose
+ * parent exited, and that pid can later belong to the root. Without a known
+ * root creation time nothing is owned. Runs inside the watcher script, so it
+ * must stay self-contained.
  */
 export function ownedProcessIds(
   rows: ReadonlyArray<readonly [number, number, number]>,
   root: number,
-  watcherStartedAt: number
+  watcherStartedAt: number,
+  rootNotBefore?: number
 ): number[] {
-  const rootRow = rows.find(([pid]) => pid === root);
+  const valid = rows.filter(
+    ([pid, ppid, at]) =>
+      Number.isInteger(pid) && Number.isInteger(ppid) && Number.isFinite(at) && at > 0
+  );
+  const rootRow = valid.find(([pid]) => pid === root);
   const impostorAt = rootRow && rootRow[2] > watcherStartedAt ? rootRow[2] : Infinity;
   const created = new Map<number, number>();
   if (rootRow && impostorAt === Infinity) created.set(root, rootRow[2]);
+  const childFloor = created.get(root) ?? rootNotBefore;
+  if (childFloor === undefined || !Number.isFinite(childFloor)) return [];
   for (let grew = true; grew; ) {
     grew = false;
-    for (const [pid, ppid, at] of rows) {
+    for (const [pid, ppid, at] of valid) {
       if (created.has(pid) || pid === root) continue;
       const parentAt = created.get(ppid);
-      const ok = ppid === root ? at < impostorAt : parentAt !== undefined && at >= parentAt;
+      const ok =
+        ppid === root
+          ? at >= childFloor && at < impostorAt
+          : parentAt !== undefined && at >= parentAt;
       if (ok) {
         created.set(pid, at);
         grew = true;
@@ -349,7 +364,7 @@ function watchParentOnWindows(
       const ps = "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }";
       const out = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, timeout: ${PID_LOOKUP_TIMEOUT_MS} }).stdout || "";
       const rows = out.trim().split(/\\r?\\n/).map((l) => l.trim().split(" ").map(Number)).filter((r) => r.length === 3 && r[2] >= since);
-      return ownedProcessIds(rows, root, watcherStartedAt);
+      return ownedProcessIds(rows, root, watcherStartedAt, since);
     };
     const timer = setInterval(() => {
       if (alive(parent)) {
@@ -1032,20 +1047,36 @@ export async function discoverState(): Promise<{
  * (the proxy may use a self-signed or locally-trusted CA cert).
  */
 export function isProxyRunning(port: number, tls = false): Promise<boolean> {
+  return probeProxyHeader(port, tls, "HEAD", "/", PORTLESS_HEADER);
+}
+
+/**
+ * Send one loopback request to a proxy and resolve whether the response
+ * carries `header` set to `expected` ("1" by default). Any error or timeout
+ * resolves false.
+ */
+function probeProxyHeader(
+  port: number,
+  tls: boolean,
+  method: string,
+  requestPath: string,
+  header: string,
+  expected = "1"
+): Promise<boolean> {
   return new Promise((resolve) => {
     const requestFn = tls ? https.request : http.request;
     const req = requestFn(
       {
         hostname: "127.0.0.1",
         port,
-        path: "/",
-        method: "HEAD",
+        path: requestPath,
+        method,
         timeout: SOCKET_TIMEOUT_MS,
         ...(tls ? { rejectUnauthorized: false } : {}),
       },
       (res) => {
         res.resume();
-        resolve(res.headers[PORTLESS_HEADER.toLowerCase()] === "1");
+        resolve(res.headers[header.toLowerCase()] === expected);
       }
     );
     req.on("error", () => resolve(false));
@@ -1055,6 +1086,24 @@ export function isProxyRunning(port: number, tls = false): Promise<boolean> {
     });
     req.end();
   });
+}
+
+/**
+ * Ask a running proxy whether its code supports lazy routes as this run needs
+ * them. Proxies started before lazy support answer without the capability
+ * header (or 404), and earlier lazy proxies answer an older version, so a
+ * caller can ask for a restart instead of registering a route nothing wakes
+ * or that is forwarded before its command is confirmed.
+ */
+export function proxySupportsLazyRoutes(port: number, tls = false): Promise<boolean> {
+  return probeProxyHeader(
+    port,
+    tls,
+    "POST",
+    LAZY_CAPABILITY_PATH,
+    LAZY_CAPABILITY_HEADER,
+    LAZY_CAPABILITY_VERSION
+  );
 }
 
 /**
@@ -1367,10 +1416,10 @@ export function parsePidFromNetstat(output: string, port: number): number | null
 }
 
 /**
- * PIDs holding a listening TCP socket on `port`, read from /proc. Like lsof
- * without root, it sees only processes whose file descriptors are readable.
+ * Every listening TCP socket on `port`, from any user, as `socket:[inode]`
+ * links the way /proc/PID/fd shows them.
  */
-function findPidsOnPortFromProc(port: number): number[] {
+function listeningSocketsFromProc(port: number): Set<string> {
   const sockets = new Set<string>();
   for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
     if (!fs.existsSync(table)) continue;
@@ -1381,6 +1430,214 @@ function findPidsOnPortFromProc(port: number): number[] {
       }
     }
   }
+  return sockets;
+}
+
+/** Remove from `sockets` every socket link that `pid` holds open. */
+function takeHeldSockets(pid: number, sockets: Set<string>): void {
+  let fds: string[];
+  try {
+    fds = fs.readdirSync(`/proc/${pid}/fd`);
+  } catch {
+    return;
+  }
+  for (const fd of fds) {
+    try {
+      sockets.delete(fs.readlinkSync(`/proc/${pid}/fd/${fd}`));
+    } catch {
+      // The fd closed while it was read.
+    }
+  }
+}
+
+/**
+ * Parse every PID listening on `port` from `netstat -ano` output, IPv4 and
+ * IPv6 rows alike. The state column is translated on non-English Windows
+ * ("ABHÖREN", "À l'écoute"), so a listener is recognized by its foreign
+ * address instead: only a listening socket has port 0 there. The pid is the
+ * last column. Exported for testing.
+ */
+export function parseListenerPidsFromNetstat(output: string, port: number): number[] {
+  const pids = new Set<number>();
+  for (const line of output.split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 4 || parts[0].toUpperCase() !== "TCP") continue;
+    const [, localAddr, foreignAddr] = parts;
+    if (!/:0$/.test(foreignAddr)) continue;
+    const addrPort = Number(localAddr.slice(localAddr.lastIndexOf(":") + 1));
+    const pid = Number(parts[parts.length - 1]);
+    if (addrPort === port && Number.isInteger(pid) && pid > 0) pids.add(pid);
+  }
+  return [...pids];
+}
+
+/** Pids of this process and the processes it started, read from Win32_Process. */
+function windowsDescendantsOfSelf(): Set<number> {
+  const ps =
+    "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }";
+  const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
+    encoding: "utf-8",
+    timeout: PID_LOOKUP_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  const rows = output
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim().split(" ").map(Number))
+    .filter(
+      (row): row is [number, number, number] => row.length === 3 && row.every(Number.isFinite)
+    );
+  return new Set(ownedProcessIds(rows, process.pid, Date.now()));
+}
+
+/**
+ * Listening TCP sockets on `port` in BSD `netstat -an` output (macOS), as
+ * `family address` keys such as `4 127.0.0.1`, `6 ::1` or `6 *`. netstat
+ * lists every user's sockets. Null when the list is not a complete snapshot:
+ * netstat notes when sockets were created or deleted while it read the table
+ * ("Some tcp sockets may have been created or deleted.", in any wording), and
+ * then a socket can be missing. Exported for testing.
+ */
+export function parseBsdNetstatListeners(output: string, port: number): string[] | null {
+  if (/sockets?\s+may\s+have\s+been\s+(created|deleted)/i.test(output)) return null;
+  const keys: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 6 || !parts[0].startsWith("tcp") || parts[parts.length - 1] !== "LISTEN") {
+      continue;
+    }
+    const local = parts[3];
+    const dot = local.lastIndexOf(".");
+    if (dot === -1 || Number(local.slice(dot + 1)) !== port) continue;
+    const family =
+      parts[0] === "tcp4" ? "4" : parts[0] === "tcp" && !local.includes(":") ? "4" : "6";
+    keys.push(`${family} ${local.slice(0, dot)}`);
+  }
+  return keys;
+}
+
+/**
+ * Listening sockets on `port` in `lsof -F ptn` output, with their pid, keyed
+ * like parseBsdNetstatListeners. lsof without root lists only what this user
+ * may inspect. Exported for testing.
+ */
+export function parseLsofListeners(
+  output: string,
+  port: number
+): Array<{ pid: number; key: string }> {
+  const listeners: Array<{ pid: number; key: string }> = [];
+  let pid = 0;
+  let family = "";
+  for (const line of output.split(/\r?\n/)) {
+    const field = line[0];
+    const value = line.slice(1);
+    if (field === "p") pid = Number(value);
+    else if (field === "f") family = "";
+    else if (field === "t") family = value === "IPv4" ? "4" : value === "IPv6" ? "6" : "";
+    else if (field === "n" && pid > 0 && family) {
+      const colon = value.lastIndexOf(":");
+      if (colon === -1 || Number(value.slice(colon + 1)) !== port) continue;
+      listeners.push({ pid, key: `${family} ${value.slice(0, colon).replace(/^\[|\]$/g, "")}` });
+    }
+  }
+  return listeners;
+}
+
+/**
+ * Judge the listeners on a port from a full socket list (`netstat`, every
+ * user) and the attributed one (`lsof`, possibly partial). Every socket
+ * netstat lists must be matched to exactly one socket of the command's
+ * `members`; a socket lsof attributes to anything else is `other`, and a
+ * socket lsof cannot attribute, or more than one on the same address, leaves
+ * the answer `unknown`. Exported for testing.
+ */
+export function judgeBsdListeners(
+  netstatKeys: readonly string[] | null,
+  lsofListeners: ReadonlyArray<{ pid: number; key: string }>,
+  members: readonly number[]
+): "started" | "other" | "unknown" {
+  if (lsofListeners.some((listener) => !members.includes(listener.pid))) return "other";
+  if (netstatKeys === null || netstatKeys.length === 0) return "unknown";
+  const owned = new Set(lsofListeners.map((listener) => listener.key));
+  const seen = new Set<string>();
+  for (const key of netstatKeys) {
+    if (seen.has(key) || !owned.has(key)) return "unknown";
+    seen.add(key);
+  }
+  return "started";
+}
+
+/**
+ * Run a lookup and return what it wrote to stdout and stderr, so a note on
+ * either stream is seen. Any failure throws, so the caller treats the
+ * inventory as unknown, except an exit with `emptyStatus` and no output,
+ * which the tool uses for "nothing found" (lsof exits 1).
+ */
+function readLookup(file: string, args: string[], emptyStatus?: number): string {
+  const result = spawnSync(file, args, { encoding: "utf-8", timeout: PID_LOOKUP_TIMEOUT_MS });
+  if (result.error) throw result.error;
+  const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+  if (result.status === 0) return output;
+  if (emptyStatus !== undefined && result.status === emptyStatus && output.trim() === "") return "";
+  throw new Error(`${file} exited with ${result.status ?? result.signal}`);
+}
+
+/**
+ * Who holds the listening sockets on `port`, judged against the command this
+ * process started: `started` when at least one listener exists and every one
+ * belongs to it, `other` when a listener belongs to anything else, and
+ * `unknown` when nothing listens or ownership cannot be established.
+ *
+ * On Linux every listening socket on the port is counted, including ones of
+ * other users, so a socket the command does not hold makes the answer
+ * `other`. The command is its process group (`groupId`, the pid spawnCommand
+ * reports). Windows has no process groups, so the started processes are the
+ * descendants of this one, and netstat lists listeners of every user.
+ * Elsewhere netstat lists every socket and lsof attributes the ones it can
+ * see; a socket lsof cannot attribute makes the answer `unknown`.
+ */
+export function portListenerOwner(
+  port: number,
+  groupId: number | undefined
+): "started" | "other" | "unknown" {
+  try {
+    if (isWindows) {
+      const output = execSync("netstat -ano", {
+        encoding: "utf-8",
+        timeout: PID_LOOKUP_TIMEOUT_MS,
+        windowsHide: true,
+      });
+      const pids = parseListenerPidsFromNetstat(output, port);
+      if (pids.length === 0) return "unknown";
+      const started = windowsDescendantsOfSelf();
+      return pids.every((pid) => pid !== process.pid && started.has(pid)) ? "started" : "other";
+    }
+    if (groupId === undefined) return "unknown";
+    const members = listProcessGroupMembers(groupId);
+    if (members === null) return "unknown";
+    if (process.platform === "linux") {
+      const sockets = listeningSocketsFromProc(port);
+      if (sockets.size === 0) return "unknown";
+      for (const pid of members) takeHeldSockets(pid, sockets);
+      return sockets.size === 0 ? "started" : "other";
+    }
+    const netstatKeys = parseBsdNetstatListeners(readLookup("netstat", ["-an"]), port);
+    const lsofListeners = parseLsofListeners(
+      readLookup("lsof", ["-nP", "-a", `-iTCP:${port}`, "-sTCP:LISTEN", "-F", "ptn"], 1),
+      port
+    );
+    return judgeBsdListeners(netstatKeys, lsofListeners, members);
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * PIDs holding a listening TCP socket on `port`, read from /proc. Like lsof
+ * without root, it sees only processes whose file descriptors are readable.
+ */
+function findPidsOnPortFromProc(port: number): number[] {
+  const sockets = listeningSocketsFromProc(port);
   if (sockets.size === 0) return [];
   return fs
     .readdirSync("/proc")
@@ -2206,7 +2463,7 @@ export function spawnCommand(
     /** Called with the child's PID, which is also its process group on Unix. */
     onSpawn?: (pid: number) => void;
   }
-): void {
+): CommandRun {
   const stdio: StdioOptions = options?.noStdin ? ["ignore", "inherit", "inherit"] : "inherit";
   const child = spawnChild(commandArgs, { env: options?.env, stdio });
   if (!isWindows && child.pid) options?.onSpawn?.(child.pid);
@@ -2332,6 +2589,17 @@ export function spawnCommand(
       })
       .finally(() => finish(code ?? 1));
   });
+
+  return { stop: handleSignal };
+}
+
+/** Handle on a command started by spawnCommand. */
+export interface CommandRun {
+  /**
+   * Stop the command as a signal to this process would: the child's process
+   * tree is signaled, then escalated, and cleanup runs before exit.
+   */
+  stop(signal: NodeJS.Signals): void;
 }
 
 const ELEVATED_PORTLESS_ENV_VARS: readonly string[] = [
