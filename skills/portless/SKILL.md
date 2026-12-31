@@ -344,6 +344,8 @@ mDNS does not resolve wildcard subdomains, so `--wildcard` applies only to local
   };
   ```
 
+- **webpack**: webpack-dev-server answers hostnames outside `.localhost` with `Invalid Host header`. Add the TLD to `devServer.allowedHosts`, for example `allowedHosts: [".local"]`.
+
 - **Expo / React Native**: portless always injects `--port`. React Native also gets `--host 127.0.0.1`. Expo gets `--host localhost` outside LAN mode, but in LAN mode portless leaves Metro on its default LAN host behavior instead of forcing `--host` or `HOST`.
 
 ### Tailscale sharing
@@ -639,6 +641,7 @@ Portless auto-injects the right `--port` flag and, when needed, a matching `--ho
 
 For other frameworks that don't read `PORT`, pass the port manually:
 
+- **webpack, when portless leaves the script alone** (a flag before `serve`, such as `webpack --mode development serve`, a compound command, or an env prefix): put `serve` first, or use `--port $PORT` in the `package.json` script that portless runs in a POSIX shell (`"dev": "webpack serve --port $PORT"`)
 - **Laravel**: rename the port and host variables with `portless run --port-var SERVER_PORT --host-var SERVER_HOST php artisan serve`
 - **Custom servers**: read `process.env.PORT` and listen on it
 

@@ -694,6 +694,7 @@ mDNS does not resolve wildcard subdomains, so `--wildcard` applies only to local
 
 - **Next.js**: Add `allowedDevOrigins: ['myapp.local', '*.myapp.local']` to `next.config.js` so LAN mode requests still work when portless adds a git worktree prefix.
 - **Vite / React Router / SvelteKit / Astro**: Handled automatically via `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`.
+- **webpack**: webpack-dev-server answers hostnames outside `.localhost` with `Invalid Host header`. Add the TLD to `devServer.allowedHosts`, for example `allowedHosts: [".local"]`.
 - **Expo / React Native**: portless always injects `--port`. React Native also gets `--host 127.0.0.1`. Expo gets `--host localhost` outside LAN mode, but in LAN mode portless leaves Metro on its default LAN host behavior instead of forcing `--host` or `HOST`. Add `NSAllowsLocalNetworking` to your `app.json` for iOS ATS (see [Getting Started](/) for the `.localhost` equivalent using `NSExceptionDomains`):
 
 ```json
