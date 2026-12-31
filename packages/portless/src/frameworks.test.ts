@@ -343,9 +343,14 @@ describe("prepareCommandForPort framework flags", () => {
     ]);
   });
 
-  it("leaves webpack alone when a flag comes before serve", () => {
+  it.each([
+    [["--mode", "development"]],
+    [["--mode=development"]],
+    [["-c", "webpack.dev.js"]],
+    [["--help=verbose"]],
+  ])("leaves webpack alone when %j comes before serve", (flags) => {
     // webpack-cli builds here instead of serving, and would reject --port.
-    const command = ["webpack", "--mode", "development", "serve"];
+    const command = ["webpack", ...flags, "serve"];
     expect(argsFor(command)).toEqual(command);
   });
 

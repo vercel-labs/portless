@@ -26,6 +26,8 @@ type FrameworkSpec = {
   nonServerSubcommands?: string[];
   defaultIsServer: boolean;
   positionalRootIsServer?: boolean;
+  /** The CLI recognizes its subcommand only as the first argument. */
+  subcommandFirst?: boolean;
   valueFlags?: string[];
   host?: HostFlagSpec;
   subcommandHost?: Record<string, HostFlagSpec>;
@@ -163,11 +165,11 @@ const FRAMEWORKS_NEEDING_PORT: Record<string, FrameworkSpec> = {
   },
   // webpack-cli only runs its serve command when it is the first argument;
   // `webpack --mode development serve` builds instead and rejects `--port`.
-  // No valueFlags, so a flag before the subcommand leaves the command alone.
   webpack: {
     strictPort: false,
     serverSubcommands: ["serve", "server", "s"],
     defaultIsServer: false,
+    subcommandFirst: true,
   },
 };
 
@@ -1235,6 +1237,7 @@ function resolveServerSubcommand(
   frameworkArgs: readonly string[],
   framework: FrameworkSpec
 ): ServerSubcommand {
+  if (framework.subcommandFirst && frameworkArgs[0]?.startsWith("-")) return { isServer: false };
   const positionals = frameworkPositionals(frameworkArgs, framework);
   if (positionals === null) return { isServer: false };
 
