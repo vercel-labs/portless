@@ -161,6 +161,14 @@ const FRAMEWORKS_NEEDING_PORT: Record<string, FrameworkSpec> = {
       },
     ],
   },
+  // webpack-cli only runs its serve command when it is the first argument;
+  // `webpack --mode development serve` builds instead and rejects `--port`.
+  // No valueFlags, so a flag before the subcommand leaves the command alone.
+  webpack: {
+    strictPort: false,
+    serverSubcommands: ["serve", "server", "s"],
+    defaultIsServer: false,
+  },
 };
 
 type RunnerOptionSpec = {

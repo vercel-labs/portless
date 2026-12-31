@@ -312,6 +312,59 @@ describe("prepareCommandForPort framework flags", () => {
     ]);
   });
 
+  it.each([["serve"], ["server"], ["s"]])("injects --port and --host for webpack %s", (sub) => {
+    expect(argsFor(["webpack", sub, "--mode", "development"])).toEqual([
+      "webpack",
+      sub,
+      "--mode",
+      "development",
+      "--port",
+      "4567",
+      "--host",
+      "127.0.0.1",
+    ]);
+  });
+
+  it("keeps an explicit --port or --host for webpack serve", () => {
+    expect(argsFor(["webpack", "serve", "--port", "8080"])).toEqual([
+      "webpack",
+      "serve",
+      "--port",
+      "8080",
+      "--host",
+      "127.0.0.1",
+    ]);
+    expect(argsFor(["webpack", "serve", "--host=0.0.0.0"])).toEqual([
+      "webpack",
+      "serve",
+      "--host=0.0.0.0",
+      "--port",
+      "4567",
+    ]);
+  });
+
+  it("leaves webpack alone when a flag comes before serve", () => {
+    // webpack-cli builds here instead of serving, and would reject --port.
+    const command = ["webpack", "--mode", "development", "serve"];
+    expect(argsFor(command)).toEqual(command);
+  });
+
+  it("injects for webpack serve through a package script", () => {
+    fs.writeFileSync(
+      path.join(emptyDir, "package.json"),
+      JSON.stringify({ name: "app", scripts: { dev: "webpack serve --mode development" } })
+    );
+    expect(argsFor(["pnpm", "run", "dev"])).toEqual([
+      "pnpm",
+      "run",
+      "dev",
+      "--port",
+      "4567",
+      "--host",
+      "127.0.0.1",
+    ]);
+  });
+
   it("skips --host for expo in LAN mode (Metro defaults to LAN)", () => {
     const prev = process.env.PORTLESS_LAN;
     process.env.PORTLESS_LAN = "1";
@@ -349,6 +402,9 @@ describe("prepareCommandForPort framework flags", () => {
     ["rsbuild", "inspect"],
     ["react-native", "bundle"],
     ["wrangler", "deploy"],
+    ["webpack", "build"],
+    ["webpack", "watch"],
+    ["webpack", "./src/index.js"],
   ])("does not inject into %s %s", (framework, subcommand) => {
     expect(argsFor([framework, subcommand])).toEqual([framework, subcommand]);
   });
